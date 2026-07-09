@@ -101,6 +101,9 @@ module ssr_dataplane #
     parameter RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH - $clog2(RAM_SEG_COUNT * RAM_SEG_BE_WIDTH),
     parameter RAM_PIPELINE = 2,
 
+    parameter PROPOSAL_SLOT_BYTES = 1024, // size of a proposal slot in bytes
+    parameter PROPOSAL_SLOT_COUNT = 64,
+
     // Ethernet interface configuration (interface)
     parameter AXIS_IF_DATA_WIDTH = 512,
     parameter AXIS_IF_KEEP_WIDTH = (AXIS_IF_DATA_WIDTH / 8),
@@ -382,6 +385,11 @@ wire config_valid = replica_num_reg != 0 &&
                     round_length_ns_reg != 0 &&
                     replica_id_reg < replica_num_reg;
 
+// sink status
+wire [31:0] proposal_sink_slot_count;
+wire [31:0] proposal_sink_beat_count;
+wire [31:0] proposal_sink_error_count;
+
 // --------------------------------------------------------------
 //                 Tx Modules
 // --------------------------------------------------------------
@@ -541,6 +549,11 @@ always @* begin
             RBB_COMMON + 12'h028: reg_rd_data_common_next = round_length_ns_reg; // ROUND_LENGTH_NS
             RBB_COMMON + 12'h02c: reg_rd_data_common_next = ethernet_port_reg; // ETHERNET_PORT
 
+            // proposal sink debug/status registers
+            RBB_COMMON + 12'h030: reg_rd_data_common_next = proposal_sink_slot_count; // PROPOSAL_SINK_SLOT_COUNT
+            RBB_COMMON + 12'h034: reg_rd_data_common_next = proposal_sink_beat_count; // PROPOSAL_SINK_BEAT_COUNT
+            RBB_COMMON + 12'h038: reg_rd_data_common_next = proposal_sink_error_count; // PROPOSAL_SINK_ERROR_COUNT
+
             // replica MAC table entries
             // replica 0
             RBB_COMMON + 12'h100 + 0: reg_rd_data_common_next = replica_mac_lo[0]; // REPLICA_MAC_LO[0]
@@ -563,6 +576,7 @@ always @* begin
             // replica 6
             RBB_COMMON + 12'h100 + 48: reg_rd_data_common_next = replica_mac_lo[6]; // REPLICA_MAC_LO[6]
             RBB_COMMON + 12'h100 + 52: reg_rd_data_common_next = replica_mac_hi[6]; // REPLICA_MAC_HI[6]
+
             default: begin
                 reg_rd_data_common_next = 0; // invalid address, return 0
                 reg_rd_ack_common_next = 1'b0; // do not acknowledge
@@ -673,14 +687,51 @@ always @(posedge clk) begin
     end
 end
 
-// --------------------------------------------------------------
-//                 DMA proposal queue
-// --------------------------------------------------------------
+// ==============================================================
+//                      SSR CORE LOGIC
+// ==============================================================
 
-proposal_queue #(
+
+// ==============================================================
+//                          TX datapath
+// ==============================================================
+
+// wires for proposal_dam_reader -> proposal_buffer
+wire [RAM_SEG_COUNT*RAM_SEG_BE_WIDTH-1:0]    proposal_buf_wr_be;
+wire [RAM_SEG_COUNT*RAM_SEG_ADDR_WIDTH-1:0]  proposal_buf_wr_addr;
+wire [RAM_SEG_COUNT*RAM_SEG_DATA_WIDTH-1:0]  proposal_buf_wr_data;
+wire [RAM_SEG_COUNT-1:0]                     proposal_buf_wr_valid;
+wire [RAM_SEG_COUNT-1:0]                     proposal_buf_wr_ready;
+wire [RAM_SEG_COUNT-1:0]                     proposal_buf_wr_done;
+
+wire                            proposal_tail_slot_valid;
+wire [RAM_ADDR_WIDTH-1:0]       proposal_tail_slot_addr;
+wire [DMA_LEN_WIDTH-1:0]        proposal_tail_slot_len;
+
+wire proposal_tail_commit_valid;
+wire proposal_tail_commit_ready;
+
+// proposal -> tx_engine/sink
+wire [RAM_SEG_COUNT*RAM_SEG_DATA_WIDTH-1:0]     proposal_buf_rd_data;
+wire [RAM_SEG_COUNT*RAM_SEG_BE_WIDTH-1:0]       proposal_buf_rd_be;
+wire                                            proposal_buf_rd_valid;
+wire                                            proposal_buf_rd_ready;
+wire                                            proposal_buf_tx_last;
+wire [DMA_LEN_WIDTH-1:0]                        proposal_buf_tx_len;
+
+// sink control
+wire proposal_sink_enable;
+wire proposal_sink_clear;
+
+assign proposal_sink_enable = 1;
+assign proposal_sink_clear = 0;
+
+// ------------------------------------------------
+//      instance of proposal DMA reader
+// ------------------------------------------------
+proposal_dma_reader #(
     .REG_ADDR_WIDTH(REG_ADDR_WIDTH),
     .REG_DATA_WIDTH(REG_DATA_WIDTH),
-    .REG_STRB_WIDTH(REG_STRB_WIDTH),
     .RB_BASE_ADDR(RBB_PROPOSAL_QUEUE),
 
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH),
@@ -692,28 +743,32 @@ proposal_queue #(
     .RAM_SEG_COUNT(RAM_SEG_COUNT),
     .RAM_SEG_DATA_WIDTH(RAM_SEG_DATA_WIDTH),
     .RAM_SEG_BE_WIDTH(RAM_SEG_BE_WIDTH),
-    .RAM_SEG_ADDR_WIDTH(RAM_SEG_ADDR_WIDTH),
-    .RAM_PIPELINE(RAM_PIPELINE)
+    .RAM_PIPELINE(RAM_PIPELINE),
+
+    .RAM_SEL_PROP(RAM_SEL_PROP),
+    .DMA_TAG_PROP(DMA_TAG_PROP),
+
+    .PROPOSAL_SLOT_BYTES(PROPOSAL_SLOT_BYTES)
 )
-proposal_queue_inst (
+proposal_dma_reader_inst (
     .clk(clk),
     .rst(rst),
 
-    // Control/status register interface
+    // CSR interface
+    .reg_wr_en(reg_wr_en_proposal_queue),
     .reg_wr_addr(reg_wr_addr),
     .reg_wr_data(reg_wr_data),
     .reg_wr_strb(reg_wr_strb),
-    .reg_wr_en(reg_wr_en_proposal_queue),
     .reg_wr_wait(reg_wr_wait_proposal_queue),
     .reg_wr_ack(reg_wr_ack_proposal_queue),
 
-    .reg_rd_addr(reg_rd_addr),
     .reg_rd_en(reg_rd_en_proposal_queue),
+    .reg_rd_addr(reg_rd_addr),
     .reg_rd_data(reg_rd_data_proposal_queue),
     .reg_rd_wait(reg_rd_wait_proposal_queue),
     .reg_rd_ack(reg_rd_ack_proposal_queue),
 
-    // DAM read descriptor output interface
+    // DMA read descriptor output interface
     .m_axis_dma_read_desc_dma_addr(m_axis_data_dma_read_desc_dma_addr),
     .m_axis_dma_read_desc_ram_sel(m_axis_data_dma_read_desc_ram_sel),
     .m_axis_dma_read_desc_ram_addr(m_axis_data_dma_read_desc_ram_addr),
@@ -727,83 +782,130 @@ proposal_queue_inst (
     .s_axis_dma_read_desc_status_error(s_axis_data_dma_read_desc_status_error),
     .s_axis_dma_read_desc_status_valid(s_axis_data_dma_read_desc_status_valid),
 
-    // DMA RAM interface (data)
+    // RAM write interface
     .dma_ram_wr_cmd_sel(data_dma_ram_wr_cmd_sel),
     .dma_ram_wr_cmd_be(data_dma_ram_wr_cmd_be),
     .dma_ram_wr_cmd_addr(data_dma_ram_wr_cmd_addr),
     .dma_ram_wr_cmd_data(data_dma_ram_wr_cmd_data),
     .dma_ram_wr_cmd_valid(data_dma_ram_wr_cmd_valid),
     .dma_ram_wr_cmd_ready(data_dma_ram_wr_cmd_ready),
-    .dma_ram_wr_done(data_dma_ram_wr_done)
+    .dma_ram_wr_done(data_dma_ram_wr_done),
+
+    // proposal buffer write interface
+    .buf_wr_be(proposal_buf_wr_be),
+    .buf_wr_data(proposal_buf_wr_data),
+    .buf_wr_addr(proposal_buf_wr_addr),
+    .buf_wr_valid(proposal_buf_wr_valid),
+    .buf_wr_ready(proposal_buf_wr_ready),
+    .buf_wr_done(proposal_buf_wr_done),
+
+    // proposal tail slot interface
+    .tail_slot_valid(proposal_tail_slot_valid),
+    .tail_slot_addr(proposal_tail_slot_addr),
+    .tail_slot_len(proposal_tail_slot_len),
+
+    // proposal tail commit interface
+    .commit_valid(proposal_tail_commit_valid),
+    .commit_ready(proposal_tail_commit_ready)
 );
 
-// --------------------------------------------------------------
-//                 DMA commit queue
-// --------------------------------------------------------------
 
-commit_queue #(
-    .REG_ADDR_WIDTH(REG_ADDR_WIDTH),
-    .REG_DATA_WIDTH(REG_DATA_WIDTH),
-    .REG_STRB_WIDTH(REG_STRB_WIDTH),
-    .RB_BASE_ADDR(RBB_COMMIT_QUEUE),
-
-    .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH),
-    .DMA_IMM_ENABLE(DMA_IMM_ENABLE),
-    .DMA_IMM_WIDTH(DMA_IMM_WIDTH),
+// -------------------------------------------------
+//     instance of proposal buffer
+// -------------------------------------------------
+proposal_buffer #(
     .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
-    .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
 
-    .RAM_SEL_WIDTH(RAM_SEL_WIDTH),
     .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH),
     .RAM_SEG_COUNT(RAM_SEG_COUNT),
     .RAM_SEG_DATA_WIDTH(RAM_SEG_DATA_WIDTH),
     .RAM_SEG_BE_WIDTH(RAM_SEG_BE_WIDTH),
-    .RAM_SEG_ADDR_WIDTH(RAM_SEG_ADDR_WIDTH),
-    .RAM_PIPELINE(RAM_PIPELINE)
+    .RAM_PIPELINE(RAM_PIPELINE),
+
+    .PROPOSAL_SLOT_BYTES(PROPOSAL_SLOT_BYTES),
+    .PROPOSAL_SLOT_COUNT(PROPOSAL_SLOT_COUNT)
 )
-commit_queue_inst (
+proposal_buffer_inst (
     .clk(clk),
     .rst(rst),
 
-    // Control/status register interface
-    .reg_wr_addr(reg_wr_addr),
-    .reg_wr_data(reg_wr_data),
-    .reg_wr_strb(reg_wr_strb),
-    .reg_wr_en(reg_wr_en_commit_queue),
-    .reg_wr_wait(reg_wr_wait_commit_queue),
-    .reg_wr_ack(reg_wr_ack_commit_queue),
+    // write interface from proposal DMA reader
+    .buf_wr_be(proposal_buf_wr_be),
+    .buf_wr_data(proposal_buf_wr_data),
+    .buf_wr_addr(proposal_buf_wr_addr),
+    .buf_wr_valid(proposal_buf_wr_valid),
+    .buf_wr_ready(proposal_buf_wr_ready),
+    .buf_wr_done(proposal_buf_wr_done),
 
-    .reg_rd_addr(reg_rd_addr),
-    .reg_rd_en(reg_rd_en_commit_queue),
-    .reg_rd_data(reg_rd_data_commit_queue),
-    .reg_rd_wait(reg_rd_wait_commit_queue),
-    .reg_rd_ack(reg_rd_ack_commit_queue),
+    // proposal tail slot interface
+    .tail_slot_valid(proposal_tail_slot_valid),
+    .tail_slot_addr(proposal_tail_slot_addr),
+    .tail_slot_len(proposal_tail_slot_len),
 
-    // DMA write descriptor output interface
-    .m_axis_dma_write_desc_dma_addr(m_axis_data_dma_write_desc_dma_addr),
-    .m_axis_dma_write_desc_ram_sel(m_axis_data_dma_write_desc_ram_sel),
-    .m_axis_dma_write_desc_ram_addr(m_axis_data_dma_write_desc_ram_addr),
-    .m_axis_dma_write_desc_imm(m_axis_data_dma_write_desc_imm),
-    .m_axis_dma_write_desc_imm_en(m_axis_data_dma_write_desc_imm_en),
-    .m_axis_dma_write_desc_len(m_axis_data_dma_write_desc_len),
-    .m_axis_dma_write_desc_tag(m_axis_data_dma_write_desc_tag),
-    .m_axis_dma_write_desc_valid(m_axis_data_dma_write_desc_valid),
-    .m_axis_dma_write_desc_ready(m_axis_data_dma_write_desc_ready),
+    // proposal tail commit interface
+    .tail_commit_valid(proposal_tail_commit_valid),
+    .tail_commit_ready(proposal_tail_commit_ready),
 
-    // DMA write descriptor status input interface
-    .s_axis_dma_write_status_tag(s_axis_data_dma_write_desc_status_tag),
-    .s_axis_dma_write_status_error(s_axis_data_dma_write_desc_status_error),
-    .s_axis_dma_write_status_valid(s_axis_data_dma_write_desc_status_valid),
-
-    // DMA RAM read interface
-    .dma_ram_rd_cmd_sel(data_dma_ram_rd_cmd_sel),
-    .dma_ram_rd_cmd_addr(data_dma_ram_rd_cmd_addr),
-    .dma_ram_rd_cmd_valid(data_dma_ram_rd_cmd_valid),
-    .dma_ram_rd_cmd_ready(data_dma_ram_rd_cmd_ready),
-    .dma_ram_rd_resp_data(data_dma_ram_rd_resp_data),
-    .dma_ram_rd_resp_valid(data_dma_ram_rd_resp_valid),
-    .dma_ram_rd_resp_ready(data_dma_ram_rd_resp_ready)
+    // read interface to tx engine
+    .buf_rd_data(proposal_buf_rd_data),
+    .buf_rd_be(proposal_buf_rd_be),
+    .buf_rd_valid(proposal_buf_rd_valid),
+    .buf_rd_ready(proposal_buf_rd_ready),
+    .buf_tx_last(proposal_buf_tx_last),
+    .buf_tx_len(proposal_buf_tx_len)
 );
+
+// -------------------------------------------------
+//     instance of proposal buffer sink
+// -------------------------------------------------
+proposal_buffer_sink #(
+    .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
+
+    .RAM_SEG_COUNT(RAM_SEG_COUNT),
+    .RAM_SEG_DATA_WIDTH(RAM_SEG_DATA_WIDTH),
+    .RAM_SEG_BE_WIDTH(RAM_SEG_BE_WIDTH),
+
+    .PROPOSAL_SLOT_BYTES(PROPOSAL_SLOT_BYTES)
+)
+proposal_buffer_sink_inst (
+    .clk(clk),
+    .rst(rst),
+
+    // read interface from proposal buffer
+    .buf_rd_data(proposal_buf_rd_data),
+    .buf_rd_be(proposal_buf_rd_be),
+    .buf_rd_valid(proposal_buf_rd_valid),
+    .buf_rd_ready(proposal_buf_rd_ready),
+    .buf_tx_last(proposal_buf_tx_last),
+    .buf_tx_len(proposal_buf_tx_len),
+
+    // Control/status outputs
+    .sink_enable(proposal_sink_enable),
+    .sink_clear(proposal_sink_clear),
+
+    .sink_slot_count(proposal_sink_slot_count),
+    .sink_beat_count(proposal_sink_beat_count),
+    .sink_error_count(proposal_sink_error_count)
+);
+
+// ==============================================================
+//                          RX datapath
+// ==============================================================
+assign reg_wr_wait_commit_queue = 0;
+assign reg_wr_ack_commit_queue = reg_wr_en_commit_queue; // acknowledge immediately, no wait states
+
+assign reg_rd_wait_commit_queue = 0;
+assign reg_rd_ack_commit_queue = reg_rd_en_commit_queue; // acknowledge immediately, no wait states
+assign reg_rd_data_commit_queue = 0; // no data to return for commit queue
+
+assign m_axis_data_dma_write_desc_dma_addr = 0;
+assign m_axis_data_dma_write_desc_ram_sel = 0;
+assign m_axis_data_dma_write_desc_ram_addr = 0;
+assign m_axis_data_dma_write_desc_imm = 0;
+assign m_axis_data_dma_write_desc_imm_en = 0;
+assign m_axis_data_dma_write_desc_len = 0;
+assign m_axis_data_dma_write_desc_tag = 0;
+assign m_axis_data_dma_write_desc_valid = 0;
 
 // --------------------------------------------------------------
 //                 Tx Modules
