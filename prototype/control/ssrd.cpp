@@ -42,7 +42,14 @@
  *   ptp4l -i ctl_iface -H -2 [-s]              hardware timestamps, L2; -s
  *                                              unless this node is the
  *                                              cluster's grandmaster
- *   phc2sys -s ctl_iface -c CLOCK_REALTIME -w  the host clock follows the PHC
+ *   phc2sys -s ctl_iface -c CLOCK_REALTIME -w  only with [cluster] phc2sys = 1
+ *
+ * phc2sys is OFF by default (2026-10-05). CLOCK_REALTIME is the machine's,
+ * not ours: on the lab hosts ntpd steers it, and on the GPU servers a lab PTP
+ * service (ptp4l-nccl, gpu-01 its grandmaster, CLOCK_REALTIME its source)
+ * depends on it - our phc2sys fighting it dragged that whole PTP domain by
+ * up to 2 s. Nothing of ours needs the mirror: the core reads the PHC, and
+ * ssr-bench keeps its own CLOCK_MONOTONIC_RAW -> PHC mapping.
  *
  * (mqnic sets the PHC from the system time at probe, so the grandmaster's
  * free-running PHC is already wall-clock time.) GetStatus asks ptp4l (pmc
@@ -59,6 +66,7 @@
  * the device is the /dev/ssrN on the same card as ctl_iface (a host may hold
  * two SSR cards): both hang off one PCI device in sysfs.
  */
+#include <cmath>
 #include "ssr_cfg.h"
 #include "ssr_control.grpc.pb.h"
 
@@ -101,13 +109,14 @@ pid_t spawn(std::vector<const char *> argv)
 }
 
 /* ptp4l and phc2sys on the control port; see the header. */
-void start_ptp(const char *iface, bool gm)
+void start_ptp(const char *iface, bool gm, bool phc2sys)
 {
     std::vector<const char *> ptp4l = {"ptp4l", "-i", iface, "-H", "-2", "-m", "-q"};
     if (!gm)
         ptp4l.push_back("-s");
     spawn(ptp4l);
-    spawn({"phc2sys", "-s", iface, "-c", "CLOCK_REALTIME", "-w", "-m", "-q"});
+    if (phc2sys)
+        spawn({"phc2sys", "-s", iface, "-c", "CLOCK_REALTIME", "-w", "-m", "-q"});
 }
 
 grpc::Status errno_status(const char *what, int err)
@@ -156,27 +165,54 @@ Ptp ptp_query(const std::string &uds)
  * core and the tx engine compare against. docs/round_structure.md section 3
  * and docs/count_ack.md section 5 are the argument; this is the arithmetic:
  *
- *   frame_ns     one 4 KiB frame on the wire (327 at 100G)
+ *   frame_ns     one fragment on the wire: 4096 B of frame plus FCS, preamble and
+ *                inter-frame gap, 4120 B (329.6 ns at 100G; 327 until 2026-10-06,
+ *                which left out the 24 B)
  *   ctrl_ns      one 64 B control frame (6)
- *   tx_start     guard + settle. Our control frame carries the counts of the
- *                previous round, which are final once the last fragment has
- *                landed and the tracker has settled - and the cutoff already
- *                guarantees every fragment lands before the boundary, skew
- *                included. The guard keeps a fast peer's control frame from
- *                reaching us before our own boundary. The old dead zone of a
- *                whole prop here dated from before the cutoff existed, when
- *                payload ran to the boundary and its tail was still in flight
- *                (docs/round_structure.md 2); count_ack.md 5 carried it over
- *                unexamined, and on the board it cost a full one-hop delay of
- *                every round for nothing.
+ *   tx_start     settle. Our control frame carries the counts of the previous
+ *                round, which are final once the last fragment has landed and
+ *                the tracker has settled - and the cutoff already guarantees
+ *                every fragment lands before the boundary, skew included. Two
+ *                terms used to sit here and both are gone: a dead zone of a
+ *                whole prop (round_structure.md 2's reasoning from before the
+ *                cutoff existed, when payload ran to the boundary; count_ack.md
+ *                5 carried it over unexamined and on the board it cost a
+ *                one-hop delay per round) and a guard, meant to keep a fast
+ *                peer's control frame from reaching us before our own boundary.
+ *                That needs the frame to cross the fabric in less than the
+ *                clock skew; measured, the hop is 2.5 us against a skew of tens
+ *                of ns, so the fabric absorbs the skew on its own and the guard
+ *                belongs where it is still needed: in the deadline (2026-10-03,
+ *                the author's observation). Checked below as prop > 2 guard.
  *   deadline     a peer's control frame left at its tx_start on a clock up to
- *                guard behind ours, arrived prop later, N-1 of them serialised,
- *                and the ladder's settle
+ *                guard behind ours, arrived ctrl_prop later, N-1 of them
+ *                serialised, and the ladder's settle. ctrl_prop is the CONTROL
+ *                frame's one-hop delay, apart from prop: at tx_start the egress
+ *                queues are empty (the cutoff saw to that), so a 64 B control
+ *                frame crosses in ~1.6 us, while a 4 KiB fragment takes ~2.5 us
+ *                and may wait behind another peer's fragment at the receiver's
+ *                egress (2026-10-05). Defaults to prop.
+ *   prop         the FRAGMENT's one-hop delay UNDER LOAD, egress queueing
+ *                included: measured max 3.2 us at 20 % load against 2.88 at
+ *                4000 req/s; a prop set from the unloaded figure let a fragment
+ *                started just before the cutoff land after a peer's boundary,
+ *                that peer's count fell one short and it halted (2026-10-05)
  *   pay_gap      after our control frame, before payload: 2*guard + ctrl_ns,
  *                so our payload cannot queue ahead of a late peer's control
  *                frame at a switch egress
- *   pace_gap     the rate cap: (N-2) frame times of silence per fragment,
- *                so a receiver taking from N-1 peers never exceeds line rate
+ *   pace_gap     the rate cap: a fragment every (N-1) frame times (plus
+ *                PACE_MARGIN), so a receiver taking from N-1 peers never
+ *                exceeds line rate. The tx engine loads the gap when the
+ *                frame's last beat leaves it, and the 512-bit bus hands a
+ *                4096-B frame over in TX_BUS_CYCLES, faster than the wire, so
+ *                the gap is the period MINUS the bus time, not (N-2) frame
+ *                times: with (N-2) frame times the sender spaced fragments
+ *                592 ns apart instead of 659 (measured from t3, 2026-10-06),
+ *                two peers overfilled a receiver's port by 12 % for as long as
+ *                they both sent, its egress queue grew ~70 ns a fragment pair,
+ *                the hop reached 4.6 us at 43 fragments a round, past prop_ns,
+ *                and a late fragment halted a node. If the bus stalls the
+ *                period only grows, which is safe
  *   cutoff       the last start whose fragment is counted at every peer
  *                before that peer's boundary
  *
@@ -185,9 +221,14 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
 {
     const long long round = cfg.num("cluster", "round_ns"), prop = cfg.num("cluster", "prop_ns"),
                     guard = cfg.num("cluster", "guard_ns"), frags = cfg.num("cluster", "frags_per_round");
+    const long long ctrl_prop = cfg.s.at("cluster").count("ctrl_prop_ns") ? cfg.num("cluster", "ctrl_prop_ns") : prop;
     const long long settle = info.settle_ns, clk = info.clk_mhz, rate = info.line_rate_gbps;
-    const long long frame_bits = 4096 * 8, ctrl_bits = 64 * 8;
-    const long long frame_ns = frame_bits / rate, ctrl_ns = (ctrl_bits + rate - 1) / rate;
+    const long long wire_bits = (4096 + 4 + 8 + 12) * 8, ctrl_bits = 64 * 8;     /* + FCS, preamble, IFG */
+    const long long frame_ns = (wire_bits + rate - 1) / rate, ctrl_ns = (ctrl_bits + rate - 1) / rate;
+    /* The tx engine's time for one 4096-B frame on its 512-bit bus: 64 beats and
+     * two cycles of the FSM (592 ns spacing measured = 66 + 82 cycles at 250 MHz). */
+    const long long TX_BUS_CYCLES = 66;
+    const double PACE_MARGIN = 0.02;   /* the senders' combined rate at 98 % of the port: its queue drains */
     auto cycles = [&](long long ns) { return (ns * clk + 999) / 1000; };
     auto fail = [](const std::string &why) { fprintf(stderr, "ssr.cfg: %s\n", why.c_str()); exit(2); };
 
@@ -199,20 +240,28 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     memcpy(c.src_mac, mac, 6);
     c.round_ns = round;
     c.rounds_per_sec = 1000000000LL / round;
-    c.tx_start_ns = guard + settle;
-    c.ctrl_deadline_ns = c.tx_start_ns + guard + prop + (node_count - 1) * ctrl_ns + settle;
+    c.tx_start_ns = settle;
+    c.ctrl_deadline_ns = c.tx_start_ns + guard + ctrl_prop + (node_count - 1) * ctrl_ns + settle;
     c.pay_gap = cycles(2 * guard + ctrl_ns);
-    c.pace_gap = (frame_bits * (node_count - 2) * clk + rate * 1000 - 1) / (rate * 1000);
+    {
+        const double period_cycles = (double)wire_bits * (node_count - 1) / rate * clk / 1000.0 * (1.0 + PACE_MARGIN);
+        const long long pace = (long long)ceil(period_cycles) - TX_BUS_CYCLES;
+        c.pace_gap = pace > 0 ? pace : 0;
+    }
     c.pay_cutoff_ns = round - frame_ns - prop - guard - settle;
     c.frags_per_round = frags;
+    c.probe = cfg.s.at("cluster").count("probe") ? (uint32_t)cfg.num("cluster", "probe") : 1;
 
-    const long long pay_gap_ns = c.pay_gap * 1000 / clk, pace_gap_ns = c.pace_gap * 1000 / clk;
-    const long long last_start = c.tx_start_ns + ctrl_ns + pay_gap_ns + (frags - 1) * (frame_ns + pace_gap_ns);
+    const long long pay_gap_ns = c.pay_gap * 1000 / clk;
+    const long long period_ns = (TX_BUS_CYCLES + c.pace_gap) * 1000 / clk;     /* start to start, as sent */
+    const long long last_start = c.tx_start_ns + ctrl_ns + pay_gap_ns + (frags - 1) * period_ns;
     if (node_count < 2 || node_count > 8) fail("node count must be 2..8 (the ack vector is 8 bytes)");
     if (node_id >= node_count) fail("node id past the node count");
     if (c.quorum < 1 || c.quorum > node_count) fail("quorum must be 1..N");
     if (1000000000LL % round) fail("round_ns must divide 1e9, or every second ends with a short round");
-    if (c.ctrl_deadline_ns <= c.tx_start_ns + prop) fail("no control frame could ever be in time: raise round_ns or cut prop_ns");
+    if (c.ctrl_deadline_ns <= c.tx_start_ns + ctrl_prop) fail("no control frame could ever be in time: raise round_ns or cut prop_ns");
+    if (ctrl_prop <= 2 * guard) fail("ctrl_prop_ns must exceed twice guard_ns: the fabric delay is what keeps a fast peer's control frame from arriving before our boundary");
+    if (prop <= 2 * guard) fail("prop_ns must exceed twice guard_ns: the fabric delay is what keeps a fast peer's control frame from arriving before our boundary");
     if (c.ctrl_deadline_ns + info.eval_settle_cycles * 1000 / clk + 100 >= round)
         fail("the control deadline plus the evaluation settle leaves no payload period");
     if (c.pay_cutoff_ns <= c.tx_start_ns) fail("the payload cutoff is before the control frame: round_ns is too short");
@@ -225,10 +274,10 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
              std::to_string(last_start) + " ns, past the cutoff at " + std::to_string(c.pay_cutoff_ns) +
              " ns; fewer frags_per_round or a longer round_ns");
     printf("round: %u ns, N %u, quorum %u; ctrl frame at %u, deadline %u, payload [%lld, %u], %u frags, "
-           "pace %u cycles, skew gap %u cycles (prop %lld, guard %lld, settle %lld, frame %lld ns)\n",
+           "pace %u cycles (a fragment every %lld ns), skew gap %u cycles (prop %lld, ctrl_prop %lld, guard %lld, settle %lld, frame %lld ns), probe %s\n",
            c.round_ns, node_count, c.quorum, c.tx_start_ns, c.ctrl_deadline_ns,
-           c.tx_start_ns + ctrl_ns + pay_gap_ns, c.pay_cutoff_ns, c.frags_per_round, c.pace_gap, c.pay_gap,
-           prop, guard, settle, frame_ns);
+           c.tx_start_ns + ctrl_ns + pay_gap_ns, c.pay_cutoff_ns, c.frags_per_round, c.pace_gap, period_ns, c.pay_gap,
+           prop, ctrl_prop, guard, settle, frame_ns, c.probe ? "on" : "off");
     return c;
 }
 
@@ -353,6 +402,12 @@ private:
         out->set_halt_witness(s.halt_witness);
         out->set_fault(s.fault);
         out->set_seq(s.seq);
+        out->set_tx_ctrl_tod(s.tx_ctrl_tod);
+        out->set_tx_mac_tod(s.tx_mac_tod);
+        for (int k = 0; k < 8; k++) {
+            out->add_rx_mac_tod(s.rx_mac_tod[k]);
+            out->add_rx_ladder_tod(s.rx_ladder_tod[k]);
+        }
 
         Ptp p;
         { std::scoped_lock lock(ptp_mu_); p = ptp_; }
@@ -441,7 +496,8 @@ int main(int argc, char **argv)
 
     int st;
     waitpid(spawn({"ip", "-n", ssr_netns.c_str(), "link", "set", ssr_iface.c_str(), "up"}), &st, 0);
-    start_ptp(ctl_iface.c_str(), gm);
+    start_ptp(ctl_iface.c_str(), gm,
+              cfg.s.at("cluster").count("phc2sys") && cfg.num("cluster", "phc2sys") != 0);
 
     Node node(&dev, "/var/run/ptp4l");
     grpc::ServerBuilder builder;

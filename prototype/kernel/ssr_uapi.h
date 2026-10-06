@@ -91,6 +91,7 @@ struct ssr_config {
 	__u32 pace_gap;             /* cycles between our fragments */
 	__u32 pay_gap;              /* cycles from our control frame to our first fragment */
 	__u32 frags_per_round;      /* <= region_pages */
+	__u32 probe;                /* 1: stamp the latency probe into every fragment's payload */
 };
 
 struct ssr_activate {
@@ -123,6 +124,12 @@ struct ssr_status {
 	__u32 prop_consumer;
 	__u32 dlv_status;
 	__u64 seq;                  /* the next verdict record's seq */
+	/* the latency probes (SSR_REG_TX_CTRL_TOD_LO ..): ToDs of the PHC as
+	 * sec << 32 | ns, control frames only; 0 until one has been seen */
+	__u64 tx_ctrl_tod;          /* our last control frame left the tx engine */
+	__u64 tx_mac_tod;           /* the MAC finished sending our last frame */
+	__u64 rx_mac_tod[8];        /* the MAC finished receiving peer k's last control frame */
+	__u64 rx_ladder_tod[8];     /* it reached the receive ladder */
 };
 
 /* SSR_REG_ROUND_COUNT_LO (0x400) .. SSR_REG_VERDICT_STALE (0x534), one word each. */
@@ -168,5 +175,18 @@ struct ssr_delivery {
 #define SSR_IOC_RESET_CURSOR    _IO(SSR_IOC_MAGIC, 0x0a)     /* read() continues from the hardware's next seq */
 #define SSR_IOC_ENABLE          _IO(SSR_IOC_MAGIC, 0x0b)     /* timing on, no run: CUR_ROUND follows the PHC */
 #define SSR_IOC_CONFIGURE       _IOW(SSR_IOC_MAGIC, 0x0c, struct ssr_config)   /* the cluster and the round */
+#define SSR_IOC_SET_TX_MODE     _IOW(SSR_IOC_MAGIC, 0x0d, __u32)   /* SSR_TX_MODE_*: how write() checks for room */
+
+/* How write() finds room in the proposal ring. Both stay, so the two kernel
+ * paths can be measured side by side (the bench's --mode copy / copyfast):
+ *   LAZY       (default) our own producer copy, the consumer register read
+ *              only when the ring looks full: a syscall, a 4 KiB copy and a
+ *              posted doorbell per piece.
+ *   REG_READS  PROP_PRODUCER, PROP_CONSUMER and PROP_STATUS read on every
+ *              call, as write() did until 2026-10-06: three non-posted PCIe
+ *              round trips, ~2.5 of its 3.2 us, a single writer capped at
+ *              ~290k pieces/s. */
+#define SSR_TX_MODE_LAZY        0
+#define SSR_TX_MODE_REG_READS   1
 
 #endif /* SSR_UAPI_H */

@@ -27,8 +27,10 @@ prototype/
                           domains, PTP) in logical ids; render-cfg.py writes ssr.cfg's node
                           sections from ncs-fabric's resolved topology
 ```
-Every build (kernel, control, bench) goes to `/var/tmp/$USER/ssr/<hostname>/`: the
-tree is shared over NFS and the kernel module is per host kernel.
+Every build (kernel, control, bench) goes to its directory's `bin/` (ignored by git).
+The tree is shared over NFS; the kernel module is per host kernel and lands in
+`kernel/bin/<kernel release>/`, so `make -C kernel` again on every host, while `control/bin` and `bench/bin` (static binaries) are built
+once and shared.
 
 ## The pieces
 
@@ -85,3 +87,12 @@ Each step fails on its own if the previous one is wrong.
    DMA reads, the control and payload frames leaving, and the halt record. Then three nodes.
 
 `fpga/docs/host_driver.md` §5 has the commands.
+
+On the testbed, steps 2-4 and a run are one command (2026-10-06):
+`prototype/testbed/deploy.py [--mqnic] [--ssrd | --run] [--skip-build] [--dry-run]` builds the
+module on every `[nodeN]` host of `control/ssr.cfg` (one build per kernel release), stops ssrd,
+reloads `mqnic_app_ssr` (and `mqnic` with `--mqnic`: every card on that host, so not while
+someone else uses the host's other card), reruns ncs-fabric's netns step where an interface
+left its namespace, checks srcversion / `/dev/ssrN` / links / control pings, and with `--run`
+starts ssrd (log in `/var/tmp/$USER/ssr/ssrd.log`) and does ssrctl prepare + start. It refuses
+while an ssr-bench runs anywhere.

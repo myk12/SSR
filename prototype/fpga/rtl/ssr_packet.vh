@@ -92,6 +92,23 @@ localparam integer SSR_ACK_BYTES      = 8;
 localparam integer SSR_OFF_RESERVED   = 44;
 localparam integer SSR_OFF_PAYLOAD    = 64;
 
+// THE LATENCY PROBE. A research prototype measures itself: when CFG_PROBE
+// (ssr_csr 0x070) is set, the dataplane writes three PHC times into the FIRST
+// BEAT OF THE PAYLOAD of every fragment, at these offsets from the payload's
+// start, each 6 bytes {sec[15:0], ns[31:0]} big-endian:
+//   ts_arrive  the fragment's proposal slot committed (its DMA read finished)
+//   ts_tx      ssr_tx_engine composed its header (it is leaving the app block)
+//   ts_rx      the RECEIVER's ssr_rx_engine saw it (written on the way to the
+//              page, so the page carries it; the wire carries zero)
+// The application (bench/ssr_bench.c) owns bytes 0..31 of that beat - an id
+// and its own timestamps - and reads all of them back from the page. With
+// CFG_PROBE clear the payload passes untouched, which is what an application
+// that is not measuring wants.
+localparam integer SSR_PROBE_OFF_TS_ARRIVE = 32;
+localparam integer SSR_PROBE_OFF_TS_TX     = 38;
+localparam integer SSR_PROBE_OFF_TS_RX     = 44;
+localparam integer SSR_W_TS                = 48;
+
 // ---------------------------------------------------------------- frame kind
 // A frame has to say what it is from its own contents, not from when it
 // arrived: a payload frame sent at the end of a round is still in flight T_prop

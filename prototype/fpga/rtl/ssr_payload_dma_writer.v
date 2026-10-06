@@ -72,10 +72,10 @@ module ssr_payload_dma_writer #
 
     // log2 of a node's region in host memory: clog2(P_FRAGS_PER_ROUND * 4096).
     // Five fragments is 20 KiB, so 32 KiB, so 15.
-    parameter integer P_REGION_SHIFT   = 15,
+    parameter integer P_REGION_SHIFT   = 18,
 
     // log2 of the ring depth in rounds. Host memory, so 256 or more is cheap.
-    parameter integer P_HOST_DEPTH_LOG2 = 8,
+    parameter integer P_HOST_DEPTH_LOG2 = 6,
 
     // Tags: how many descriptors may be outstanding, and where they sit in the
     // shared tag space. See ssr_dma_tag_pool.

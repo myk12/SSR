@@ -6,6 +6,12 @@
 #   python3 -m ops.tofino_setup --mode domains --manifest prototype/testbed/manifest.yaml
 #   python3 -m ops.manifest resolve prototype/testbed/manifest.yaml | prototype/testbed/render-cfg.py
 #
+# The nodes since 2026-10-06: fpga5 (inet-p4lab-14), fpga1 (inet-p4lab-12),
+# fpga3 (inet-p4lab-13), three identical servers (Xeon Gold 5317, two NUMA nodes,
+# the card at ca:00.0 in a Gen3 x16 slot on NUMA node 1). -13's slot 7 was
+# reseated by IT (x16, no lane errors). 2026-10-05..06 the cluster was fpga5 /
+# fpga7 / fpga8 (the GPU servers); they come back for the N = 4..6 points (E9).
+#
 # Two isolated L2 domains on the switch, one per port of each card. The data
 # domain carries the protocol's broadcast frames and nothing else; the control
 # domain carries PTP, ssrd's gRPC and everything else.
@@ -15,10 +21,10 @@ p4: fabric_basic
 
 domains:
   - name: ssr-data
-    members: [fpga5:p1, fpga3:p1, fpga1:p1]
+    members: [fpga5:p1, fpga1:p1, fpga3:p1]
     forward: [broadcast]
   - name: ssr-ctl
-    members: [fpga5:p2, fpga3:p2, fpga1:p2]
+    members: [fpga5:p2, fpga1:p2, fpga3:p2]
     forward: [unicast, broadcast, ptp]
 
 ptp:
@@ -28,7 +34,7 @@ ptp:
 # SSR's own view of the same endpoints: node ids in this order, the gRPC port.
 # ncs-fabric ignores this section.
 project:
-  nodes: [fpga5, fpga3, fpga1]
+  nodes: [fpga5, fpga1, fpga3]
   data_iface: p1
   ctl_iface: p2
   grpc_port: 50051

@@ -780,7 +780,7 @@ class SSRBench:
         self.arrivals = []          # (round_id, ns into the round) of every SSR header at ssr_rx_engine
         self._watcher = None
 
-    async def bringup(self, *, run_id=SSR_RUN_ID, peer_frags=SSR_PEER_FRAGS, settle_rounds=3):
+    async def bringup(self, *, run_id=SSR_RUN_ID, peer_frags=SSR_PEER_FRAGS, settle_rounds=3, probe=False):
         tb = self.tb
         await tb.init()
         tb.log.info("Init driver")
@@ -796,7 +796,8 @@ class SSRBench:
         # the block is exercised over PCIe without changing what the tests see.
         await self.dev.write_config(node_id=SSR_NODE_ID, node_count=3, round_ns=SSR_ROUND_NS,
                                     tx_start_ns=ssr_sim.TX_START_NS, ctrl_deadline_ns=SSR_CTRL_WINDOW_NS,
-                                    pay_cutoff_ns=3341, pace_gap=82, pay_gap=32, frags_per_round=5)
+                                    pay_cutoff_ns=3341, pace_gap=82, pay_gap=32, frags_per_round=5,
+                                    probe=probe)
         ident = await self.dev.read_identity()
         tb.log.info("SSR identity: %s", ident)
         assert ident.node_id == SSR_NODE_ID and ident.node_count == 3 and ident.round_ns == SSR_ROUND_NS
@@ -1224,6 +1225,58 @@ async def run_test_ssr_halt_recover(dut):
     await dev.proposal.propose(pieces)
     frags = await b.collect_fragments(1)
     assert frags[0][2] == pieces[0]
+    await b.finish()
+
+
+def _tod48(b: bytes) -> int:
+    """{sec[15:0], ns[31:0]} big-endian, as ns."""
+    return int.from_bytes(b[:2], "big") * 1_000_000_000 + int.from_bytes(b[2:6], "big")
+
+
+@cocotb.test()
+async def run_test_ssr_probe(dut):
+    """CFG_PROBE: the dataplane stamps its PHC times into the first payload
+    beat of every fragment (ssr_packet.vh, THE LATENCY PROBE). Ours leave with
+    ts_arrive / ts_tx and a zero ts_rx; a peer's page carries ts_rx with the
+    rest of the beat untouched; the stamps are ordered and plausible; the
+    record's decide_ts follows."""
+    b = await SSRBench(dut).bringup(probe=True)
+    dev, tb = b.dev, b.tb
+    A, X, R = ssr_packet.PROBE_OFF_TS_ARRIVE, ssr_packet.PROBE_OFF_TS_TX, ssr_packet.PROBE_OFF_TS_RX
+
+    def outside(p: bytes) -> bytes:
+        return p[:A] + p[R + 6:]
+
+    # A peer's pages: only ts_rx differs from what it sent, and it is set.
+    delivered = await b.next_record()
+    for node in SSR_PEERS:
+        stream = ssr_peer_stream(node, 0)
+        for i, page in enumerate(delivered.pages[node]):
+            sent = stream[i * ssr_packet.FRAG_BYTES:(i + 1) * ssr_packet.FRAG_BYTES]
+            assert outside(page) == outside(sent), f"node {node} frag {i}: bytes outside the stamps changed"
+            assert page[A:R] == sent[A:R], f"node {node} frag {i}: the receiver touched ts_arrive/ts_tx"
+            assert _tod48(page[R:]) != 0, f"node {node} frag {i}: no ts_rx in the page"
+    assert delivered.record.decide_ts != 0, "the record carries decide_ts"
+    rx_last = max(_tod48(page[R:]) for node in SSR_PEERS for page in delivered.pages[node])
+    assert 0 < delivered.record.decide_ts - rx_last < 3 * SSR_ROUND_NS, \
+        f"decide_ts {delivered.record.decide_ts} vs the last ts_rx {rx_last}: the round is decided one round later"
+
+    # Our fragment on the wire: the two sender stamps, the rest as we wrote it
+    # (ts_rx included: the sender does not zero it, the application does).
+    await b.quiet()
+    piece = bytes((0xC0 + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES))
+    piece = piece[:R] + bytes(6) + piece[R + 6:]
+    await dev.proposal.propose([piece])
+    (rid, idx, payload), = await b.collect_fragments(1)
+    assert outside(payload) == outside(piece), "bytes outside the stamps changed on the way out"
+    assert payload[R:R + 6] == bytes(6), "the sender leaves ts_rx as the application wrote it"
+    arrive, tx = _tod48(payload[A:]), _tod48(payload[X:])
+    # The PHC is not the simulator's clock (it started later), so the stamps
+    # are placed against the PHC times already seen: the peers' ts_rx of the
+    # record above came one to two rounds before the piece was posted.
+    tb.log.info("probe: last ts_rx %d ns, ts_arrive %d ns, ts_tx %d ns", rx_last, arrive, tx)
+    assert 0 < tx - arrive < SSR_ROUND_NS, f"ts_tx - ts_arrive = {tx - arrive} ns: the slot waits at most for its round"
+    assert rx_last < arrive < rx_last + 6 * SSR_ROUND_NS, "ts_arrive is not within a few rounds of the stamps before it"
     await b.finish()
 
 

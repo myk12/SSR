@@ -102,6 +102,7 @@ SSR_DATAPLANE_SRC = $(RTL_DIR)/ssr_dataplane.v \
                     $(RTL_DIR)/ssr_payload_dma_writer.v \
                     $(RTL_DIR)/ssr_dma_tag_pool.v \
                     $(RTL_DIR)/ssr_presence_tracker.v \
+                    $(RTL_DIR)/ssr_probe.v \
                     $(RTL_DIR)/ssr_verdict_dma_writer.v \
                     $(PSDPRAM)
 SSR_DATAPLANE_TB  = $(TB_DIR)/tb_ssr_dataplane.v

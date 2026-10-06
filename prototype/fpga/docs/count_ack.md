@@ -457,3 +457,13 @@ made these instants software's, the change is in `control/ssrd.cpp`
 prop + (N-1)·t_ctrl + settle`, cutoff unchanged. At prop 2000 in a 4000 ns
 round that is a control frame at 82 ns, a deadline at 2176 and three fragments
 in [196, 1591]; the old formula could not fit one.
+
+**Measured (2026-09-28, the payload probe):** one hop, tx engine to the peer's
+rx engine through Corundum, RS-FEC and the Tofino, is 2.47 µs at p50 and 2.52
+at p99 - deterministic to 50 ns. **The guard leaves `tx_start` too
+(2026-10-03):** its purpose there was to keep a fast peer's control frame from
+arriving before our own boundary, which would need the hop to be shorter than
+the clock skew. With the hop at 2.5 µs against a skew of tens of ns the fabric
+absorbs the skew by itself; the guard stays in the deadline, where a slow peer's
+frame still needs it, and in `pay_gap` and the cutoff, which are relative.
+`tx_start = settle` (32 ns); `derive_round` requires `prop > 2·guard`.

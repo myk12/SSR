@@ -6,8 +6,9 @@
  *   payload ring    NIC -> host   2^pay_depth_log2 rounds x N nodes x 2^region_shift
  *   verdict ring    NIC -> host   2^ver_depth_log2 records of 64 B
  *
- * All three are coherent DMA memory: the NIC writes them, the CPU reads them,
- * nobody flushes anything. The verdict ring is primed with seq = ~0 in every
+ * All three are plain pages with a streaming DMA mapping (x86 is coherent, so
+ * the NIC writes them, the CPU reads them, nobody flushes anything); pages
+ * because they have to outlive the device, see LIFETIME in ssr_drv.h. The verdict ring is primed with seq = ~0 in every
  * slot, so "the record with seq s has landed" is exactly "slot s holds seq s"
  * (ring_buffer.md). The hardware consumes nothing; records age out.
  */
@@ -58,7 +59,12 @@ static struct page *ssr_alloc_contig_in(struct device *dev, struct zone *zone, u
 			continue;
 		tries++;
 		/* NOWARN: a busy range is not an error, the next one is tried */
+		/* the third argument was a migratetype until the acr_flags_t rework (6.16) */
+#ifdef ACR_FLAGS_NONE
+		if (alloc_contig_range(pfn, pfn + nr_pages, ACR_FLAGS_NONE, GFP_KERNEL | __GFP_NOWARN) == 0) {
+#else
 		if (alloc_contig_range(pfn, pfn + nr_pages, MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN) == 0) {
+#endif
 			dev_info(dev, "payload ring: %lu pages at pfn 0x%lx (node %d, %d ranges tried)\n",
 				 nr_pages, pfn, zone_to_nid(zone), tries);
 			return first;
@@ -101,48 +107,44 @@ static void ssr_free_contig(struct page *page, unsigned long nr_pages)
  * (The kernel's own name for it changed twice, MAX_ORDER then MAX_PAGE_ORDER.) */
 #define SSR_BUDDY_MAX_BYTES	(PAGE_SIZE << 10)
 
-static int ssr_pay_alloc(struct mqnic_app_ssr *ssr)
+/* ---- one ring: pages, then a DMA mapping ----
+ *
+ * Every ring is plain pages rather than dma_alloc_coherent() memory, for
+ * one reason: the pages must be able to outlive the device. A process that
+ * has them mapped keeps them until it unmaps (see LIFETIME in ssr_drv.h),
+ * while the DMA mapping has to go while the device is still there. Coherent
+ * memory cannot be split that way; pages plus dma_map_page() can. x86 DMA is
+ * cache-coherent, so the streaming mapping needs no sync calls. */
+static struct page *ssr_ring_pages(struct mqnic_app_ssr *ssr, u64 bytes, bool *contig)
 {
-	struct ssr_info *inf = &ssr->info;
-	unsigned long nr_pages = PAGE_ALIGN(inf->pay_ring_bytes) >> PAGE_SHIFT;
+	unsigned long nr_pages = PAGE_ALIGN(bytes) >> PAGE_SHIFT;
+	struct page *page;
 
-	if (inf->pay_ring_bytes <= SSR_BUDDY_MAX_BYTES) {
-		ssr->pay_ring = dma_alloc_coherent(ssr->dma_dev, inf->pay_ring_bytes, &ssr->pay_dma, GFP_KERNEL);
-		return ssr->pay_ring ? 0 : -ENOMEM;
+	if (bytes <= SSR_BUDDY_MAX_BYTES) {
+		*contig = false;
+		return alloc_pages_node(dev_to_node(ssr->dma_dev), GFP_KERNEL | __GFP_ZERO, get_order(bytes));
 	}
-
-	ssr->pay_page = ssr_alloc_contig(ssr->dma_dev, nr_pages);
-	if (!ssr->pay_page) {
-		dev_err(ssr->dev, "no %lu contiguous pages for the payload ring\n", nr_pages);
-		return -ENOMEM;
-	}
-	ssr->pay_dma = dma_map_page(ssr->dma_dev, ssr->pay_page, 0, nr_pages << PAGE_SHIFT, DMA_BIDIRECTIONAL);
-	if (dma_mapping_error(ssr->dma_dev, ssr->pay_dma)) {
-		dev_err(ssr->dev, "cannot map the payload ring for DMA\n");
-		ssr_free_contig(ssr->pay_page, nr_pages);
-		ssr->pay_page = NULL;
-		return -ENOMEM;
-	}
-	ssr->pay_ring = page_address(ssr->pay_page);
-	return 0;
+	*contig = true;
+	page = ssr_alloc_contig(ssr->dma_dev, nr_pages);
+	if (page)
+		memset(page_address(page), 0, nr_pages << PAGE_SHIFT);
+	return page;
 }
 
-static void ssr_pay_free(struct mqnic_app_ssr *ssr)
+static void ssr_ring_pages_free(struct page *page, u64 bytes, bool contig)
 {
-	struct ssr_info *inf = &ssr->info;
-
-	if (!ssr->pay_ring)
+	if (!page)
 		return;
-	if (ssr->pay_page) {
-		unsigned long nr_pages = PAGE_ALIGN(inf->pay_ring_bytes) >> PAGE_SHIFT;
+	if (contig)
+		ssr_free_contig(page, PAGE_ALIGN(bytes) >> PAGE_SHIFT);
+	else
+		__free_pages(page, get_order(bytes));
+}
 
-		dma_unmap_page(ssr->dma_dev, ssr->pay_dma, nr_pages << PAGE_SHIFT, DMA_BIDIRECTIONAL);
-		ssr_free_contig(ssr->pay_page, nr_pages);
-		ssr->pay_page = NULL;
-	} else {
-		dma_free_coherent(ssr->dma_dev, inf->pay_ring_bytes, ssr->pay_ring, ssr->pay_dma);
-	}
-	ssr->pay_ring = NULL;
+static int ssr_ring_map(struct mqnic_app_ssr *ssr, struct page *page, u64 bytes, dma_addr_t *dma)
+{
+	*dma = dma_map_page(ssr->dma_dev, page, 0, PAGE_ALIGN(bytes), DMA_BIDIRECTIONAL);
+	return dma_mapping_error(ssr->dma_dev, *dma) ? -ENOMEM : 0;
 }
 
 /* ---- all three ---- */
@@ -150,29 +152,31 @@ static void ssr_pay_free(struct mqnic_app_ssr *ssr)
 int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 {
 	struct ssr_info *inf = &ssr->info;
+	bool small;
 
 	inf->prop_ring_bytes = (u64)inf->page_bytes << inf->prop_depth_log2;
 	inf->pay_ring_bytes = ((u64)inf->node_count << inf->region_shift) << inf->pay_depth_log2;
 	inf->ver_ring_bytes = (u64)SSR_VERDICT_RECORD_BYTES << inf->ver_depth_log2;
 
-	ssr->prop_ring = dma_alloc_coherent(ssr->dma_dev, inf->prop_ring_bytes, &ssr->prop_dma, GFP_KERNEL);
-	if (!ssr->prop_ring)
-		return -ENOMEM;
-	if (ssr_pay_alloc(ssr))
-		goto fail_prop;
-	ssr->ver_ring = dma_alloc_coherent(ssr->dma_dev, inf->ver_ring_bytes, &ssr->ver_dma, GFP_KERNEL);
-	if (!ssr->ver_ring)
-		goto fail_pay;
-
-	if ((ssr->prop_dma | ssr->pay_dma) & (inf->page_bytes - 1) ||
-	    ssr->ver_dma & (SSR_VERDICT_RECORD_BYTES - 1)) {
-		dev_err(ssr->dev, "ring bases are not page / record aligned\n");
-		dma_free_coherent(ssr->dma_dev, inf->ver_ring_bytes, ssr->ver_ring, ssr->ver_dma);
-		goto fail_pay;
+	ssr->prop_page = ssr_ring_pages(ssr, inf->prop_ring_bytes, &small);
+	ssr->pay_page = ssr_ring_pages(ssr, inf->pay_ring_bytes, &ssr->pay_contig);
+	ssr->ver_page = ssr_ring_pages(ssr, inf->ver_ring_bytes, &small);
+	if (!ssr->prop_page || !ssr->pay_page || !ssr->ver_page) {
+		if (!ssr->pay_page)
+			dev_err(ssr->dev, "no %llu contiguous pages for the payload ring\n",
+				PAGE_ALIGN(inf->pay_ring_bytes) >> PAGE_SHIFT);
+		goto fail_pages;
 	}
-
-	memset(ssr->prop_ring, 0, inf->prop_ring_bytes);
-	memset(ssr->pay_ring, 0, inf->pay_ring_bytes);
+	if (ssr_ring_map(ssr, ssr->prop_page, inf->prop_ring_bytes, &ssr->prop_dma) ||
+	    ssr_ring_map(ssr, ssr->pay_page, inf->pay_ring_bytes, &ssr->pay_dma) ||
+	    ssr_ring_map(ssr, ssr->ver_page, inf->ver_ring_bytes, &ssr->ver_dma)) {
+		dev_err(ssr->dev, "cannot map the rings for DMA\n");
+		goto fail_map;
+	}
+	ssr->rings_mapped = true;
+	ssr->prop_ring = page_address(ssr->prop_page);
+	ssr->pay_ring = page_address(ssr->pay_page);
+	ssr->ver_ring = page_address(ssr->ver_page);
 	ssr_prime_verdict_ring(ssr);
 
 	dev_info(ssr->dev, "rings: proposal %llu KiB @ %pad, payload %llu KiB @ %pad, verdict %llu KiB @ %pad\n",
@@ -181,24 +185,49 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 		 inf->ver_ring_bytes >> 10, &ssr->ver_dma);
 	return 0;
 
-fail_pay:
-	ssr_pay_free(ssr);
-fail_prop:
-	dma_free_coherent(ssr->dma_dev, inf->prop_ring_bytes, ssr->prop_ring, ssr->prop_dma);
-	ssr->prop_ring = NULL;
+fail_map:
+	/* a mapping that succeeded before the one that failed */
+	if (ssr->prop_dma && !dma_mapping_error(ssr->dma_dev, ssr->prop_dma))
+		dma_unmap_page(ssr->dma_dev, ssr->prop_dma, PAGE_ALIGN(inf->prop_ring_bytes), DMA_BIDIRECTIONAL);
+	if (ssr->pay_dma && !dma_mapping_error(ssr->dma_dev, ssr->pay_dma))
+		dma_unmap_page(ssr->dma_dev, ssr->pay_dma, PAGE_ALIGN(inf->pay_ring_bytes), DMA_BIDIRECTIONAL);
+	ssr->prop_dma = ssr->pay_dma = ssr->ver_dma = 0;
+fail_pages:
+	ssr_rings_free_pages(ssr);
 	return -ENOMEM;
+}
+
+/* The DMA mappings go while the device is still there (remove(), or a
+ * reconfiguration that resizes the payload ring). */
+void ssr_rings_unmap(struct mqnic_app_ssr *ssr)
+{
+	struct ssr_info *inf = &ssr->info;
+
+	if (!ssr->rings_mapped)
+		return;
+	dma_unmap_page(ssr->dma_dev, ssr->prop_dma, PAGE_ALIGN(inf->prop_ring_bytes), DMA_BIDIRECTIONAL);
+	dma_unmap_page(ssr->dma_dev, ssr->pay_dma, PAGE_ALIGN(inf->pay_ring_bytes), DMA_BIDIRECTIONAL);
+	dma_unmap_page(ssr->dma_dev, ssr->ver_dma, PAGE_ALIGN(inf->ver_ring_bytes), DMA_BIDIRECTIONAL);
+	ssr->rings_mapped = false;
+}
+
+/* The pages go last: after the last file that could have them mapped has
+ * closed. Touches no device. */
+void ssr_rings_free_pages(struct mqnic_app_ssr *ssr)
+{
+	struct ssr_info *inf = &ssr->info;
+
+	ssr_ring_pages_free(ssr->prop_page, inf->prop_ring_bytes, false);
+	ssr_ring_pages_free(ssr->pay_page, inf->pay_ring_bytes, ssr->pay_contig);
+	ssr_ring_pages_free(ssr->ver_page, inf->ver_ring_bytes, false);
+	ssr->prop_page = ssr->pay_page = ssr->ver_page = NULL;
+	ssr->prop_ring = ssr->pay_ring = ssr->ver_ring = NULL;
 }
 
 void ssr_rings_free(struct mqnic_app_ssr *ssr)
 {
-	struct ssr_info *inf = &ssr->info;
-
-	if (ssr->ver_ring)
-		dma_free_coherent(ssr->dma_dev, inf->ver_ring_bytes, ssr->ver_ring, ssr->ver_dma);
-	ssr_pay_free(ssr);
-	if (ssr->prop_ring)
-		dma_free_coherent(ssr->dma_dev, inf->prop_ring_bytes, ssr->prop_ring, ssr->prop_dma);
-	ssr->ver_ring = ssr->pay_ring = ssr->prop_ring = NULL;
+	ssr_rings_unmap(ssr);
+	ssr_rings_free_pages(ssr);
 }
 
 /* Program the bases and turn the DMA paths on. The core stays disabled: a
@@ -221,6 +250,8 @@ void ssr_rings_hw_setup(struct mqnic_app_ssr *ssr)
 	ssr_writel(ssr, SSR_REG_PROP_DEPTH_LOG2, ssr->info.prop_depth_log2);
 	/* Start from wherever the NIC is: after a reset both indices are 0. */
 	ssr->producer = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+	ssr->consumer_seen = ssr->producer;
+	ssr->producer_stale = false;
 	ssr_writel(ssr, SSR_REG_PROP_PRODUCER, ssr->producer);
 	ssr_writel(ssr, SSR_REG_PROP_CONTROL, SSR_PROP_CTRL_ENABLE);
 
@@ -252,4 +283,18 @@ bool ssr_record_ready(struct mqnic_app_ssr *ssr)
 	if (ready)
 		smp_rmb();  /* the seq field, then the rest of the record */
 	return ready;
+}
+
+/* The record read() is waiting for has landed, or has already been
+ * overwritten by a later one (the slot holds a larger seq): either way the
+ * reader must run. Waiting on ssr_record_ready alone hung read() for good
+ * (-14, 2026-10-06, twice): the poller woke the reader for seq S, the reader
+ * did not get a CPU for > 2 ms, S was overwritten, the wait's condition was
+ * false again and the poller, having woken S once, never woke it again. */
+bool ssr_record_due(struct mqnic_app_ssr *ssr)
+{
+	u64 seq = READ_ONCE(ssr->next_seq);
+	u64 have = ssr_record_seq(ssr_record_ptr(ssr, seq));
+
+	return have != ~0ULL && (s64)(have - seq) >= 0;
 }

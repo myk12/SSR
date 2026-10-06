@@ -111,6 +111,7 @@ module ssr_tx_mux #(
 
     // ---- the SSR frames' own transmit timestamps -------------------------
     output reg  [PTP_TS_WIDTH-1:0]         o_ssr_cpl_ts,
+    output reg                             o_ssr_cpl_pulse = 1'b0,   // one cycle per SSR completion
     output reg  [31:0]                     o_ssr_cpl_count,
     // Counts SSR completions that arrived while a previous one had not been
     // read. Harmless - the newest timestamp simply wins - but a non-zero value
@@ -191,6 +192,7 @@ assign s_axis_tx_cpl_ready = cpl_is_ssr ? 1'b1 : m_axis_tx_cpl_ready;
 reg ssr_cpl_pending_reg = 1'b0;
 
 always @(posedge clk) begin
+    o_ssr_cpl_pulse <= s_axis_tx_cpl_valid && cpl_is_ssr;
     if (s_axis_tx_cpl_valid && cpl_is_ssr) begin
         o_ssr_cpl_ts    <= s_axis_tx_cpl_ts;
         o_ssr_cpl_count <= o_ssr_cpl_count + 32'd1;
@@ -203,6 +205,7 @@ always @(posedge clk) begin
 
     if (rst) begin
         o_ssr_cpl_ts        <= {PTP_TS_WIDTH{1'b0}};
+        o_ssr_cpl_pulse     <= 1'b0;
         o_ssr_cpl_count     <= 32'd0;
         o_ssr_cpl_overrun   <= 32'd0;
         ssr_cpl_pending_reg <= 1'b0;

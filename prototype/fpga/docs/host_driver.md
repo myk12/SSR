@@ -61,10 +61,11 @@ reports latency.
    core disabled, re-reads the identity, and rebuilds the payload ring if the
    node count changed its size.
 2. Allocates the three rings (`ssr_rings.c`): proposal ring `2^prop_depth_log2`
-   entries of 4 KiB (module parameter, default 2^4), payload ring `2^pay_depth_log2 × N
-   × 2^region_shift` (2^8 × 3 × 32 KiB = 24 MiB on this bitstream), verdict ring
+   entries of 4 KiB (module parameter, default 2^6), payload ring `2^pay_depth_log2 × N
+   × 2^region_shift` (2^6 × 3 × 256 KiB = 48 MiB on the 2026-10 bitstream; 2^8 × 3 × 32 KiB =
+   24 MiB on rev 101), verdict ring
    `2^ver_depth_log2 × 64 B` (16 KiB). The small two come from `dma_alloc_coherent`.
-   The payload ring is six times the buddy allocator's 4 MiB limit, and the testbed
+   The payload ring is far past the buddy allocator's 4 MiB limit, and the testbed
    kernel has no CMA and the IOMMU off, so `dma_alloc_coherent` cannot provide it;
    the driver scans `ZONE_NORMAL` (the NIC's NUMA node first) and takes the first
    2 MiB-aligned range that `alloc_contig_range()` can clear — the kernel's own huge-page
@@ -85,10 +86,22 @@ The core is not touched again until an application or ssrd issues `SSR_IOC_ACTIV
 
 ### 3.1 The kernel-mediated path: `write()` / `read()`
 
-`write(fd, piece, n)`, `1 ≤ n ≤ 4032`: the kernel checks room against the `PROP_CONSUMER`
-register, zeroes the 64-byte entry header, copies the piece in, and writes
-`PROP_PRODUCER`. It blocks while the ring is full (1 s timeout, `EAGAIN` with
-`O_NONBLOCK`). One `write()` is one piece is one entry; a proposal never spans entries.
+`write(fd, piece, n)`, `1 ≤ n ≤ 4032`: the kernel checks room in the proposal ring, zeroes
+the 64-byte entry header, copies the piece in, and writes `PROP_PRODUCER` (a posted
+write). It blocks while the ring is full (1 s timeout, `EAGAIN` with `O_NONBLOCK`). One
+`write()` is one piece is one entry; a proposal never spans entries. How it checks room is
+a setting of the device, `SSR_IOC_SET_TX_MODE`, so the two can be measured side by side
+(`ssr-bench --mode copy` / `copyfast`):
+
+- `SSR_TX_MODE_LAZY` (the default after probe): the `PROP_CONSUMER` value it last read
+  and its own producer count. It reads `PROP_CONSUMER` and `PROP_STATUS` only when the
+  remembered consumer says the ring is full (an error stops the NIC consuming, so it
+  surfaces within one ring of writes), and `PROP_PRODUCER` once after the proposal ring
+  was `mmap()`ed (a zero-copy process may have rung the doorbell) or the mode changed.
+- `SSR_TX_MODE_REG_READS`: `PROP_PRODUCER`, `PROP_CONSUMER` and `PROP_STATUS` on every
+  call, as `write()` was first built. Each is a non-posted PCIe round trip; together ~2.5
+  of the call's 3.2 us, so a single writer tops out at ~290k pieces/s, a third of 8000/7's
+  capacity (`bench/results/e10_sweep_copy`, EVALUATION.md E10).
 
 `read(fd, buf, cap)`: waits for the next verdict record (the poller wakes it), validates
 the pages the record commits (kind 2, right node, round, fragment index; length
@@ -198,17 +211,17 @@ ssr> stop
 # 0. once per BAR layout: a bitstream that adds or resizes a BAR needs a host reboot
 #    after flashing, so the BIOS re-sizes the bridge windows; a hot reload
 #    (mqnic-fw -b) leaves the new BAR "<unassigned>" and mqnic never maps it.
-#    (The payload ring, 24 MiB physically contiguous, is past the buddy allocator's
+#    (The payload ring, 48 MiB physically contiguous, is past the buddy allocator's
 #    4 MiB; the driver gets it with alloc_contig_range(), see §2, so no CMA or
 #    IOMMU boot parameter is needed. dmesg says where it landed.)
 
 # 1. build both modules (patched mqnic first, then the app driver)
-make -C prototype/host/kernel modules            # KDIR=/lib/modules/$(uname -r)/build
-
+make -C prototype/kernel                         # KDIR=/lib/modules/$(uname -r)/build; on every host
+                                                 # (the tree is on NFS, a module is per kernel)
 # 2. load
-B=/var/tmp/$USER/ssr/$(hostname)          # every build is host-local: the tree is on NFS
-sudo insmod $B/kernel/mqnic/mqnic.ko
-sudo insmod $B/kernel/mqnic_app_ssr/mqnic_app_ssr.ko poll_us=5
+B=prototype/kernel/bin/$(uname -r)
+sudo insmod $B/mqnic/mqnic.ko
+sudo insmod $B/mqnic_app_ssr/mqnic_app_ssr.ko poll_us=5
 dmesg | tail                                # "SSR node 0 of 3, round 4000 ns, ..."
 cat /sys/bus/auxiliary/devices/mqnic.app_53535201.0/identity
 
@@ -246,16 +259,66 @@ reads, the frames leaving and the halt record → three nodes.
 
 ## 6. What `ssr-bench` measures
 
-Every piece carries a 32-byte header `{magic, node, seq, t_real_ns, t_mono_ns}`.
+**A request is one fragment.** `ssr-bench` proposes whole 4032-byte pieces, each
+standing for a batch of application requests, and every piece begins with a 64-byte
+probe header: `{magic, node, seq, t0, t1}` in the first 32 bytes, then three 6-byte
+slots the dataplane fills, then padding. `(node, seq)` names the request on every
+node.
 
-- **commit latency**: our `propose()` to the moment the record committing it is seen
-  (`frag_count[self]` running past the piece's sequence). This is the number the
-  paper cares about: proposal in, verdict out, through the NIC and two peers.
-- **peer latency** (`--peer`): a peer's `t_real_ns` to our `CLOCK_REALTIME` when we see
-  its page committed. Meaningful only with phc2sys on every host.
+**The latency probe** (`ssr_packet.vh`, `CFG_PROBE` at 0x070, `ssr.cfg [cluster]
+probe = 1`, the RTL default is off): with the bit set, the sender's dataplane writes
+`ts_arrive` (the proposal slot's DMA read finished) and `ts_tx` (the tx engine composed
+the frame) into payload bytes 32..43 of every fragment's first beat, and the receiver's
+writes `ts_rx` (its rx engine took the header beat) into bytes 44..49 on the way to the
+page; every verdict record carries `decide_ts` (the core committed, `ssr_verdict.vh`).
+All are `{sec[15:0], ns[31:0]}` of the PHC; offsets in `ssr_regs.h`. The frame header
+carries nothing of this: the padding there stays zero, and an application that is not
+measuring runs with the bit clear and owns every payload byte.
 
-Both are reported as min / p50 / p90 / p99 / p99.9 / max. `--mode copy` vs `--mode zc`
-under the same load is the driver's own overhead.
+Seven times per request, all on the PHC (`CLOCK_REALTIME` is phc2sys's mirror of it;
+`ssr-bench` reads the PHC's remaining offset once at start from `/dev/ptpN` of the same
+PCI device):
+
+| | who writes it | where |
+|---|---|---|
+| t0 created | the proposing application | the payload |
+| t1 handed to `propose()` | the proposing application | the payload |
+| t2 NIC read the piece | the proposer's NIC (`ts_arrive`) | the payload |
+| t3 frame composed | the proposer's NIC (`ts_tx`) | the payload |
+| t4 header beat arrived | the receiver's NIC (`ts_rx`) | the page |
+| t5 round committed | the receiver's NIC (`decide_ts`) | the record |
+| t6 record seen | the receiving application | its own memory |
+
+A node sees its own requests at t0, t1 and t6 (its own pages are never written back)
+and every peer's at all seven, so one node records the other nodes' requests end to
+end, on either path (`--mode copy` delivers the payload, and the probe header is the
+payload's first 64 bytes). By default the bench runs until ^C and prints one line a
+second with that second's rates and percentiles, so it is started on every node and
+watched on any; `--count N` runs N requests and prints the whole run's distributions.
+`--out FILE` writes one CSV line per request seen either way. The summary prints **commit latency** (t6 - t0 of our own: proposal in, verdict out, through
+the NIC and two peers - the paper's number), `propose()`'s own cost, and for the peers'
+requests app->nic, nic->wire, hop, rx->decide, decide->app and total, each as
+min / p50 / p90 / p99 / p99.9 / max. The control frames' hop is split further by
+`ssrctl status`, from `ssr_probe.v`'s registers (0x540): Corundum tx / fabric /
+Corundum rx per ordered pair of nodes, differences taken modulo the round because the
+readings come from different rounds.
+
+## 6b. Removal under an open file
+
+`mqnic-fw -b` (a hot reload of the bitstream) and `rmmod mqnic` remove the auxiliary
+device while ssrd and a bench may still hold `/dev/ssrN` open and the rings mapped.
+Until 2026-10-04 the driver freed the device struct, the cdev and the rings in
+`remove()` regardless, and the first `close()` afterwards was a general protection
+fault in `cdev_put` that left a dead task holding the module (a host reboot was the
+only way out). Now (`ssr_drv.h`, LIFETIME): the struct and the ring pages are
+reference-counted (the driver plus one per open file); `remove()` marks the device
+dead, wakes every sleeper, waits for the file operations in flight (`ssr->life`),
+stops the poller, tears the hardware down, drops the DMA mappings while the device
+is still there, and leaves the pages to the last `close()`; every later call on an
+open file returns `ENODEV`, `poll()` reports `EPOLLHUP`, and a mapping of the rings
+keeps pointing at memory that is still the process's own. The cdev is `cdev_alloc()`'d
+so the file's final `cdev_put` touches nothing of ours. Still, the clean order is:
+stop the benches and ssrd, then reload or reflash.
 
 ## 7. Open
 

@@ -27,8 +27,15 @@ PWD := $(shell pwd)
 PROJECT_ROOT := $(abspath $(PWD)/..)
 CORUNDUM_MQNIC_DIR := $(PROJECT_ROOT)/fpga/corundum/modules/mqnic
 
-# Host-local: the tree is shared over NFS and a module is per host kernel.
-BUILD_DIR ?= /var/tmp/$(USER)/ssr/$(shell hostname)/kernel
+# Everything built lands in bin/<kernel release>/ (ignored by git). A module
+# is per host kernel and the tree is shared over NFS between hosts that do not
+# all run the same kernel (2026-09-28: -12 is 6.1.178, -14/-13 are 6.1.157),
+# so each kernel gets its own directory and a build on one host cannot
+# overwrite what another host loads. kbuild is entered with -C, so the path
+# handed to it as M= has to be absolute.
+KREL      := $(shell uname -r)
+BUILD_DIR ?= bin/$(KREL)
+BUILD_DIR := $(abspath $(BUILD_DIR))
 MQNIC_DIR := $(BUILD_DIR)/mqnic
 SSR_BUILD_DIR := $(BUILD_DIR)/mqnic_app_ssr
 PATCH_DIR := $(PWD)/patches

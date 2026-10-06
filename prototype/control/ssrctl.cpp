@@ -7,7 +7,8 @@
  * that printout IS the cluster's state, and a command is always allowed - the
  * node's driver refuses what the core cannot do.
  *
- *   status                          GetStatus everywhere
+ *   status                          GetStatus everywhere, and the hop latencies
+ *                                   (below)
  *   prepare [run_id] [membership]   Prepare: a fresh run id (default: the next
  *                                   one, seeded from the clock so a restart
  *                                   never reuses one) and a membership bitmap
@@ -22,6 +23,20 @@
  *                                   own clocks never enter into it.
  *   stop                            Stop everywhere
  *   quit
+ *
+ * THE HOP LATENCIES. Every node's dataplane keeps, as ToDs on the shared PHC,
+ * when its last control frame left the tx engine and when the MAC finished
+ * sending it, and per peer when the MAC finished receiving the peer's last
+ * control frame and when it reached the ladder (ssr_probe.v). status prints,
+ * for every ordered pair (k -> n):
+ *   tx      = k.tx_mac  - k.tx_ctrl           Corundum's transmit pipeline on k
+ *   fabric  = n.rx_mac[k] - k.tx_mac          the wire and the switch
+ *   rx      = n.rx_ladder[k] - n.rx_mac[k]    Corundum's receive pipeline on n
+ * The four readings were not taken in the same round (three RPCs, some
+ * rounds apart), but every control frame leaves at the same offset into its
+ * round, so the differences are taken modulo the round length: right as long
+ * as a hop is shorter than a round, which it has to be for the protocol to
+ * work at all.
  *
  * THE CLOCK GATE. A run only works if every node's PHC agrees to within the
  * core's guard time (GUARD_TIME_NS, 50 ns): that is the skew the round
@@ -119,6 +134,41 @@ void print(const std::vector<Node> &nodes, const std::vector<Reply> &replies)
     }
 }
 
+/* A ToD from the probes (sec << 32 | ns) as nanoseconds. */
+long long tod_ns(uint64_t tod)
+{
+    return (long long)(tod >> 32) * 1000000000LL + (long long)(tod & 0xffffffffu);
+}
+
+/* a - b, modulo the round: the two were sampled in different rounds */
+long long mod_round(long long a, long long b, long long round)
+{
+    long long d = (a - b) % round;
+    return d < 0 ? d + round : d;
+}
+
+/* The hop latencies from one status fan-out (see the header). */
+void print_hops(const std::vector<Reply> &replies)
+{
+    for (const Reply &to : replies) {
+        if (!to.rpc.ok())
+            continue;
+        const long long round = to.st.round_ns();
+        for (const Reply &from : replies) {
+            if (!from.rpc.ok() || from.id == to.id || (int)to.st.rx_mac_tod_size() <= (int)from.id)
+                continue;
+            const uint64_t rx_mac = to.st.rx_mac_tod(from.id), rx_ladder = to.st.rx_ladder_tod(from.id);
+            if (!rx_mac || !from.st.tx_mac_tod())
+                continue;
+            printf("hop %u -> %u: tx %lld ns, fabric %lld ns, rx %lld ns  (control frame, mod %lld ns round)\n",
+                   from.id, to.id,
+                   mod_round(tod_ns(from.st.tx_mac_tod()), tod_ns(from.st.tx_ctrl_tod()), round),
+                   mod_round(tod_ns(rx_mac), tod_ns(from.st.tx_mac_tod()), round),
+                   mod_round(tod_ns(rx_ladder), tod_ns(rx_mac), round), round);
+        }
+    }
+}
+
 /* The clock gate: every node synced to one grandmaster within max_offset_ns.
  * Prints why not; true if the cluster may start. */
 bool clocks_agree(const std::vector<Reply> &replies, long long max_offset_ns)
@@ -199,9 +249,11 @@ int main(int argc, char **argv)
             break;
 
         if (cmd == "status") {
-            print(nodes, fan_out(nodes, rpc_timeout, [](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+            auto replies = fan_out(nodes, rpc_timeout, [](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
                 return s.GetStatus(&c, ssr::Empty(), o);
-            }));
+            });
+            print(nodes, replies);
+            print_hops(replies);
         } else if (cmd == "prepare") {
             std::string a, b;
             in >> a >> b;

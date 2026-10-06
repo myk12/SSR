@@ -97,6 +97,7 @@ ssr_tx_engine #(
     .clk(clk), .rst(rst),
     .i_cfg_node_id(NODE_ID), .i_cfg_src_mac(48'h02_00_00_00_00_00),
     .i_cfg_frags_per_round(FRAGS_MAX), .i_cfg_pay_gap(PAY_GAP), .i_cfg_pace_gap(PACE_GAP),
+    .i_cfg_probe(1'b0), .i_ptp_tod(48'd0), .o_tx_ctrl_tod(), .i_buf_tx_tod(48'd0),
     .i_tx_start_pulse(start_pulse),
     .i_tx_round_id(round_id), .i_tx_run_id(run_id), .i_tx_pay_open(pay_open),
     .i_tx_ack(ack),

@@ -16,7 +16,7 @@
 #   make            everything
 #   make clean
 #   make DEPS=      force the distribution's install
-#   make B=...      another build directory (default /var/tmp/$USER/ssr/<host>/control)
+#   make B=...      another build directory (default bin/)
 
 DEPS   ?= $(wildcard $(HOME)/opt/ssr-deps)
 KERNEL := ../kernel

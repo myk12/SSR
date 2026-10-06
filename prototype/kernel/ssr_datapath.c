@@ -39,6 +39,25 @@ static dev_t ssr_devt_base;
 static struct class *ssr_class;
 static DEFINE_IDA(ssr_minor_ida);
 
+/* open() finds the device by minor here, not through the cdev (which is
+ * allocated on its own and tells nothing about us); remove() clears the slot
+ * before deleting the cdev, so an open racing a removal gets ENODEV. */
+static DEFINE_MUTEX(ssr_table_lock);
+static struct mqnic_app_ssr *ssr_by_minor[SSR_MAX_DEVICES];
+
+/* Every file operation runs under ssr->life for reading; remove() takes it
+ * for writing once it has marked the device dead and woken the sleepers,
+ * so when it has the lock nothing of ours is executing. */
+#define SSR_FOP_ENTER(ssr)						\
+	do {								\
+		down_read(&(ssr)->life);				\
+		if (READ_ONCE((ssr)->dead)) {				\
+			up_read(&(ssr)->life);				\
+			return -ENODEV;					\
+		}							\
+	} while (0)
+#define SSR_FOP_EXIT(ssr)	up_read(&(ssr)->life)
+
 /* ------------------------------------------------------------- the poller */
 
 static int ssr_poller_fn(void *arg)
@@ -48,7 +67,7 @@ static int ssr_poller_fn(void *arg)
 	while (!kthread_should_stop()) {
 		u64 seq = READ_ONCE(ssr->next_seq);
 
-		if (seq != ssr->woken_seq && ssr_record_ready(ssr)) {
+		if (seq != ssr->woken_seq && ssr_record_due(ssr)) {
 			ssr->woken_seq = seq;
 			wake_up_interruptible(&ssr->wq);
 		}
@@ -62,13 +81,28 @@ static int ssr_poller_fn(void *arg)
 
 /* ------------------------------------------------- write(): one piece in */
 
-static ssize_t ssr_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
+/* write() costs a syscall, a 4 KiB copy and a posted doorbell write - and
+ * nothing else in the common case. Until 2026-10-06 it also READ three
+ * registers on every call (PROP_PRODUCER, PROP_CONSUMER, PROP_STATUS): each
+ * a non-posted PCIe round trip, together ~2.5 of its 3.2 us, which capped a
+ * single writer at ~290k pieces/s, a third of the NIC's 875k at 8 us / 7.
+ * That write() is kept as SSR_TX_MODE_REG_READS (SSR_IOC_SET_TX_MODE), so the
+ * two kernel paths can be compared; the default, SSR_TX_MODE_LAZY:
+ *   producer   our own copy is the truth while nobody else rings the doorbell;
+ *              an mmap() of the proposal ring marks it stale and the next
+ *              write() reads the register once (two proposers on one card are
+ *              forbidden anyway: their counters fight, see host_driver.md).
+ *   consumer   the room check uses the value last read and reads the register
+ *              only when that value says the ring is full.
+ *   status     read with the consumer, i.e. only when the ring looks full: a
+ *              NIC that stopped on an error stops consuming, the ring fills
+ *              within 2^prop_depth_log2 writes, and the error surfaces there. */
+static ssize_t ssr_write_locked(struct mqnic_app_ssr *ssr, struct file *file, const char __user *buf, size_t n)
 {
-	struct mqnic_app_ssr *ssr = file->private_data;
 	u32 depth = 1u << ssr->info.prop_depth_log2;
 	unsigned long deadline;
 	u8 *entry;
-	u32 consumer, status;
+	u32 status;
 	int ret;
 
 	if (n < 1 || n > SSR_PROPOSAL_PIECE_BYTES)
@@ -78,20 +112,49 @@ static ssize_t ssr_write(struct file *file, const char __user *buf, size_t n, lo
 	if (ret)
 		return ret;
 
-	/* The register is the truth about the producer: a zero-copy process
-	 * rings the doorbell itself, so our copy may be behind it. */
-	ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
+	deadline = jiffies + HZ;
+	if (ssr->tx_mode == SSR_TX_MODE_REG_READS) {
+		/* The write() of 2026-09 to 2026-10-06, kept as the naive kernel
+		 * path for the comparison: the register is the truth about the
+		 * producer, and the consumer and the status are read on every call. */
+		ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
+		for (;;) {
+			ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+			status = ssr_readl(ssr, SSR_REG_PROP_STATUS);
+			if (status & SSR_PROP_STATUS_ERROR) {
+				ret = -EIO;
+				goto out;
+			}
+			if ((u32)(ssr->producer - ssr->consumer_seen) < depth)
+				break;
+			if (file->f_flags & O_NONBLOCK) {
+				ret = -EAGAIN;
+				goto out;
+			}
+			if (time_after(jiffies, deadline)) {
+				ret = -ETIMEDOUT;
+				goto out;
+			}
+			usleep_range(2, 10);
+		}
+		goto room;
+	}
+
+	if (READ_ONCE(ssr->producer_stale)) {
+		ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
+		ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+		WRITE_ONCE(ssr->producer_stale, false);
+	}
 
 	/* room: producer - consumer < depth, counted mod 2^32 */
-	deadline = jiffies + HZ;
-	for (;;) {
-		consumer = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+	while ((u32)(ssr->producer - ssr->consumer_seen) >= depth) {
+		ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
 		status = ssr_readl(ssr, SSR_REG_PROP_STATUS);
 		if (status & SSR_PROP_STATUS_ERROR) {
 			ret = -EIO;
 			goto out;
 		}
-		if ((u32)(ssr->producer - consumer) < depth)
+		if ((u32)(ssr->producer - ssr->consumer_seen) < depth)
 			break;
 		if (file->f_flags & O_NONBLOCK) {
 			ret = -EAGAIN;
@@ -104,6 +167,7 @@ static ssize_t ssr_write(struct file *file, const char __user *buf, size_t n, lo
 		usleep_range(2, 10);
 	}
 
+room:
 	entry = (u8 *)ssr->prop_ring + (size_t)(ssr->producer & (depth - 1)) * ssr->info.page_bytes;
 	memset(entry, 0, SSR_PROPOSAL_PAYLOAD_OFF);      /* the header row belongs to the FPGA */
 	if (copy_from_user(entry + SSR_PROPOSAL_PAYLOAD_OFF, buf, n)) {
@@ -125,12 +189,17 @@ out:
 void ssr_datapath_follow_producer(struct mqnic_app_ssr *ssr)
 {
 	ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
+	ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+	WRITE_ONCE(ssr->producer_stale, false);
 }
 
 /* ------------------------------------------------ read(): one round out */
 
-/* Decode the record at seq into d and size its payload. -EIO if a page the
- * record names does not carry the header it should. */
+/* Decode the record at seq into d and size its payload. -ESTALE if a page
+ * the record names already holds a LATER round of the same node and fragment:
+ * the payload ring (2^host_depth_log2 rounds, 512 us at 8 us rounds) went
+ * round while the reader was away, and those bytes are gone. -EIO if a page
+ * carries anything else, which no lap explains. */
 static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_delivery *d)
 {
 	const u8 *rec = ssr_record_ptr(ssr, seq);
@@ -159,6 +228,9 @@ static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_del
 			const u8 *page = ssr_page_ptr(ssr, d->round_id, k, f);
 			u32 len = get_unaligned_be16(page + 28);
 
+			if (page[30] == 2 && page[14] == k && get_unaligned_be16(page + 32) == f &&
+			    (s64)(get_unaligned_be64(page + 20) - d->round_id) > 0)
+				return -ESTALE;
 			if (page[30] != 2 || page[14] != k ||
 			    get_unaligned_be64(page + 20) != d->round_id ||
 			    get_unaligned_be16(page + 32) != f ||
@@ -177,9 +249,19 @@ static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_del
 	return 0;
 }
 
-static ssize_t ssr_read(struct file *file, char __user *buf, size_t cap, loff_t *ppos)
+static ssize_t ssr_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
 {
 	struct mqnic_app_ssr *ssr = file->private_data;
+	ssize_t ret;
+
+	SSR_FOP_ENTER(ssr);
+	ret = ssr_write_locked(ssr, file, buf, n);
+	SSR_FOP_EXIT(ssr);
+	return ret;
+}
+
+static ssize_t ssr_read_locked(struct mqnic_app_ssr *ssr, struct file *file, char __user *buf, size_t cap)
+{
 	struct ssr_delivery *d;
 	u64 seq;
 	u32 k, f;
@@ -193,6 +275,7 @@ static ssize_t ssr_read(struct file *file, char __user *buf, size_t cap, loff_t 
 	if (ret)
 		return ret;
 
+again:
 	if (!ssr_record_ready(ssr)) {
 		/* Lapped: the slot already holds a newer record than the one we
 		 * wait for, so ours was overwritten - records age out after
@@ -209,9 +292,14 @@ static ssize_t ssr_read(struct file *file, char __user *buf, size_t cap, loff_t 
 			ret = -EAGAIN;
 			goto out;
 		}
-		ret = wait_event_interruptible(ssr->wq, ssr_record_ready(ssr));
+		ret = wait_event_interruptible(ssr->wq, ssr_record_due(ssr) || READ_ONCE(ssr->dead));
 		if (ret)
 			goto out;
+		if (READ_ONCE(ssr->dead)) {
+			ret = -ENODEV;
+			goto out;
+		}
+		goto again;     /* landed, or lapped while we slept: the check above decides */
 	}
 	seq = ssr->next_seq;
 
@@ -221,6 +309,16 @@ static ssize_t ssr_read(struct file *file, char __user *buf, size_t cap, loff_t 
 		goto out;
 	}
 	ret = ssr_build_delivery(ssr, seq, d);
+	if (ret == -ESTALE) {
+		/* Lapped on the payload ring (a reader stalled ~1.6 ms on -14,
+		 * 2026-10-06): skip to the present like a lapped record above,
+		 * and wait for the next whole round, instead of failing read(). */
+		kfree(d);
+		mutex_lock(&ssr->lock);
+		WRITE_ONCE(ssr->next_seq, ssr_readq_pair(ssr, SSR_REG_SEQ_LO));
+		mutex_unlock(&ssr->lock);
+		goto again;
+	}
 	if (ret)
 		goto out_free;
 	if (cap < sizeof(*d) + d->total_len) {
@@ -256,12 +354,25 @@ out:
 	return ret;
 }
 
+static ssize_t ssr_read(struct file *file, char __user *buf, size_t cap, loff_t *ppos)
+{
+	struct mqnic_app_ssr *ssr = file->private_data;
+	ssize_t ret;
+
+	SSR_FOP_ENTER(ssr);
+	ret = ssr_read_locked(ssr, file, buf, cap);
+	SSR_FOP_EXIT(ssr);
+	return ret;
+}
+
 static __poll_t ssr_poll(struct file *file, poll_table *wait)
 {
 	struct mqnic_app_ssr *ssr = file->private_data;
 
 	poll_wait(file, &ssr->wq, wait);
-	return ssr_record_ready(ssr) ? (EPOLLIN | EPOLLRDNORM) : 0;
+	if (READ_ONCE(ssr->dead))
+		return EPOLLERR | EPOLLHUP;
+	return ssr_record_due(ssr) ? (EPOLLIN | EPOLLRDNORM) : 0;    /* lapped: read() skips ahead */
 }
 
 void ssr_datapath_reset_cursor(struct mqnic_app_ssr *ssr)
@@ -276,36 +387,30 @@ void ssr_datapath_reset_cursor(struct mqnic_app_ssr *ssr)
 
 /* --------------------------------------------- mmap(): the zero-copy path */
 
-static int ssr_mmap_ring(struct mqnic_app_ssr *ssr, struct vm_area_struct *vma,
-			 void *cpu_addr, dma_addr_t dma, u64 bytes)
+static int ssr_mmap_pages(struct vm_area_struct *vma, struct page *page, u64 bytes)
 {
 	unsigned long size = vma->vm_end - vma->vm_start;
 
 	if (size > bytes)
 		return -EINVAL;
-	vma->vm_pgoff = 0;                              /* dma_mmap_coherent offsets by it */
-	return dma_mmap_coherent(ssr->dma_dev, vma, cpu_addr, dma, bytes);
+	return remap_pfn_range(vma, vma->vm_start, page_to_pfn(page), size, vma->vm_page_prot);
 }
 
-static int ssr_mmap(struct file *file, struct vm_area_struct *vma)
+static int ssr_mmap_locked(struct mqnic_app_ssr *ssr, struct vm_area_struct *vma)
 {
-	struct mqnic_app_ssr *ssr = file->private_data;
 	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long size = vma->vm_end - vma->vm_start;
 
 	switch (off) {
 	case SSR_MMAP_PROP_RING:
-		return ssr_mmap_ring(ssr, vma, ssr->prop_ring, ssr->prop_dma, ssr->info.prop_ring_bytes);
+		/* a zero-copy proposer rings the doorbell itself from now on:
+		 * write()'s copy of the producer can no longer be trusted */
+		WRITE_ONCE(ssr->producer_stale, true);
+		return ssr_mmap_pages(vma, ssr->prop_page, ssr->info.prop_ring_bytes);
 	case SSR_MMAP_PAY_RING:
-		if (ssr->pay_page) {
-			/* plain pages, not coherent-API memory: map them by pfn */
-			if (size > ssr->info.pay_ring_bytes)
-				return -EINVAL;
-			return remap_pfn_range(vma, vma->vm_start, page_to_pfn(ssr->pay_page), size, vma->vm_page_prot);
-		}
-		return ssr_mmap_ring(ssr, vma, ssr->pay_ring, ssr->pay_dma, ssr->info.pay_ring_bytes);
+		return ssr_mmap_pages(vma, ssr->pay_page, ssr->info.pay_ring_bytes);
 	case SSR_MMAP_VER_RING:
-		return ssr_mmap_ring(ssr, vma, ssr->ver_ring, ssr->ver_dma, ssr->info.ver_ring_bytes);
+		return ssr_mmap_pages(vma, ssr->ver_page, ssr->info.ver_ring_bytes);
 	case SSR_MMAP_REGS: {
 		/* the SSR register page inside the application BAR, uncached */
 		phys_addr_t phys = ssr->mdev->app_hw_regs_phys +
@@ -326,22 +431,62 @@ static int ssr_mmap(struct file *file, struct vm_area_struct *vma)
 	}
 }
 
+static int ssr_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct mqnic_app_ssr *ssr = file->private_data;
+	int ret;
+
+	SSR_FOP_ENTER(ssr);
+	ret = ssr_mmap_locked(ssr, vma);
+	SSR_FOP_EXIT(ssr);
+	return ret;
+}
+
+static long ssr_ioctl_guarded(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct mqnic_app_ssr *ssr = file->private_data;
+	long ret;
+
+	SSR_FOP_ENTER(ssr);
+	ret = ssr_ioctl(file, cmd, arg);
+	SSR_FOP_EXIT(ssr);
+	return ret;
+}
+
 /* ------------------------------------------------------ the device node */
 
 static int ssr_open(struct inode *inode, struct file *file)
 {
-	file->private_data = container_of(inode->i_cdev, struct mqnic_app_ssr, cdev);
+	struct mqnic_app_ssr *ssr;
+
+	mutex_lock(&ssr_table_lock);
+	ssr = ssr_by_minor[iminor(inode)];
+	if (ssr)
+		kref_get(&ssr->ref);
+	mutex_unlock(&ssr_table_lock);
+	if (!ssr)
+		return -ENODEV;
+	file->private_data = ssr;
+	return 0;
+}
+
+static int ssr_file_release(struct inode *inode, struct file *file)
+{
+	struct mqnic_app_ssr *ssr = file->private_data;
+
+	kref_put(&ssr->ref, ssr_last_put);
 	return 0;
 }
 
 static const struct file_operations ssr_fops = {
 	.owner = THIS_MODULE,
 	.open = ssr_open,
+	.release = ssr_file_release,
 	.read = ssr_read,
 	.write = ssr_write,
 	.poll = ssr_poll,
 	.mmap = ssr_mmap,
-	.unlocked_ioctl = ssr_ioctl,
+	.unlocked_ioctl = ssr_ioctl_guarded,
 	.compat_ioctl = compat_ptr_ioctl,
 };
 
@@ -358,11 +503,22 @@ int ssr_datapath_add(struct mqnic_app_ssr *ssr)
 	if (ssr->minor < 0)
 		return ssr->minor;
 
-	cdev_init(&ssr->cdev, &ssr_fops);
-	ssr->cdev.owner = THIS_MODULE;
-	ret = cdev_add(&ssr->cdev, MKDEV(MAJOR(ssr_devt_base), ssr->minor), 1);
-	if (ret)
+	ssr->cdev = cdev_alloc();
+	if (!ssr->cdev) {
+		ret = -ENOMEM;
 		goto fail_ida;
+	}
+	ssr->cdev->ops = &ssr_fops;
+	ssr->cdev->owner = THIS_MODULE;
+	ret = cdev_add(ssr->cdev, MKDEV(MAJOR(ssr_devt_base), ssr->minor), 1);
+	if (ret) {
+		kobject_put(&ssr->cdev->kobj);
+		ssr->cdev = NULL;
+		goto fail_ida;
+	}
+	mutex_lock(&ssr_table_lock);
+	ssr_by_minor[ssr->minor] = ssr;
+	mutex_unlock(&ssr_table_lock);
 	ssr->cdev_dev = device_create(ssr_class, ssr->dev, MKDEV(MAJOR(ssr_devt_base), ssr->minor),
 				      ssr, SSR_DEV_NAME_FMT, ssr->minor);
 	if (IS_ERR(ssr->cdev_dev)) {
@@ -380,18 +536,29 @@ int ssr_datapath_add(struct mqnic_app_ssr *ssr)
 fail_devnode:
 	device_destroy(ssr_class, MKDEV(MAJOR(ssr_devt_base), ssr->minor));
 fail_cdev:
-	cdev_del(&ssr->cdev);
+	mutex_lock(&ssr_table_lock);
+	ssr_by_minor[ssr->minor] = NULL;
+	mutex_unlock(&ssr_table_lock);
+	cdev_del(ssr->cdev);
+	ssr->cdev = NULL;
 fail_ida:
 	ida_free(&ssr_minor_ida, ssr->minor);
 	ssr->minor = -1;
 	return ret;
 }
 
+/* Called by remove() with the device marked dead and no file operation in
+ * flight. Files still open keep their references; they get ENODEV from
+ * here on and the last of them frees the struct and the pages. */
 void ssr_datapath_remove(struct mqnic_app_ssr *ssr)
 {
 	kthread_stop(ssr->poller);
+	mutex_lock(&ssr_table_lock);
+	ssr_by_minor[ssr->minor] = NULL;
+	mutex_unlock(&ssr_table_lock);
 	device_destroy(ssr_class, MKDEV(MAJOR(ssr_devt_base), ssr->minor));
-	cdev_del(&ssr->cdev);
+	cdev_del(ssr->cdev);
+	ssr->cdev = NULL;
 	ida_free(&ssr_minor_ida, ssr->minor);
 	ssr->minor = -1;
 }

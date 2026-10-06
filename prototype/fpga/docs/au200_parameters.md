@@ -43,8 +43,8 @@ the app DMA enabled, `TX_QUEUE_INDEX_WIDTH = 13` and `RX_QUEUE_INDEX_WIDTH = 8`:
 |---|---|---|
 | `RAM_SEG_COUNT` | `TLP_SEG_COUNT*2` | 2 |
 | `RAM_SEG_DATA_WIDTH` | `TLP_DATA_WIDTH*2/RAM_SEG_COUNT` | **512** (a RAM row is 1024 bits, 128 B) |
-| `RAM_ADDR_WIDTH` | `clog2(max(TX_RAM_SIZE, RX_RAM_SIZE))` | 17 |
-| `RAM_SEG_ADDR_WIDTH` | `RAM_ADDR_WIDTH - clog2(SEG_COUNT*SEG_BE)` | 10 |
+| `RAM_ADDR_WIDTH` | `clog2(max(TX_RAM_SIZE, RX_RAM_SIZE))`, **overridden to 19** in `config.tcl` (2026-10-03) for SSR's 512 KiB staging RAM | 19 (was 17) |
+| `RAM_SEG_ADDR_WIDTH` | `RAM_ADDR_WIDTH - clog2(SEG_COUNT*SEG_BE)` | 12 (was 10) |
 | `RAM_SEL_WIDTH` | `IF_RAM_SEL_WIDTH` | **1** |
 | `DMA_TAG_WIDTH` | `16 - clog2(IF_COUNT + app_dma) - 1` | **13** |
 | `DMA_ADDR_WIDTH`, `DMA_LEN_WIDTH`, `DMA_IMM_ENABLE` | | 64, 16, 0 |
@@ -75,7 +75,7 @@ run against); "cocotb" is `tb/mqnic_core_pcie_us/Makefile` (Corundum's generic
 | `IF_COUNT` | **2** | 1 | 1 | 1 |
 | `RAM_SEG_DATA_WIDTH` (row) | **512 (1024-bit row)** | 256 (512-bit row) | 512 | row = one 512-bit beat |
 | `RAM_SEL_WIDTH` | **1** | 4 | 1 | always 0: one reader per RAM port |
-| `RAM_ADDR_WIDTH` | 17 | 16 | 17 | >= 16 |
+| `RAM_ADDR_WIDTH` | 19 (override; 17 derived) | 16 | 17 | >= 19: the 128-slot stage |
 | `DMA_TAG_WIDTH` | **13** | 16 | 14 | pages 0..15 (data DMA), verdict 0 (control DMA) |
 | `DMA_IMM_ENABLE` | 0 | - | 1 | 0 (unused) |
 | `PTP_TS_FMT_TOD` / `PTP_TS_WIDTH` | **0 / 48** | 1 / 96 | 0 / 48 | 96-bit ToD |
@@ -263,7 +263,14 @@ so `ssr_tx_mux`'s bit-15 SSR tag fits; `AXIS_IF_TX_DEST_WIDTH` 4;
 `DMA_ADDR_WIDTH` 64 and `DMA_LEN_WIDTH` 16; `DMA_IMM_ENABLE` 0 (SSR does not
 use immediates); BAR2 (`APP_CTRL_ENABLE = 1`) with a 24-bit window, which is
 the register space SSR decodes; `MAX_TX_SIZE` / `MAX_RX_SIZE` 9214, above the
-4096-byte SSR frame; `RAM_ADDR_WIDTH` 17 holds both SSR RAMs (32 + 64 KiB).
+4096-byte SSR frame; `RAM_ADDR_WIDTH` 19 (overridden in `config.tcl`) holds
+both SSR RAMs: the proposal buffer, 16 slots = 64 KiB, and the receive stage,
+128 slots = 512 KiB, each on its own RAM port (one ram_sel each). The host
+payload ring geometry that goes with it: `P_REGION_SHIFT` 18 (64 pages a
+region, `SSR_MAX_FRAGS`), `P_HOST_DEPTH_LOG2` 6 (64 rounds, 48 MiB for N = 3),
+`P_PROP_MAX_INFLIGHT` 8. Until 2026-10-03 these were 17 / 8 slots / 16 slots /
+2^15 / 2^8 / 4: 8 pages a region, which capped `frags_per_round` at 8 and the
+round-length experiment (bench/EVALUATION.md E5) with it.
 All the IF-side ID/DEST/USER widths are parameters in SSR and follow
 whatever the core passes.
 

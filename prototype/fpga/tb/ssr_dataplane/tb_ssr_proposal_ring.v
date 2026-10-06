@@ -208,7 +208,7 @@ ssr_proposal_buffer #(
     .dma_ram_wr_cmd_addr(wr_addr), .dma_ram_wr_cmd_valid(wr_valid), .dma_ram_wr_cmd_ready(wr_ready),
     .dma_ram_wr_done(wr_done),
     .o_buf_rd_data(out_data), .o_buf_rd_be(out_be), .o_buf_rd_valid(out_valid), .i_buf_rd_ready(out_ready),
-    .o_buf_tx_last(out_last), .o_buf_tx_len(out_len), .o_buf_slot_count(slot_count)
+    .o_buf_tx_last(out_last), .o_buf_tx_len(out_len), .i_ptp_tod(48'd0), .o_buf_tx_tod(), .o_buf_slot_count(slot_count)
 );
 
 // ---------------------------------------------------------------- the host

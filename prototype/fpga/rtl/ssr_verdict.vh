@@ -93,6 +93,8 @@ localparam integer SSRV_OFF_NODE_COUNT  = 22;
 localparam integer SSRV_OFF_SELF_INDEX  = 23;
 localparam integer SSRV_OFF_FRAG_COUNTS = 24;   // 2 bytes per node, node k at +2k
 localparam integer SSRV_OFF_PROP_CONSUMER = 40;
+localparam integer SSRV_OFF_DECIDE_TS   = 44;   // 6 bytes {sec[15:0], ns[31:0]}: the PHC when
+                                                // ssr_core committed this round (latency probe)
 localparam integer SSRV_OFF_RESERVED    = 44;
 localparam integer SSRV_RESERVED_BYTES  = 20;
 

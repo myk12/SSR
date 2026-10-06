@@ -2,6 +2,7 @@
 # 1. Build & Simulation Artifacts (Current Workflow)
 # ==============================================================================
 prototype/fpga/build/
+prototype/fpga/build2/
 prototype/fpga/*.vcd
 
 # Icarus Verilog generated files

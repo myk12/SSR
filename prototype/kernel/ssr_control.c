@@ -87,6 +87,7 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	ssr_writel(ssr, SSR_REG_CFG_PACE_GAP, c.pace_gap);
 	ssr_writel(ssr, SSR_REG_CFG_PAY_GAP, c.pay_gap);
 	ssr_writel(ssr, SSR_REG_CFG_FRAGS_PER_ROUND, c.frags_per_round);
+	ssr_writel(ssr, SSR_REG_CFG_PROBE, c.probe);
 	ret = ssr_read_identity(ssr);
 	mutex_unlock(&ssr->lock);
 
@@ -141,6 +142,7 @@ static int ssr_ioc_activate(struct mqnic_app_ssr *ssr, void __user *uarg)
 static int ssr_ioc_get_status(struct mqnic_app_ssr *ssr, void __user *uarg)
 {
 	struct ssr_status s;
+	int k;
 
 	mutex_lock(&ssr->lock);
 	s.core_status = ssr_readl(ssr, SSR_REG_CORE_STATUS);
@@ -162,6 +164,12 @@ static int ssr_ioc_get_status(struct mqnic_app_ssr *ssr, void __user *uarg)
 	s.prop_consumer = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
 	s.dlv_status = ssr_readl(ssr, SSR_REG_DLV_STATUS);
 	s.seq = ssr_readq_pair(ssr, SSR_REG_SEQ_LO);
+	s.tx_ctrl_tod = ssr_readq_pair(ssr, SSR_REG_TX_CTRL_TOD_LO);
+	s.tx_mac_tod = ssr_readq_pair(ssr, SSR_REG_TX_MAC_TOD_LO);
+	for (k = 0; k < 8; k++) {
+		s.rx_mac_tod[k] = ssr_readq_pair(ssr, SSR_REG_RX_MAC_TOD_LO(k));
+		s.rx_ladder_tod[k] = ssr_readq_pair(ssr, SSR_REG_RX_LADDER_TOD_LO(k));
+	}
 	mutex_unlock(&ssr->lock);
 	return copy_to_user(uarg, &s, sizeof(s)) ? -EFAULT : 0;
 }
@@ -259,6 +267,19 @@ long ssr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return ssr_ioc_enable(ssr);
 	case SSR_IOC_CONFIGURE:
 		return ssr_ioc_configure(ssr, uarg);
+	case SSR_IOC_SET_TX_MODE: {
+		u32 mode;
+
+		if (get_user(mode, (u32 __user *)uarg))
+			return -EFAULT;
+		if (mode != SSR_TX_MODE_LAZY && mode != SSR_TX_MODE_REG_READS)
+			return -EINVAL;
+		mutex_lock(&ssr->prop_lock);
+		ssr->tx_mode = mode;
+		WRITE_ONCE(ssr->producer_stale, true);      /* LAZY resumes from the registers */
+		mutex_unlock(&ssr->prop_lock);
+		return 0;
+	}
 	default:
 		return -ENOTTY;
 	}

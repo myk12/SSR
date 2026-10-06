@@ -71,6 +71,7 @@ VERILOG_SOURCES += ../../rtl/ssr_payload_stage.v
 VERILOG_SOURCES += ../../rtl/ssr_payload_dma_writer.v
 VERILOG_SOURCES += ../../rtl/ssr_dma_tag_pool.v
 VERILOG_SOURCES += ../../rtl/ssr_presence_tracker.v
+VERILOG_SOURCES += ../../rtl/ssr_probe.v
 VERILOG_SOURCES += ../../rtl/ssr_verdict_dma_writer.v
 # Ethernet sources
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/lib/eth/rtl/mac_ctrl_rx.v
@@ -246,7 +247,8 @@ export PARAM_DMA_IMM_ENABLE := 0
 export PARAM_DMA_IMM_WIDTH := 32
 export PARAM_DMA_LEN_WIDTH := 16
 export PARAM_DMA_TAG_WIDTH := 16
-export PARAM_RAM_ADDR_WIDTH := $(shell python -c "print((max($(PARAM_TX_RAM_SIZE), $(PARAM_RX_RAM_SIZE))-1).bit_length())")
+# 19, not clog2(RAM_SIZE) = 17: SSR's 512 KiB staging RAM (config.tcl)
+export PARAM_RAM_ADDR_WIDTH := 19
 export PARAM_RAM_PIPELINE := 2
 
 # PCIe interface configuration

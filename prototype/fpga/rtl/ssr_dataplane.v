@@ -100,7 +100,7 @@ module ssr_dataplane #
     parameter DMA_LEN_WIDTH = 16,
     parameter DMA_TAG_WIDTH = 13,
     parameter RAM_SEL_WIDTH = 1,
-    parameter RAM_ADDR_WIDTH = 17,
+    parameter RAM_ADDR_WIDTH = 19,
     parameter RAM_SEG_COUNT = 2,
     // One segment is one 512-bit frame beat; a RAM row is RAM_SEG_COUNT of
     // them side by side (1024 bits on the AU200's Gen3 x16).
@@ -118,7 +118,7 @@ module ssr_dataplane #
     // above the fragments a round sends (5 by default) so the host can stage
     // the next round while this one drains. ssr_tx_engine sends whatever the
     // buffer holds, paced, until the cutoff; what is left goes next round.
-    parameter RAM_BUFF_SLOT_COUNT = 8,
+    parameter RAM_BUFF_SLOT_COUNT = 16,
 
     // Ethernet interface configuration (interface)
     parameter AXIS_IF_DATA_WIDTH = 512,
@@ -162,23 +162,29 @@ module ssr_dataplane #
     parameter P_ETHERNET_TYPE = 16'h88B5,
 
     // ---- speculative delivery ----
-    // Slots in the receive staging RAM, one frame each. 16 x 4 KiB = 64 KiB,
-    // half the 128 KiB RAM address space.
-    parameter P_PAY_SLOT_COUNT      = 16,
+    // Slots in the receive staging RAM, one frame each: the whole of a
+    // round's arrivals from every peer, (N-1) x frags_per_round, while PCIe
+    // drains them. 128 x 4 KiB = 512 KiB, the whole 2^19 RAM address space
+    // (config.tcl RAM_ADDR_WIDTH); 16 slots held 8 frags at N = 3, 128 hold
+    // the 64 a region can take (SSR_MAX_FRAGS) at N = 3, 2026-10-03.
+    parameter P_PAY_SLOT_COUNT      = 128,
     // Rounds ssr_presence_tracker holds, and the modulus of the DMA fence. At
     // least 2 - round R is decided at round R+1's control deadline - and a
     // power of two; 4 leaves slack for a verdict held back by a slow PCIe.
     parameter P_ROUND_DEPTH         = 4,
     // DMA write descriptors in flight at once (the tag pool).
     parameter P_DMA_TAG_COUNT       = 16,
-    // log2 of the host payload ring, in rounds. 256 rounds is 1 ms.
-    parameter P_HOST_DEPTH_LOG2     = 8,
+    // log2 of the host payload ring, in rounds. 64 rounds is 0.5 ms at 8 us
+    // and 2 ms at 32 us; with 256 KiB regions the ring is 64 x 3 x 256 KiB =
+    // 48 MiB of contiguous host memory (256 rounds would be 192 MiB).
+    parameter P_HOST_DEPTH_LOG2     = 6,
     // log2 of the host verdict ring, in records.
     parameter P_VERDICT_DEPTH_LOG2  = 8,
     // Proposal DMA reads outstanding at once. A 4 KiB read from host memory
-    // is ~1-1.5 us; a round wants up to P_FRAGS_PER_ROUND entries every
-    // P_SLOT_DURATION_NS. Four keeps the ring ahead of the round.
-    parameter P_PROP_MAX_INFLIGHT   = 4
+    // measured 3.7 us doorbell to data (the payload probe, 2026-09-28); a
+    // 32 us round wants 44 entries, 1.4 per us, so eight in flight. At most
+    // RAM_BUFF_SLOT_COUNT.
+    parameter P_PROP_MAX_INFLIGHT   = 8
 )
 (
     input  wire                                     clk,
@@ -379,12 +385,14 @@ localparam integer SYS_CLK_MHZ           = P_SYS_CLOCK_FREQ_HZ / 1_000_000;
 
 // ---------------------------------------------------------------- host layout
 // A node's region in the host payload ring holds one round's fragments, a
-// page each, in a power of two so the address is a shift: 32 KiB, 8 pages.
-// That is the ceiling on CFG_FRAGS_PER_ROUND (ssrd checks it against
-// GEOMETRY); the default of 5 uses 20 KiB of it. ssr_rx_engine refuses a
-// frag_idx at or past the configured count, so no frame can be addressed
-// outside its region.
-localparam integer P_REGION_SHIFT = 15;
+// page each, in a power of two so the address is a shift: 256 KiB, 64 pages,
+// which is SSR_MAX_FRAGS, the format's ceiling. That is the ceiling on
+// CFG_FRAGS_PER_ROUND (ssrd checks it against LIMITS); 8 pages (2^15) was
+// enough for the 4 us round and ran out when the round length became the
+// throughput dial (bench/EVALUATION.md E5). ssr_rx_engine refuses a frag_idx
+// at or past the configured count, so no frame can be addressed outside its
+// region.
+localparam integer P_REGION_SHIFT = 18;
 
 initial begin
     // The staging RAM is one ram_sel's address space.
@@ -650,8 +658,37 @@ endgenerate
 // tied high because nothing upstream currently reports PTP lock - ssr_core.v treats
 // a loss of validity as a timing fault and halts, so wiring a real lock signal
 // here is what turns that protection on. TODO.
-wire [47:0] core_ptp_tod_sec = ptp_sync_ts_tod[95:48];
-wire [31:0] core_ptp_tod_ns  = ptp_sync_ts_tod[47:16];
+//
+// ONE REGISTER STAGE ON THE CLOCK. mqnic_ptp's leaf registers sit wherever the
+// placer put Corundum's PTP logic, far from SSR; the round id is derived from
+// the seconds through a 48-bit compare and a 64-bit add in one cycle, and in
+// the 2026-10-03 build (the 512 KiB stage made SSR larger) that path failed
+// timing by 0.215 ns, 0.59 of it clock skew to the distant source. Everything
+// SSR reads of the clock - the core, the probes, the step - goes through
+// this stage, so the whole dataplane sees the time 4 ns late, consistently:
+// the instants of a round shift by 4 ns on every node alike, far inside the
+// guard, and a stamp and a round boundary still compare in one time base.
+reg [95:0] ptp_tod_q      = 96'd0;
+reg [63:0] ptp_rel_q      = 64'd0;
+reg        ptp_tod_step_q = 1'b0;
+always @(posedge clk) begin
+    ptp_tod_q      <= ptp_sync_ts_tod;
+    ptp_rel_q      <= ptp_sync_ts_rel;
+    ptp_tod_step_q <= ptp_sync_ts_tod_step;
+end
+wire [47:0] core_ptp_tod_sec = ptp_tod_q[95:48];
+wire [31:0] core_ptp_tod_ns  = ptp_tod_q[47:16];
+// The latency probes' clock: {sec[15:0], ns[31:0]} of the ToD, and the ns of
+// the relative clock (the base the MAC's frame timestamps are in).
+wire [47:0] probe_tod    = {ptp_tod_q[63:48], ptp_tod_q[47:16]};
+wire [31:0] probe_rel_ns = ptp_rel_q[47:16];
+wire [47:0] tx_ctrl_tod, buf_tx_tod;
+wire        probe_rx_valid, ssr_cpl_pulse;
+wire [7:0]  probe_rx_node;
+wire [47:0] probe_rx_tod;
+wire [31:0] probe_rx_pipe;
+wire [47:0] tx_mac_tod;
+wire [8*48-1:0] rx_mac_tod, rx_ladder_tod;
 
 wire        core_tx_start_pulse;   // the whole transmit interface from the core
 wire [63:0] core_tx_round_id;
@@ -696,7 +733,7 @@ ssr_core core_inst (
     .i_ptp_tod_sec(core_ptp_tod_sec),
     .i_ptp_tod_ns(core_ptp_tod_ns),
     .i_ptp_time_valid(core_ptp_time_valid),
-    .i_ptp_step(ptp_sync_ts_tod_step),
+    .i_ptp_step(ptp_tod_step_q),
 
     .o_round_id(current_round_id),
     .o_round_start_pulse(round_start_pulse),
@@ -811,6 +848,9 @@ ssr_tx_engine #(
     .i_cfg_frags_per_round(cfg_frags_per_round),
     .i_cfg_pay_gap(cfg_pay_gap),
     .i_cfg_pace_gap(cfg_pace_gap),
+    .i_cfg_probe(cfg_probe),
+    .i_ptp_tod(probe_tod),
+    .o_tx_ctrl_tod(tx_ctrl_tod),
 
     .i_tx_start_pulse(core_tx_start_pulse),
     .i_tx_round_id(core_tx_round_id),
@@ -823,6 +863,7 @@ ssr_tx_engine #(
     .o_buf_rd_ready(proposal_buf_rd_ready),
     .i_buf_tx_last(proposal_buf_tx_last),
     .i_buf_tx_len(proposal_buf_tx_len),
+    .i_buf_tx_tod(buf_tx_tod),
 
     .m_axis_tdata(ssr_tx_tdata),
     .m_axis_tkeep(ssr_tx_tkeep),
@@ -895,6 +936,7 @@ ssr_tx_mux #(
     .m_axis_tx_cpl_ready(lane_m_tx_cpl_ready),
 
     .o_ssr_cpl_ts(ssr_cpl_ts),
+    .o_ssr_cpl_pulse(ssr_cpl_pulse),
     .o_ssr_cpl_count(ssr_cpl_count),
     .o_ssr_cpl_overrun(),              // i_ssr_cpl_ack is unwired, so this would only count completions
     .i_ssr_cpl_ack(1'b0),
@@ -1023,6 +1065,8 @@ proposal_buffer_inst (
     .i_buf_rd_ready(proposal_buf_rd_ready),
     .o_buf_tx_last(proposal_buf_tx_last),
     .o_buf_tx_len(proposal_buf_tx_len),
+    .i_ptp_tod(probe_tod),
+    .o_buf_tx_tod(buf_tx_tod),
     .o_buf_slot_count()                  // nothing plans a round any more
 );
 
@@ -1064,6 +1108,13 @@ ssr_rx_engine #(
     .i_cfg_node_id(cfg_node_id),
     .i_cfg_node_count(cfg_node_count),
     .i_cfg_frags_per_round(cfg_frags_per_round),   // frag_idx past this would leave the region
+    .i_cfg_probe(cfg_probe),
+    .i_ptp_tod(probe_tod),
+    .i_rel_ns(probe_rel_ns),
+    .o_probe_valid(probe_rx_valid),
+    .o_probe_node(probe_rx_node),
+    .o_probe_tod(probe_rx_tod),
+    .o_probe_pipe(probe_rx_pipe),
 
     .s_axis_tdata(axis_cons_rx_tdata),
     .s_axis_tkeep(axis_cons_rx_tkeep),
@@ -1322,6 +1373,7 @@ ssr_verdict_dma_writer #(
     .i_ring_base(csr_verdict_base),
     .i_cfg_node_id(cfg_node_id),
     .i_cfg_node_count(cfg_node_count),
+    .i_ptp_tod(probe_tod),
 
     .i_commit_valid(core_commit_valid),
     .i_commit_round_id(core_commit_round_id),
@@ -1431,6 +1483,7 @@ ssr_rx_demux #(
 wire        csr_core_enable, csr_core_reboot, csr_activate_pending;
 // the cluster and the round (0x040), to every module that used to be built with them
 wire [7:0]  cfg_node_id, cfg_node_count, cfg_frags_per_round;
+wire        cfg_probe;
 wire [3:0]  cfg_quorum;
 wire [47:0] cfg_src_mac;
 wire [31:0] cfg_round_ns, cfg_rounds_per_sec, cfg_tx_start_ns, cfg_ctrl_deadline_ns, cfg_pay_cutoff_ns;
@@ -1451,6 +1504,27 @@ wire [7:0]  csr_high_water = pay_high_water;
 
 // Events a correct design never produces, one FAULT bit each (ssr_csr's
 // header lists them). The modules keep the exact counts for simulation.
+// ---------------------------------------------------------------- probes
+// Where the last control frames were in time, per peer, for ssrctl to turn
+// into Corundum-tx / fabric / Corundum-rx latencies.
+ssr_probe probe_inst (
+    .clk(clk),
+    .rst(rst),
+    .i_tod(probe_tod),
+    .i_rel_ns(probe_rel_ns),
+    .i_tx_ctrl_tod(tx_ctrl_tod),
+    .i_cpl_pulse(ssr_cpl_pulse),
+    .i_cpl_ns(ssr_cpl_ts[16 +: 32]),
+    .i_rx_valid(probe_rx_valid),
+    .i_rx_node(probe_rx_node),
+    .i_rx_tod(probe_rx_tod),
+    .i_rx_pipe(probe_rx_pipe),
+    .o_tx_ctrl_tod(),
+    .o_tx_mac_tod(tx_mac_tod),
+    .o_rx_mac_tod(rx_mac_tod),
+    .o_rx_ladder_tod(rx_ladder_tod)
+);
+
 wire [7:0]  csr_fault = {1'b0,
                          pay_stray_count != 0,
                          stage_len_mismatch_count != 0,
@@ -1515,6 +1589,7 @@ ssr_csr #(
     .o_cfg_pace_gap(cfg_pace_gap),
     .o_cfg_pay_gap(cfg_pay_gap),
     .o_cfg_frags_per_round(cfg_frags_per_round),
+    .o_cfg_probe(cfg_probe),
 
     .o_core_enable(csr_core_enable),
     .o_core_reboot(csr_core_reboot),
@@ -1601,7 +1676,12 @@ ssr_csr #(
     .i_verdict_records(verdict_record_count),
     .i_verdict_err(verdict_err_count),
     .i_verdict_overflow(verdict_overflow_count),
-    .i_verdict_stale(verdict_stale_count)
+    .i_verdict_stale(verdict_stale_count),
+
+    .i_tx_ctrl_tod(tx_ctrl_tod),
+    .i_tx_mac_tod(tx_mac_tod),
+    .i_rx_mac_tod(rx_mac_tod),
+    .i_rx_ladder_tod(rx_ladder_tod)
 );
 
 endmodule

@@ -19,12 +19,13 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 
 #include "ssr_drv.h"
 
-static unsigned int prop_depth_log2 = 4;
+static unsigned int prop_depth_log2 = 6;	/* 64 x 4 KiB: the NIC holds 16 and reads 8 at a time */
 module_param(prop_depth_log2, uint, 0444);
 MODULE_PARM_DESC(prop_depth_log2, "proposal ring depth, log2 (1..8)");
 
@@ -107,14 +108,26 @@ static int mqnic_app_ssr_probe(struct auxiliary_device *adev, const struct auxil
 		return -EIO;
 	}
 
-	ssr = devm_kzalloc(dev, sizeof(*ssr), GFP_KERNEL);
+	/* not devm: the struct outlives the device when a file is open (LIFETIME, ssr_drv.h) */
+	ssr = kzalloc(sizeof(*ssr), GFP_KERNEL);
 	if (!ssr)
 		return -ENOMEM;
+	kref_init(&ssr->ref);
+	init_rwsem(&ssr->life);
 	ssr->dev = dev;
 	ssr->mdev = mdev;
 	ssr->dma_dev = mdev->dev;
 	ssr->app_hw_addr = mdev->app_hw_addr;
 	ssr->app_hw_size = mdev->app_hw_regs_size;
+
+	/* The proposal reads must be issued as 512-byte requests. With the
+	 * card's MaxReadReq at 4096 (the BIOS default after a host reboot; the
+	 * hot-reload path leaves 512) every proposal left the NIC carrying the
+	 * ring entry's PREVIOUS contents - the peers received stale payloads
+	 * while every counter looked right (2026-10-04, node 0 after its
+	 * reboot; nodes 1 and 2 at 512 were fine). Not understood in the DMA
+	 * read path yet; pinned here so a reboot cannot bring it back. */
+	pcie_set_readrq(mdev->pdev, 512);
 	mutex_init(&ssr->lock);
 	ssr->minor = -1;
 	dev_set_drvdata(dev, ssr);
@@ -122,7 +135,8 @@ static int mqnic_app_ssr_probe(struct auxiliary_device *adev, const struct auxil
 	ssr->app_rb_list = mqnic_enumerate_reg_block_list(ssr->app_hw_addr, 0, ssr->app_hw_size);
 	if (!ssr->app_rb_list) {
 		dev_err(dev, "failed to enumerate the application register blocks\n");
-		return -EIO;
+		ret = -EIO;
+		goto fail_alloc;
 	}
 	for (rb = ssr->app_rb_list; rb->regs; rb++)
 		dev_info(dev, "  register block type 0x%08x version 0x%08x\n", rb->type, rb->version);
@@ -168,25 +182,54 @@ fail_rings:
 fail_rb:
 	mqnic_free_reg_block_list(ssr->app_rb_list);
 	ssr->app_rb_list = NULL;
+fail_alloc:
 	dev_set_drvdata(dev, NULL);
+	kfree(ssr);
 	return ret;
+}
+
+/* The last reference is gone: the driver's own at remove(), or the last
+ * open file's, which may be long after the device. No device access here. */
+void ssr_last_put(struct kref *ref)
+{
+	struct mqnic_app_ssr *ssr = container_of(ref, struct mqnic_app_ssr, ref);
+
+	ssr_rings_free_pages(ssr);
+	kfree(ssr);
 }
 
 static void mqnic_app_ssr_remove(struct auxiliary_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct mqnic_app_ssr *ssr = dev_get_drvdata(dev);
+	unsigned int open_files;
 
 	if (!ssr)
 		return;
 
 	sysfs_remove_group(&dev->kobj, &ssr_attr_group);
+
+	/* Nobody new gets in, every sleeper gets out, and once we hold life
+	 * for writing nothing of ours is executing (LIFETIME, ssr_drv.h). */
+	WRITE_ONCE(ssr->dead, true);
+	wake_up_interruptible_all(&ssr->wq);
+	down_write(&ssr->life);
 	ssr_datapath_remove(ssr);
 	ssr_rings_hw_teardown(ssr);
-	ssr_rings_free(ssr);
+	ssr_rings_unmap(ssr);
 	mqnic_free_reg_block_list(ssr->app_rb_list);
+	ssr->app_rb_list = NULL;
+	ssr->ssr_rb = NULL;
+	up_write(&ssr->life);
+
 	dev_set_drvdata(dev, NULL);
-	dev_info(dev, "removed\n");
+	open_files = kref_read(&ssr->ref) - 1;
+	if (open_files)
+		dev_info(dev, "removed with %u file(s) open: they get ENODEV, the rings' pages stay until they close\n",
+			 open_files);
+	else
+		dev_info(dev, "removed\n");
+	kref_put(&ssr->ref, ssr_last_put);
 }
 
 /* ------------------------------------------------------------- the module */

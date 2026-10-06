@@ -119,7 +119,7 @@ module mqnic_app_block #
     parameter DMA_LEN_WIDTH = 16,
     parameter DMA_TAG_WIDTH = 13,
     parameter RAM_SEL_WIDTH = 1,
-    parameter RAM_ADDR_WIDTH = 17,
+    parameter RAM_ADDR_WIDTH = 19,   // config.tcl: SSR's 512 KiB staging RAM
     parameter RAM_SEG_COUNT = 2,
     parameter RAM_SEG_DATA_WIDTH = 512*2/RAM_SEG_COUNT,
     parameter RAM_SEG_BE_WIDTH = RAM_SEG_DATA_WIDTH/8,

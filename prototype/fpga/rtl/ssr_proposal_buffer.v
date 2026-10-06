@@ -128,6 +128,10 @@ module ssr_proposal_buffer #
     input  wire                                             i_buf_rd_ready,
     output wire                                             o_buf_tx_last,
     output wire [DMA_LEN_WIDTH-1:0]                         o_buf_tx_len,
+    // The PHC when the slot being streamed committed (its DMA read finished):
+    // ssr_tx_engine stamps it into the header (ts_arrive). A latency probe.
+    input  wire [47:0]                                      i_ptp_tod,
+    output wire [47:0]                                      o_buf_tx_tod,
 
     // How many whole slots are committed right now. Nothing in ssr_dataplane
     // reads it any more - ssr_tx_engine starts a fragment when the first beat
@@ -194,6 +198,13 @@ assign o_resv_addr  = {{(RAM_ADDR_WIDTH-SLOT_PTR_WIDTH){1'b0}}, resv_slot} << SL
 
 wire commit_fire = (commit_ptr_reg != resv_ptr_reg) && done_reg[commit_slot];
 assign o_commit  = commit_fire;
+
+// when each slot committed, for the latency probe in the frame header
+reg [47:0] slot_tod [0:PROPOSAL_SLOT_COUNT-1];
+integer tod_i;
+initial for (tod_i = 0; tod_i < PROPOSAL_SLOT_COUNT; tod_i = tod_i + 1) slot_tod[tod_i] = 48'd0;
+always @(posedge clk) if (commit_fire) slot_tod[commit_slot] <= i_ptp_tod;
+assign o_buf_tx_tod = slot_tod[head_slot];
 assign o_settled = !commit_fire;
 
 assign o_buf_slot_count = {{(8-PW){1'b0}}, committed};

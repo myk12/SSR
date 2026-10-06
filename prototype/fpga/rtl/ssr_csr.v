@@ -58,6 +58,9 @@
  *                              first fragment (the skew gap)
  *     0x06C CFG_FRAGS_PER_ROUND RW [7:0] most fragments a node sends in a round;
  *                              at most 2^(region shift - 12), the pages a region holds
+ *     0x070 CFG_PROBE       RW bit 0: stamp the latency probe into every fragment's
+ *                              first payload beat (ssr_packet.vh, THE LATENCY PROBE).
+ *                              0 at reset: an application's bytes are its own
  *
  *   0x100  consensus (ssr_core)
  *     0x100 CORE_CONTROL    RW bit 0 enable (a level); W bit 1 activate, bit 2 reboot (one-shot)
@@ -125,6 +128,18 @@
  *     0x524 PRES_ERR_MISS    0x528 VERDICT_RECORDS  0x52C VERDICT_ERR
  *     0x530 VERDICT_OVERFLOW 0x534 VERDICT_STALE
  *
+ *   0x540  latency probes (ssr_probe), all RO. Every value is a ToD of the PHC,
+ *          {sec[15:0], ns[31:0]}, LO word = ns, HI word = sec, comparable
+ *          across cards. Control frames only.
+ *     0x540 TX_CTRL_TOD_LO   our last control frame left ssr_tx_engine
+ *     0x544 TX_CTRL_TOD_HI
+ *     0x548 TX_MAC_TOD_LO    the MAC finished sending our last SSR frame
+ *     0x54C TX_MAC_TOD_HI
+ *     0x550 + 16k  RX_MAC_TOD_LO_k     the MAC finished receiving peer k's last
+ *     0x554 + 16k  RX_MAC_TOD_HI_k     accepted control frame
+ *     0x558 + 16k  RX_LADDER_TOD_LO_k  it reached ssr_rx_engine's ladder
+ *     0x55C + 16k  RX_LADDER_TOD_HI_k  (k = 0..7)
+ *
  * FAULT BITS
  *   Each bit is "this event has happened at least once since reset". None of
  *   them can happen in a correct design; a set bit is a bug to find, and the
@@ -170,10 +185,10 @@ module ssr_csr #
     parameter integer P_CLK_MHZ            = 250,
     parameter integer P_LINE_RATE_GBPS     = 100,
     // The LIMITS register.
-    parameter integer P_PAY_SLOT_COUNT     = 16,
-    parameter integer P_PROP_SLOT_COUNT    = 8,
-    parameter integer P_REGION_SHIFT       = 15,
-    parameter integer P_HOST_DEPTH_LOG2    = 8,
+    parameter integer P_PAY_SLOT_COUNT     = 128,
+    parameter integer P_PROP_SLOT_COUNT    = 16,
+    parameter integer P_REGION_SHIFT       = 18,
+    parameter integer P_HOST_DEPTH_LOG2    = 6,
     parameter integer P_VERDICT_DEPTH_LOG2 = 8,
     parameter integer P_PAGE_BYTES         = 4096
 )
@@ -208,6 +223,7 @@ module ssr_csr #
     output reg  [15:0]                  o_cfg_pace_gap = P_PACE_GAP_CYCLES,
     output reg  [15:0]                  o_cfg_pay_gap = P_PAY_GAP_CYCLES,
     output reg  [7:0]                   o_cfg_frags_per_round = P_FRAGS_PER_ROUND,
+    output reg                          o_cfg_probe = 1'b0,
 
     // ---- ssr_core ------------------------------------------------------
     output reg                          o_core_enable = 1'b0,
@@ -301,7 +317,13 @@ module ssr_csr #
     input  wire [31:0]                  i_verdict_records,
     input  wire [31:0]                  i_verdict_err,
     input  wire [31:0]                  i_verdict_overflow,
-    input  wire [31:0]                  i_verdict_stale
+    input  wire [31:0]                  i_verdict_stale,
+
+    // ---- latency probes (ssr_probe) --------------------------------------
+    input  wire [47:0]                  i_tx_ctrl_tod,
+    input  wire [47:0]                  i_tx_mac_tod,
+    input  wire [8*48-1:0]              i_rx_mac_tod,
+    input  wire [8*48-1:0]              i_rx_ladder_tod
 );
 
 localparam [31:0] RB_TYPE    = 32'h53535201;
@@ -323,6 +345,11 @@ wire                wr_here = (reg_wr_addr >> 12) == 0;
 wire                rd_here = (reg_rd_addr >> 12) == 0;
 wire [11:0]         wr_off  = {reg_wr_addr[11:2], 2'b00};
 wire [11:0]         rd_off  = {reg_rd_addr[11:2], 2'b00};
+// The per-peer probe block, 0x550 + 16k: k is (addr - 0x550) >> 4. The first
+// bitstream with the probes (rev 101, 2026-09-28) indexed by addr[6:4], which
+// put peer k's registers at the address whose bits [6:4] equal k (peer 1 at
+// 0x590, peer 2 at 0x5A0) and made 0x550.. read as peers 5, 6, 7: zero.
+wire [2:0]          probe_k = rd_off[6:4] - 3'd5;
 wire [31:0]         d       = reg_wr_data;
 
 reg  [31:0] scratch_reg = 32'd0;
@@ -368,6 +395,7 @@ always @(posedge clk) begin
             12'h064: if (!o_core_enable) o_cfg_pace_gap        <= d[15:0];
             12'h068: if (!o_core_enable) o_cfg_pay_gap         <= d[15:0];
             12'h06C: if (!o_core_enable) o_cfg_frags_per_round <= d[7:0];
+            12'h070: if (!o_core_enable) o_cfg_probe           <= d[0];
 
             // A configuration may be rewritten until it is armed, never after.
             12'h108: if (!o_activate_pending) o_cfg_run_id                 <= d;
@@ -435,6 +463,7 @@ always @(posedge clk) begin
             12'h064: reg_rd_data <= {16'd0, o_cfg_pace_gap};
             12'h068: reg_rd_data <= {16'd0, o_cfg_pay_gap};
             12'h06C: reg_rd_data <= {24'd0, o_cfg_frags_per_round};
+            12'h070: reg_rd_data <= {31'd0, o_cfg_probe};
 
             12'h100: reg_rd_data <= {31'd0, o_core_enable};
             12'h104: reg_rd_data <= {27'd0, i_config_excludes_self, o_activate_pending,
@@ -524,9 +553,24 @@ always @(posedge clk) begin
             12'h530: reg_rd_data <= i_verdict_overflow;
             12'h534: reg_rd_data <= i_verdict_stale;
 
+            12'h540: reg_rd_data <= i_tx_ctrl_tod[31:0];
+            12'h544: reg_rd_data <= {16'd0, i_tx_ctrl_tod[47:32]};
+            12'h548: reg_rd_data <= i_tx_mac_tod[31:0];
+            12'h54C: reg_rd_data <= {16'd0, i_tx_mac_tod[47:32]};
+
             default: begin
-                reg_rd_ack  <= 1'b0;
-                reg_rd_data <= 32'd0;
+                // the per-peer probe block: 0x550 + 16k, k = 0..7
+                if (rd_off >= 12'h550 && rd_off < 12'h5D0) begin
+                    case (rd_off[3:2])
+                        2'd0: reg_rd_data <= i_rx_mac_tod[48*probe_k +: 32];
+                        2'd1: reg_rd_data <= {16'd0, i_rx_mac_tod[48*probe_k + 32 +: 16]};
+                        2'd2: reg_rd_data <= i_rx_ladder_tod[48*probe_k +: 32];
+                        default: reg_rd_data <= {16'd0, i_rx_ladder_tod[48*probe_k + 32 +: 16]};
+                    endcase
+                end else begin
+                    reg_rd_ack  <= 1'b0;
+                    reg_rd_data <= 32'd0;
+                end
             end
         endcase
     end
@@ -548,6 +592,7 @@ always @(posedge clk) begin
         o_cfg_pace_gap        <= P_PACE_GAP_CYCLES;
         o_cfg_pay_gap         <= P_PAY_GAP_CYCLES;
         o_cfg_frags_per_round <= P_FRAGS_PER_ROUND;
+        o_cfg_probe           <= 1'b0;
         o_core_enable         <= 1'b0;
         o_core_reboot         <= 1'b0;
         o_activate_pending    <= 1'b0;
