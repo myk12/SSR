@@ -56,6 +56,7 @@
 #define SSR_REG_CFG_PACE_GAP        0x064   /* [15:0] cycles between our fragments (the rate cap) */
 #define SSR_REG_CFG_PAY_GAP         0x068   /* [15:0] cycles from our control frame to our first fragment */
 #define SSR_REG_CFG_FRAGS_PER_ROUND 0x06c   /* [7:0] <= SSR_LIMITS_REGION_PAGES */
+#define SSR_REG_CFG_PROBE           0x070   /* bit 0: stamp the latency probe into every fragment */
 
 #define SSR_NODE_ID(n)          ((n) & 0xff)
 #define SSR_NODE_COUNT(n)       (((n) >> 8) & 0xff)
@@ -215,6 +216,24 @@
 #define SSR_REG_VERDICT_OVERFLOW    0x530
 #define SSR_REG_VERDICT_STALE       0x534
 
+/*
+ * Latency probes (rtl/ssr_probe.v), read-only. Every value is a ToD of the
+ * PHC as {sec[15:0], ns[31:0]}: LO word = ns, HI word = sec. Control frames
+ * only; the per-peer block is 16 bytes per peer.
+ *   Corundum tx = TX_MAC - TX_CTRL (read on the sender)
+ *   fabric      = RX_MAC_k (here) - TX_MAC (on k), modulo the round length
+ *   Corundum rx = RX_LADDER_k - RX_MAC_k
+ */
+#define SSR_REG_TX_CTRL_TOD_LO      0x540   /* our last control frame left ssr_tx_engine */
+#define SSR_REG_TX_CTRL_TOD_HI      0x544
+#define SSR_REG_TX_MAC_TOD_LO       0x548   /* the MAC finished sending our last SSR frame */
+#define SSR_REG_TX_MAC_TOD_HI       0x54c
+#define SSR_REG_RX_PROBE_BASE       0x550   /* + 16 * k, k = 0..7 */
+#define SSR_REG_RX_MAC_TOD_LO(k)    (SSR_REG_RX_PROBE_BASE + 16 * (k))       /* the MAC finished receiving k's last control frame */
+#define SSR_REG_RX_MAC_TOD_HI(k)    (SSR_REG_RX_PROBE_BASE + 16 * (k) + 4)
+#define SSR_REG_RX_LADDER_TOD_LO(k) (SSR_REG_RX_PROBE_BASE + 16 * (k) + 8)   /* it reached the ladder */
+#define SSR_REG_RX_LADDER_TOD_HI(k) (SSR_REG_RX_PROBE_BASE + 16 * (k) + 12)
+
 #define SSR_GEOM_NODE_COUNT(g)     ((g) & 0xff)
 #define SSR_GEOM_REGION_SHIFT(g)   (((g) >> 8) & 0xff)
 #define SSR_GEOM_PAY_DEPTH_LOG2(g) (((g) >> 16) & 0xff)
@@ -229,6 +248,20 @@
 #define SSR_PAGE_SHIFT              12
 #define SSR_PAGE_PAYLOAD_OFFSET     64
 
+/*
+ * The latency probe (rtl/ssr_packet.vh, THE LATENCY PROBE). With CFG_PROBE set
+ * the dataplane writes three PHC times into the first payload beat of every
+ * fragment, at these offsets from the payload's start (page + 64), each 6
+ * bytes big-endian {sec[15:0], ns[31:0]}. Bytes 0..31 of that beat are the
+ * application's (bench/ssr_bench.c: an id and its own timestamps).
+ *   ts_arrive  the proposal slot's DMA read finished
+ *   ts_tx      ssr_tx_engine composed the header
+ *   ts_rx      the receiver's ladder saw it (written into the page)
+ */
+#define SSR_PROBE_OFF_TS_ARRIVE     32
+#define SSR_PROBE_OFF_TS_TX         38
+#define SSR_PROBE_OFF_TS_RX         44
+
 /* The verdict record, 64 bytes, all multi-byte fields big-endian. */
 #define SSR_VERDICT_RECORD_BYTES    64
 #define SSR_VERDICT_OFF_ROUND_ID    0     /* u64 */
@@ -241,6 +274,7 @@
 #define SSR_VERDICT_OFF_FRAG_COUNTS 24    /* u16[8]: the committed prefix - read pages 0..n-1 of node k
                                            where present_set[k] */
 #define SSR_VERDICT_OFF_PROP_CONSUMER 40  /* u32: the proposal ring's CONSUMER when written */
+#define SSR_VERDICT_OFF_DECIDE_TS   44    /* 6 bytes {sec16, ns32}: when the core committed this round */
 #define SSR_VERDICT_MAX_NODES       8
 
 #endif /* SSR_REGS_H */

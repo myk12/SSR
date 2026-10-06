@@ -107,7 +107,7 @@ ssr_verdict_dma_writer #(
 ) dut (
     .clk(clk), .rst(rst),
     .i_enable(enable), .i_ring_base(BASE),
-    .i_cfg_node_id(SELF), .i_cfg_node_count(N),
+    .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_ptp_tod(48'd0),
     .i_commit_valid(commit_valid), .i_commit_round_id(commit_round), .i_commit_set(commit_set), .i_run_id(run_id), .i_prop_consumer(prop_consumer),
     .i_unit_idle(unit_idle),
     .o_q_round_id(q_round), .i_q_hit(q_hit), .i_q_present(q_present), .i_q_frag_count(q_frag),

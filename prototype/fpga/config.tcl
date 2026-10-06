@@ -140,6 +140,11 @@ dict set params DMA_IMM_WIDTH "32"
 dict set params DMA_LEN_WIDTH "16"
 dict set params DMA_TAG_WIDTH "16"
 dict set params RAM_ADDR_WIDTH [expr int(ceil(log(max([dict get $params TX_RAM_SIZE], [dict get $params RX_RAM_SIZE]))/log(2)))]
+# SSR's receive staging RAM is 128 slots x 4 KiB = 512 KiB in one ram_sel's
+# address space (ssr_dataplane P_PAY_SLOT_COUNT), so the DMA RAM address is
+# 19 bits. The interfaces' RAMs keep their SIZE (TX/RX_RAM_SIZE, 128 KiB);
+# only the address buses widen.
+dict set params RAM_ADDR_WIDTH "19"
 dict set params RAM_PIPELINE "2"
 
 # Interrupt configuration

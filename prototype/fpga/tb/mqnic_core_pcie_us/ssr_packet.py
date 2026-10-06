@@ -59,6 +59,11 @@ OFF_FRAG_IDX = 32
 OFF_ACK = 36            # 8 single bytes, node k at OFF_ACK + k
 ACK_BYTES = 8
 OFF_RESERVED = 44
+# The latency probe, in the FIRST PAYLOAD BEAT when CFG_PROBE is set: offsets
+# from the payload's start, 6 bytes {sec16, ns32} each (ssr_packet.vh).
+PROBE_OFF_TS_ARRIVE = 32
+PROBE_OFF_TS_TX = 38
+PROBE_OFF_TS_RX = 44
 OFF_PAYLOAD = 64
 
 KIND_CTRL = 1

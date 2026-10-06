@@ -136,6 +136,22 @@ module ssr_rx_engine #(
     input  wire [7:0]                       i_cfg_node_count,
     input  wire [7:0]                       i_cfg_frags_per_round,
 
+    // ---- the PHC: the latency probes ---------------------------------------
+    // i_ptp_tod is {sec[15:0], ns[31:0]}, i_rel_ns the relative clock's ns:
+    // the frame's receive timestamp (tuser) is in that base, and their
+    // difference is Corundum's receive pipeline. With i_cfg_probe set, the
+    // first payload beat gets ts_rx (now) at SSR_PROBE_OFF_TS_RX on its way
+    // to the stage.
+    input  wire                             i_cfg_probe,
+    input  wire [47:0]                      i_ptp_tod,
+    input  wire [31:0]                      i_rel_ns,
+    // A peer's control frame was accepted: when, and how long the MAC had
+    // held it. To ssr_probe.
+    output reg                              o_probe_valid,
+    output reg  [7:0]                       o_probe_node,
+    output reg  [47:0]                      o_probe_tod,
+    output reg  [31:0]                      o_probe_pipe,
+
     // ---- from the port ---------------------------------------------------
     input  wire [AXIS_DATA_WIDTH-1:0]       s_axis_tdata,
     input  wire [AXIS_KEEP_WIDTH-1:0]       s_axis_tkeep,
@@ -249,6 +265,19 @@ endfunction
 function [31:0] rd32(input [AXIS_DATA_WIDTH-1:0] d, input integer off);
     rd32 = {d[off*8 +: 8], d[(off+1)*8 +: 8], d[(off+2)*8 +: 8], d[(off+3)*8 +: 8]};
 endfunction
+function [47:0] be48(input [47:0] v);
+    be48 = {v[7:0], v[15:8], v[23:16], v[31:24], v[39:32], v[47:40]};
+endfunction
+
+// The first payload beat as the page will carry it: ts_rx written in. The
+// MAC's receive timestamp rides in tuser above the bad-frame bit, ns at
+// [16 +: 32] in either of Corundum's formats.
+reg [AXIS_DATA_WIDTH-1:0] pl_stamped;
+always @* begin
+    pl_stamped = s_axis_tdata;
+    pl_stamped[SSR_PROBE_OFF_TS_RX*8 +: 48] = be48(i_ptp_tod);
+end
+wire [31:0] rx_mac_ns = s_axis_tuser[1+16 +: 32];
 function [63:0] rd64(input [AXIS_DATA_WIDTH-1:0] d, input integer off);
     rd64 = {d[off*8 +: 8], d[(off+1)*8 +: 8], d[(off+2)*8 +: 8], d[(off+3)*8 +: 8],
             d[(off+4)*8 +: 8], d[(off+5)*8 +: 8], d[(off+6)*8 +: 8], d[(off+7)*8 +: 8]};
@@ -358,7 +387,7 @@ wire is_last_pl = (beat_index_reg == payload_beats_reg - 16'd1);
 // staging slot. That identity is the whole reason the header was padded to a
 // full beat - see ssr_packet.vh.
 assign o_pl_valid = (state_reg == S_PAYLOAD) && s_axis_tvalid;
-assign o_pl_data  = s_axis_tdata;
+assign o_pl_data  = (i_cfg_probe && beat_index_reg == 16'd0) ? pl_stamped : s_axis_tdata;
 assign o_pl_last  = (state_reg == S_PAYLOAD) && is_last_pl;
 
 assign o_frame_count       = frame_count_reg;
@@ -380,6 +409,7 @@ always @(posedge clk) begin
     o_pl_sof    <= 1'b0;
     o_pl_commit <= 1'b0;
     o_pl_drop   <= 1'b0;
+    o_probe_valid <= 1'b0;
 
     if (state_reg == S_PAYLOAD && s_axis_tvalid && !i_pl_ready)
         stall_count_reg <= stall_count_reg + 32'd1;
@@ -452,6 +482,12 @@ always @(posedge clk) begin
                     o_rx_node_id <= hdr_node_id;
                     o_rx_valid   <= 1'b1;
 
+                    // To the probe: when, and the receive pipeline it crossed.
+                    o_probe_valid <= 1'b1;
+                    o_probe_node  <= hdr_node_id;
+                    o_probe_tod   <= i_ptp_tod;
+                    o_probe_pipe  <= i_rel_ns - rx_mac_ns;
+
                     // A control frame is one beat. tlast was on it (hdr_end_ok),
                     // so the parser is already back at S_HDR.
                 end else begin
@@ -513,6 +549,10 @@ always @(posedge clk) begin
         state_reg           <= S_HDR;
         o_rx_valid          <= 1'b0;
         o_rx_node_id        <= 8'd0;
+        o_probe_valid       <= 1'b0;
+        o_probe_node        <= 8'd0;
+        o_probe_tod         <= 48'd0;
+        o_probe_pipe        <= 32'd0;
         o_pl_sof            <= 1'b0;
         o_pl_node_id        <= 8'd0;
         o_pl_round_id       <= 64'd0;

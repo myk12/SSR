@@ -98,6 +98,12 @@ module ssr_verdict_dma_writer #
     input  wire [7:0]                       i_cfg_node_count,
 
     /*
+     * The PHC, {sec[15:0], ns[31:0]}: stamped into the record as the moment
+     * the decision was queued, i.e. when ssr_core committed. A latency probe.
+     */
+    input  wire [47:0]                      i_ptp_tod,
+
+    /*
      * From ssr_core: the decision. i_commit_set is the sound set it left in
      * force; what was committed of each node is the tracker's count for the
      * round (query B), which is our own ack vector for it.
@@ -176,6 +182,9 @@ function [15:0] be16(input [15:0] v); be16 = {v[7:0], v[15:8]}; endfunction
 function [31:0] be32(input [31:0] v);
     be32 = {v[7:0], v[15:8], v[23:16], v[31:24]};
 endfunction
+function [47:0] be48(input [47:0] v);
+    be48 = {v[7:0], v[15:8], v[23:16], v[31:24], v[39:32], v[47:40]};
+endfunction
 function [63:0] be64(input [63:0] v);
     be64 = {v[7:0], v[15:8], v[23:16], v[31:24],
             v[39:32], v[47:40], v[55:48], v[63:56]};
@@ -185,6 +194,7 @@ endfunction
 reg [63:0] q_round  [0:QUEUE_DEPTH-1];
 reg [7:0]  q_set    [0:QUEUE_DEPTH-1];
 reg [31:0] q_run    [0:QUEUE_DEPTH-1];
+reg [47:0] q_tod    [0:QUEUE_DEPTH-1];
 reg [QW:0] q_wr_reg = 0, q_rd_reg = 0;      // one extra bit tells full from empty
 
 wire [QW:0] q_count = q_wr_reg - q_rd_reg;
@@ -197,6 +207,7 @@ wire q_drop = i_commit_valid &&  q_full;
 wire [63:0] head_round = q_round[q_rd_reg[QW-1:0]];
 wire [7:0]  head_set   = q_set[q_rd_reg[QW-1:0]];
 wire [31:0] head_run   = q_run[q_rd_reg[QW-1:0]];
+wire [47:0] head_tod   = q_tod[q_rd_reg[QW-1:0]];
 
 // ---------------------------------------------------------------- the FSM
 localparam [1:0] S_IDLE  = 2'd0,   // nothing queued, or disabled
@@ -231,6 +242,7 @@ always @* begin
     record_next[SSRV_OFF_NODE_COUNT*8  +: 8]  = i_cfg_node_count;
     record_next[SSRV_OFF_SELF_INDEX*8  +: 8]  = i_cfg_node_id;
     record_next[SSRV_OFF_PROP_CONSUMER*8 +: 32] = be32(i_prop_consumer);
+    record_next[SSRV_OFF_DECIDE_TS*8   +: 48] = be48(head_tod);
     for (rk = 0; rk < SSRV_MAX_NODES; rk = rk + 1)
         record_next[(SSRV_OFF_FRAG_COUNTS + 2*rk)*8 +: 16] =
             i_q_hit ? be16(i_q_frag_count[rk*16 +: 16]) : 16'd0;
@@ -268,6 +280,7 @@ always @(posedge clk) begin
         q_round[q_wr_reg[QW-1:0]] <= i_commit_round_id;
         q_set[q_wr_reg[QW-1:0]]   <= i_commit_set;
         q_run[q_wr_reg[QW-1:0]]   <= i_run_id;
+        q_tod[q_wr_reg[QW-1:0]]   <= i_ptp_tod;
         q_wr_reg <= q_wr_reg + 1;
     end
     if (q_drop) overflow_count_reg <= overflow_count_reg + 32'd1;

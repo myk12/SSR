@@ -109,6 +109,11 @@ int ssr_dev_prop_clear_error(struct ssr_dev *d)
 	return ioctl(d->fd, SSR_IOC_PROP_CLEAR_ERR) < 0 ? -errno : 0;
 }
 
+int ssr_dev_set_tx_mode(struct ssr_dev *d, uint32_t mode)
+{
+	return ioctl(d->fd, SSR_IOC_SET_TX_MODE, &mode) < 0 ? -errno : 0;
+}
+
 static uint64_t now_ms(void)
 {
 	struct timespec ts;
@@ -220,6 +225,7 @@ int ssr_zc_reset_cursor(struct ssr_dev *d)
 	lo = reg_rd(d, SSR_REG_SEQ_LO);
 	hi = reg_rd(d, SSR_REG_SEQ_HI);
 	d->zc_next_seq = ((uint64_t)hi << 32) | lo;
+	d->zc_last_round = 0;
 	return 0;
 }
 
@@ -240,8 +246,17 @@ int ssr_zc_propose(struct ssr_dev *d, const void *piece, size_t len)
 		return -EINVAL;
 	/* Room, from the last consumer we saw (a record carries it; ssr_zc_room()
 	 * reads the register). Only when that says full do we go to the register. */
-	if (d->zc_producer - d->zc_consumer >= depth && ssr_zc_room(d) == 0)
-		return -EAGAIN;
+	if (d->zc_producer - __atomic_load_n(&d->zc_consumer, __ATOMIC_RELAXED) >= depth) {
+		/* Full by the last consumer seen. Records refresh it every round;
+		 * the register is the fallback, rationed, so that a stalled
+		 * consumer cannot leave the ring looking full for good (2026-10-05:
+		 * it did, and every request after was rejected). */
+		if (d->zc_room_from_records && (++d->zc_full_streak & 15))
+			return -EAGAIN;
+		if (ssr_zc_room(d) == 0)
+			return -EAGAIN;
+	}
+	d->zc_full_streak = 0;
 
 	entry = d->prop_ring + (size_t)(d->zc_producer & (depth - 1)) * d->info.page_bytes;
 	memset(entry, 0, SSR_PROPOSAL_PAYLOAD_OFF);
@@ -260,10 +275,42 @@ int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 	uint64_t mask = (1ULL << d->info.ver_depth_log2) - 1;
 	const uint8_t *rec = d->ver_ring + (d->zc_next_seq & mask) * SSR_VERDICT_RECORD_BYTES;
 
-	if (be64(rec + SSR_VERDICT_OFF_SEQ) != d->zc_next_seq)
-		return 0;
+	uint64_t got = be64(rec + SSR_VERDICT_OFF_SEQ);
+
+	if (got < d->zc_next_seq)
+		return 0;                       /* not written yet: the slot still holds a record a lap older */
+	if (got != d->zc_next_seq) {
+		d->zc_last_round = 0;   /* no predecessor to check the next record against */
+		/* The ring wrapped past us: the slot already holds a record one or
+		 * more laps NEWER than the one we waited for, which will never come
+		 * back. At 125k records/s a 256-record ring laps in 2 ms, so a
+		 * poller descheduled for that long would otherwise wait forever
+		 * (seen on the board, 2026-10-03). Resume at what is there and let
+		 * the application count what it lost. */
+		d->zc_lapped += got - d->zc_next_seq;
+		d->zc_next_seq = got;
+	}
 	ssr_rmb();                              /* the seq field, then the rest */
 	ssr_record_decode(rec, r);
+	/* A torn read: the NIC's 64-byte write is not always observed whole,
+	 * and a record whose seq field has landed can still carry the body of
+	 * the record 2^depth rounds older (its round_id says so: records are
+	 * consecutive rounds). Counting that body's frag_count[self] - usually
+	 * 0 - lost one of our own commits each time; on a degraded PCIe link
+	 * it happened ~8 times a second (2026-10-04). Leave it for the next
+	 * poll; the rest of the write lands within nanoseconds. */
+	if (got == d->zc_next_seq && d->zc_last_round && r->run_id == d->zc_last_run &&
+	    r->round_id != d->zc_last_round + 1 && d->zc_torn_streak < 1000) {
+		/* (bounded: a torn write completes within nanoseconds; a record
+		 * that keeps a different round is a real gap - a verdict the NIC
+		 * dropped - and waiting on it would stall the poller for good) */
+		d->zc_torn++;
+		d->zc_torn_streak++;
+		return 0;
+	}
+	d->zc_torn_streak = 0;
+	d->zc_last_round = r->round_id;
+	d->zc_last_run = r->run_id;
 	d->zc_consumer = r->prop_consumer;      /* flow control without an MMIO read */
 	if (raw)
 		*raw = rec;

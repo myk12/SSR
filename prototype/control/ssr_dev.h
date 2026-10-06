@@ -37,6 +37,16 @@ struct ssr_dev {
 	uint32_t zc_producer;       /* our copy of PROP_PRODUCER */
 	uint32_t zc_consumer;       /* last CONSUMER seen (from a record or the register) */
 	uint64_t zc_next_seq;       /* the record ssr_zc_poll() waits for */
+	uint64_t zc_lapped;         /* records the ring overwrote before we read them (ssr_zc_poll) */
+	int zc_room_from_records;   /* 1: a full ring is judged from the records' consumer, and
+	                             * PROP_CONSUMER (a PCIe read, 1-2 us) is read only on every 16th
+	                             * consecutive full: an open-loop producer rejecting at 1 us
+	                             * intervals fell behind its schedule on the register reads */
+	uint32_t zc_full_streak;
+	uint32_t zc_torn_streak;    /* polls of one record judged torn; past 1000 it is taken as is */
+	uint64_t zc_last_round;     /* round_id of the last record returned: the next must be +1 (torn-read check) */
+	uint32_t zc_last_run;       /* ... within one run; a new run_id starts the count again */
+	uint64_t zc_torn;           /* records seen with the new seq but the old body, re-read later */
 };
 
 /* A decoded verdict record, host order. */
@@ -76,9 +86,13 @@ void ssr_record_decode(const uint8_t *raw, struct ssr_record *r);
 
 /* ---- the kernel path ---- */
 int ssr_dev_propose_copy(struct ssr_dev *d, const void *piece, size_t len);
-/* buf must hold sizeof(struct ssr_delivery) + the payload; 64 KiB is enough
- * for any cluster this bitstream supports (3 nodes x 5 pages). Returns the
- * number of bytes filled. */
+/* How write() finds room: SSR_TX_MODE_LAZY (the driver's default) or
+ * SSR_TX_MODE_REG_READS (three register reads a call, the old write()). A
+ * setting of the device, not of this file: it holds until changed or reloaded. */
+int ssr_dev_set_tx_mode(struct ssr_dev *d, uint32_t mode);
+/* buf must hold sizeof(struct ssr_delivery) + the payload: node_count x
+ * region_pages x 4032 covers any round (3 x 64 pages = 756 KiB on the
+ * 2026-10 bitstream). Returns the number of bytes filled. */
 int ssr_dev_recv_copy(struct ssr_dev *d, void *buf, size_t cap);
 
 /* ---- the zero-copy path ---- */

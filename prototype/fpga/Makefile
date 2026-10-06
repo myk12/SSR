@@ -100,6 +100,7 @@ SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_payload_stage.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_payload_dma_writer.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_dma_tag_pool.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_presence_tracker.v
+SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_probe.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_verdict_dma_writer.v
 INC_FILES += $(SSR_APP_DIR)/rtl/ssr_packet.vh
 INC_FILES += $(SSR_APP_DIR)/rtl/ssr_verdict.vh

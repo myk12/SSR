@@ -65,6 +65,7 @@ OFF_NODE_COUNT = 22
 OFF_SELF_INDEX = 23
 OFF_FRAG_COUNTS = 24      # 2 bytes per node, node k at OFF_FRAG_COUNTS + 2*k
 OFF_PROP_CONSUMER = 40    # u32: the proposal ring's consumer index (flow control)
+OFF_DECIDE_TS = 44        # 6 bytes {sec16, ns32}: when the core committed (a latency probe)
 OFF_RESERVED = 44
 
 RESERVED_BYTES = 20
@@ -97,6 +98,7 @@ class VerdictRecord:
     self_index: int
     frag_counts: tuple[int, ...]    # MAX_NODES entries
     proposal_consumer: int = 0      # the proposal ring's consumer when written
+    decide_ts: int = 0              # {sec16, ns32} of the PHC when the core committed, as ns
 
     def readable_nodes(self) -> list[int]:
         """Nodes with committed pages that reached this host."""
@@ -159,7 +161,10 @@ def decode(raw: bytes) -> VerdictRecord:
     if node_count > MAX_NODES:
         raise ValueError(f"record claims {node_count} nodes, the format holds {MAX_NODES}")
 
+    decide_ts = (int.from_bytes(raw[OFF_DECIDE_TS:OFF_DECIDE_TS + 2], "big") * 1_000_000_000
+                 + int.from_bytes(raw[OFF_DECIDE_TS + 2:OFF_DECIDE_TS + 6], "big"))
     return VerdictRecord(round_id=round_id, seq=seq, run_id=run_id,
                          commit_set=commit_set, present_set=present_set,
                          node_count=node_count, self_index=self_index,
-                         frag_counts=frag_counts, proposal_consumer=proposal_consumer)
+                         frag_counts=frag_counts, proposal_consumer=proposal_consumer,
+                         decide_ts=decide_ts)

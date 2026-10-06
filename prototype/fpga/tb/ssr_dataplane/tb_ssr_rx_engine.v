@@ -126,6 +126,7 @@ ssr_rx_engine #(
 ) dut (
     .clk(clk), .rst(rst),
     .i_cfg_node_id(NODE_ID), .i_cfg_node_count(NODE_COUNT), .i_cfg_frags_per_round(FRAGS_BUDGET),
+    .i_cfg_probe(1'b0), .i_ptp_tod(48'd0), .i_rel_ns(32'd0), .o_probe_valid(), .o_probe_node(), .o_probe_tod(), .o_probe_pipe(),
     .s_axis_tdata(s_tdata), .s_axis_tkeep(s_tkeep), .s_axis_tvalid(s_tvalid),
     .s_axis_tready(s_tready), .s_axis_tlast(s_tlast), .s_axis_tuser(s_tuser),
 

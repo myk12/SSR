@@ -21,19 +21,45 @@
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+/* moved to linux/ in 6.12 (and the asm/ one removed); the GPU servers run 6.18 */
+#if __has_include(<linux/unaligned.h>)
+#include <linux/unaligned.h>
+#else
 #include <asm/unaligned.h>
+#endif
 
 #include "mqnic.h"
 #include "ssr_regs.h"
+#include <linux/kref.h>
+#include <linux/rwsem.h>
 #include "ssr_uapi.h"
 
 #define DRV_NAME "mqnic_app_ssr"
 #define SSR_MAX_DEVICES 16
 
+/*
+ * LIFETIME. The auxiliary device can be removed under an open /dev/ssrN at
+ * any time: mqnic-fw -b (a hot reload of the bitstream) removes and re-probes
+ * the NIC with ssrd and a bench still running. On 2026-10-04 that was a
+ * general protection fault in the first close() after the reload (the cdev
+ * and this struct had been freed under the file) and a host that had to be
+ * rebooted. So:
+ *   - the struct and the ring pages live until the last file closes (ref);
+ *   - remove() marks the device dead, wakes every sleeper, waits for the
+ *     file operations in flight (life), takes the hardware and the DMA
+ *     mappings away while the device is still there, and leaves the pages
+ *     to the last put: a process with the rings mapped keeps reading memory
+ *     that is still its own, and sees ENODEV on every call;
+ *   - the cdev is allocated on its own (cdev_alloc), so the file's final
+ *     cdev_put touches nothing of ours.
+ */
 struct mqnic_app_ssr {
 	struct device *dev;
 	struct mqnic_dev *mdev;
 	struct device *dma_dev;
+	struct kref ref;            /* the driver's own, plus one per open file */
+	struct rw_semaphore life;   /* read: a file operation; write: remove() */
+	bool dead;                  /* set by remove(); every file operation then fails ENODEV */
 
 	void __iomem *app_hw_addr;
 	resource_size_t app_hw_size;
@@ -45,21 +71,31 @@ struct mqnic_app_ssr {
 	/* identity and geometry, read from the bitstream (ssr_main.c) */
 	struct ssr_info info;
 
-	/* the rings (ssr_rings.c) */
+	/* the rings (ssr_rings.c): plain pages, mapped for DMA while the
+	 * device is there, mapped into processes by pfn */
 	void *prop_ring;
 	dma_addr_t prop_dma;
+	struct page *prop_page;
 	void *pay_ring;
 	dma_addr_t pay_dma;
-	struct page *pay_page;      /* set when the payload ring came from alloc_contig_range() */
+	struct page *pay_page;
+	bool pay_contig;            /* from alloc_contig_range() rather than the buddy allocator */
 	void *ver_ring;
 	dma_addr_t ver_dma;
+	struct page *ver_page;
+	bool rings_mapped;          /* the DMA mappings exist (dropped at remove) */
 
 	/* the character device and the kernel-mediated path (ssr_datapath.c) */
 	int minor;
-	struct cdev cdev;
+	struct cdev *cdev;          /* cdev_alloc(): freed by its own kobject, after the last close */
 	struct device *cdev_dev;
 	struct mutex prop_lock;     /* write(): one producer */
 	u32 producer;               /* our copy of PROP_PRODUCER */
+	u32 consumer_seen;          /* PROP_CONSUMER when we last read it: the room check uses
+	                             * this and reads the register only when it says full */
+	bool producer_stale;        /* the proposal ring was mmap()ed: a zero-copy process may
+	                             * have rung the doorbell, re-read PROP_PRODUCER once */
+	u32 tx_mode;                /* SSR_TX_MODE_*: SSR_IOC_SET_TX_MODE, LAZY after probe */
 	struct mutex read_lock;     /* read(): one cursor */
 	u64 next_seq;               /* the record read() waits for */
 	u64 woken_seq;              /* the last seq the poller woke readers for */
@@ -111,10 +147,14 @@ int ssr_read_identity(struct mqnic_app_ssr *ssr);
 
 /* ---- ssr_rings.c ---- */
 int ssr_rings_alloc(struct mqnic_app_ssr *ssr);
-void ssr_rings_free(struct mqnic_app_ssr *ssr);
+void ssr_rings_unmap(struct mqnic_app_ssr *ssr);       /* the DMA mappings; the device must still be there */
+void ssr_rings_free_pages(struct mqnic_app_ssr *ssr);  /* the memory; nothing mapped may remain */
+void ssr_rings_free(struct mqnic_app_ssr *ssr);        /* both, for a device that is still there */
+void ssr_last_put(struct kref *ref);
 void ssr_rings_hw_setup(struct mqnic_app_ssr *ssr);
 void ssr_rings_hw_teardown(struct mqnic_app_ssr *ssr);
 bool ssr_record_ready(struct mqnic_app_ssr *ssr);
+bool ssr_record_due(struct mqnic_app_ssr *ssr);    /* ready, or lapped */
 
 /* ---- ssr_datapath.c ---- */
 int ssr_datapath_module_init(void);

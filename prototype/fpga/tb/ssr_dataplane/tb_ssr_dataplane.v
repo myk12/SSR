@@ -279,7 +279,7 @@ localparam integer DMA_IMM_WIDTH  = 32;
 localparam integer DMA_LEN_WIDTH  = 16;
 localparam integer DMA_TAG_WIDTH  = 13;
 localparam integer RAM_SEL_WIDTH  = 1;
-localparam integer RAM_ADDR_WIDTH = 17;
+localparam integer RAM_ADDR_WIDTH = 19;
 // A RAM row is two 512-bit segments side by side, so two beats: beat k of a
 // slot is segment k%2 of the slot's row k/2.
 localparam integer RAM_SEG_COUNT  = 2;
@@ -289,7 +289,7 @@ localparam integer RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH - $clog2(RAM_SEG_COUNT*RA
 
 // A proposal slot IS a frame IS a page.
 localparam integer SLOT_BYTES = 4096;
-localparam integer SLOT_COUNT = 8;
+localparam integer SLOT_COUNT = 16;
 localparam integer BEAT_BYTES = RAM_SEG_BE_WIDTH;                 // 64: a beat is a segment
 localparam integer ROW_BYTES  = RAM_SEG_COUNT*RAM_SEG_BE_WIDTH;   // 128
 localparam integer SLOT_BEATS = SLOT_BYTES/BEAT_BYTES;            // 64
@@ -300,12 +300,12 @@ localparam integer FRAG_BEATS = SLOT_BEATS - 1;                   // 63
 // Speculative delivery geometry, mirroring the wrapper's own arithmetic.
 // Recomputed here rather than read out of the DUT so that a change to either
 // side has to be made on both; A2 then checks the two agree.
-localparam integer PAY_SLOT_COUNT    = 16;
+localparam integer PAY_SLOT_COUNT    = 128;
 localparam integer ROUND_DEPTH       = 4;
-localparam integer HOST_DEPTH_LOG2   = 8;
+localparam integer HOST_DEPTH_LOG2   = 6;
 localparam integer VERDICT_DEPTH_LOG2= 8;
-localparam integer REGION_SHIFT      = $clog2(FRAGS_PER_ROUND * SLOT_BYTES);   // 15
-localparam integer REGION_PAGES      = (1 << REGION_SHIFT) / SLOT_BYTES;      // 8
+localparam integer REGION_SHIFT      = 18;                                    // 64 pages = SSR_MAX_FRAGS
+localparam integer REGION_PAGES      = (1 << REGION_SHIFT) / SLOT_BYTES;      // 64
 
 // Transmit tags. Corundum's tx_engine tags every host frame {1, descriptor
 // index}: the TOP bit set, the index in the low 5 bits, and it acts only on a
@@ -335,6 +335,7 @@ localparam [47:0] BCAST_MAC = 48'hFF_FF_FF_FF_FF_FF;
 
 localparam [31:0] RUN_ID_A = 32'h0000_0077;
 localparam [31:0] RUN_ID_B = 32'h0000_0078;   // the run after the reboot in H3
+localparam [31:0] RUN_ID_C = 32'h0000_0079;   // the run with the latency probe on (K1)
 
 `include "ssr_packet.vh"
 `include "ssr_verdict.vh"
@@ -368,6 +369,28 @@ localparam [23:0] REG_CFG_PAY_CUTOFF_NS = 24'h060;
 localparam [23:0] REG_CFG_PACE_GAP     = 24'h064;
 localparam [23:0] REG_CFG_PAY_GAP      = 24'h068;
 localparam [23:0] REG_CFG_FRAGS_PER_ROUND = 24'h06C;
+localparam [23:0] REG_CFG_PROBE           = 24'h070;
+
+// K1 sets CFG_PROBE: from then on the first payload beat of every fragment
+// carries the dataplane's stamps at SSR_PROBE_OFF_* (ssr_packet.vh). The
+// sender writes ts_arrive and ts_tx and nothing else (ts_rx leaves as the
+// application wrote it); the receiver writes ts_rx and nothing else. The
+// byte-for-byte checks mask exactly those bytes and check the stamps instead.
+reg     probe_on = 1'b0;
+integer probe_tx_frames = 0;      // our fragments seen stamped on the wire
+integer probe_rx_pages  = 0;      // peer pages seen stamped in host memory
+function [AXIS_DATA_WIDTH-1:0] mask_tx_stamps(input [AXIS_DATA_WIDTH-1:0] w);
+begin
+    mask_tx_stamps = w;
+    mask_tx_stamps[SSR_PROBE_OFF_TS_ARRIVE*8 +: 2*48] = {2*48{1'b0}};
+end
+endfunction
+function [AXIS_DATA_WIDTH-1:0] mask_rx_stamp(input [AXIS_DATA_WIDTH-1:0] w);
+begin
+    mask_rx_stamp = w;
+    mask_rx_stamp[SSR_PROBE_OFF_TS_RX*8 +: 48] = 48'd0;
+end
+endfunction
 // The source MAC ssrd derives from the node id: "SSR" then the id.
 localparam [47:0] CFG_SRC_MAC          = {8'h02, 8'h53, 8'h53, 8'h52, 8'h00, NODE_ID[7:0]};
 
@@ -1447,7 +1470,14 @@ always @(posedge clk) begin
                 check(port_tx_tkeep == {AXIS_KEEP_WIDTH{1'b1}}, "an SSR payload beat is full");
                 // Beat k of the payload is BEAT k+1 of the slot: beat 0 is the
                 // host's header space and must never go on the wire.
-                if (cur_entry >= 0)
+                if (cur_entry >= 0 && probe_on && payload_beat == 0) begin
+                    check(mask_tx_stamps(port_tx_tdata) === mask_tx_stamps(host_word(cur_entry, 1)),
+                          $sformatf("SSR frame %0d payload beat 0 (probe on) does not match entry a%0h outside ts_arrive/ts_tx",
+                                    ssr_frames, 8'hA0 + cur_entry));
+                    check(port_tx_tdata[SSR_PROBE_OFF_TS_ARRIVE*8 +: 48] != 48'd0, "probe: ts_arrive stamped");
+                    check(port_tx_tdata[SSR_PROBE_OFF_TS_TX*8     +: 48] != 48'd0, "probe: ts_tx stamped");
+                    probe_tx_frames = probe_tx_frames + 1;
+                end else if (cur_entry >= 0)
                     check(port_tx_tdata === host_word(cur_entry, payload_beat + 1),
                           $sformatf("SSR frame %0d payload beat %0d does not match entry a%0h beat %0d",
                                     ssr_frames, payload_beat, 8'hA0 + cur_entry, payload_beat + 1));
@@ -2252,7 +2282,17 @@ begin
         check(cb16(hdr, SSR_OFF_FRAG_IDX) == frag[15:0],  $sformatf("%0s: page header frag_idx", ctx));
         check(cb8 (hdr, SSR_OFF_KIND)     == SSR_KIND_PAYLOAD, $sformatf("%0s: page header kind", ctx));
         check(cb16(hdr, SSR_OFF_LENGTH)   == FRAG_BYTES[15:0], $sformatf("%0s: page header length", ctx));
-        for (b = 0; b < FRAG_BEATS; b = b + 1)
+        if (probe_on) begin
+            // The page carries the receiver's stamp where the wire carried the
+            // peer's bytes; the peers of this bench stamp nothing themselves.
+            hdr = pg_data[s*SLOT_BEATS + 1];
+            check(mask_rx_stamp(hdr) === mask_rx_stamp(peer_word(node, round, frag, 0)),
+                  $sformatf("%0s: page (round %0d, node %0d, frag %0d) payload beat 0 differs outside ts_rx", ctx, round, node, frag));
+            check(hdr[SSR_PROBE_OFF_TS_RX*8 +: 48] != 48'd0,
+                  $sformatf("%0s: page (round %0d, node %0d, frag %0d) has no ts_rx", ctx, round, node, frag));
+            probe_rx_pages = probe_rx_pages + 1;
+        end
+        for (b = probe_on ? 1 : 0; b < FRAG_BEATS; b = b + 1)
             if (pg_data[s*SLOT_BEATS + 1 + b] !== peer_word(node, round, frag, b)) begin
                 check(1'b0, $sformatf("%0s: page (round %0d, node %0d, frag %0d) beat %0d is wrong", ctx, round, node, frag, b+1));
                 b = FRAG_BEATS;
@@ -2391,8 +2431,8 @@ begin
     check(rd[7:0] == 8'd32 && rd[15:8] == 8'd8 && rd[23:16] == 8'd250 && rd[31:24] == 8'd100,
           $sformatf("BUILD %08h: settle 32 ns, eval settle 8 cycles, 250 MHz, 100G", rd));
     csr_read(REG_LIMITS, rd);
-    check(rd[7:0] == PAY_SLOT_COUNT[7:0] && rd[15:8] == 8'd8 && rd[23:16] == SLOT_COUNT[7:0],
-          $sformatf("LIMITS %08h: %0d staging slots, 8 pages a region, %0d proposal slots", rd, PAY_SLOT_COUNT, SLOT_COUNT));
+    check(rd[7:0] == PAY_SLOT_COUNT[7:0] && rd[15:8] == REGION_PAGES[7:0] && rd[23:16] == SLOT_COUNT[7:0],
+          $sformatf("LIMITS %08h: %0d staging slots, %0d pages a region, %0d proposal slots", rd, PAY_SLOT_COUNT, REGION_PAGES, SLOT_COUNT));
 
     // While the core is disabled the block takes writes: give this node the
     // source MAC ssrd would, and the identity it already has (both read back
@@ -2657,7 +2697,7 @@ begin
     // after a peer's boundary - so the round must end with what it had.
     // The next round then sends FIVE, the full budget, which the old proposal
     // path could not keep: at a quarter of line rate only three fragments
-    // fitted in a round. The round after sends the other three.
+    // fitted in a round. The rounds after send the rest, five at a time.
     descs_before  = descs_seen;
     frames_before = ssr_payload_frames;
     entries_armed = SLOT_COUNT;
@@ -2682,9 +2722,20 @@ begin
 
     check(descs_seen == descs_before + entries_armed,
           $sformatf("%0d of %0d backlog descriptors were posted", descs_seen - descs_before, entries_armed));
-    check(n_rounds == 2 && per[0] == FRAGS_PER_ROUND && per[1] == entries_armed - FRAGS_PER_ROUND,
-          $sformatf("the backlog went out as %0d rounds (%0d, %0d, ...), expected %0d then %0d",
-                    n_rounds, per[0], n_rounds > 1 ? per[1] : 0, FRAGS_PER_ROUND, entries_armed - FRAGS_PER_ROUND));
+    // A backlog of SLOT_COUNT entries leaves at the budget, FRAGS_PER_ROUND a
+    // round, and the remainder in the last round: 16 entries at 5 a round is
+    // 5, 5, 5, 1 (it was 5 then 3 with 8 slots).
+    begin : backlog_shape
+        integer want_rounds, k, shape_ok;
+        want_rounds = (entries_armed + FRAGS_PER_ROUND - 1) / FRAGS_PER_ROUND;
+        shape_ok = (n_rounds == want_rounds);
+        for (k = 0; k < n_rounds && k < 8; k = k + 1)
+            if (per[k] != ((k == n_rounds - 1) ? entries_armed - FRAGS_PER_ROUND * (n_rounds - 1) : FRAGS_PER_ROUND))
+                shape_ok = 0;
+        check(shape_ok, $sformatf("the backlog went out as %0d rounds (%0d, %0d, %0d, %0d), expected %0d rounds of %0d with %0d last",
+                                  n_rounds, per[0], n_rounds > 1 ? per[1] : 0, n_rounds > 2 ? per[2] : 0, n_rounds > 3 ? per[3] : 0,
+                                  want_rounds, FRAGS_PER_ROUND, entries_armed - FRAGS_PER_ROUND * (want_rounds - 1)));
+    end
     check(exp_head == exp_tail, $sformatf("%0d committed slots never left as a frame", exp_tail - exp_head));
     check(ssr_payload_frames == frames_before + entries_armed,
           $sformatf("%0d fragments for %0d entries", ssr_payload_frames - frames_before, entries_armed));
@@ -3718,6 +3769,75 @@ begin
 end
 endtask
 
+task test_K1_the_latency_probe;
+begin
+    banner("K1  CFG_PROBE: the stamps ride in the first payload beat, on the wire and in the page");
+
+    // The probe is a configuration bit like the rest of the 0x040 block:
+    // written with the core disabled, then a fresh run. With it set, our
+    // fragments leave with ts_arrive / ts_tx in payload bytes 32..43 and the
+    // rest of the beat untouched (the port monitor checks every one), and a
+    // peer's page has ts_rx at 44..49 with the rest untouched (check_page).
+    // Everything else about the run is the same as H3's.
+    csr_write(REG_CORE_CONTROL, 32'd0);
+    csr_write(REG_CFG_PROBE, 32'd1);
+    csr_expect(REG_CFG_PROBE, 32'd1, "CFG_PROBE");
+    probe_on = 1'b1;
+
+    csr_write(REG_CORE_CONTROL, CORE_CTRL_REBOOT);
+    wait_rounds(2);
+    csr_write(REG_CFG_RUN_ID,  RUN_ID_C);
+    csr_write(REG_CFG_MEMBERSHIP,  32'h0000_0007);
+    csr_write(REG_CFG_EFF_ROUND_LO, 32'h0000_0100);
+    csr_write(REG_CORE_CONTROL,     CORE_CTRL_ACTIVATE);
+    wait_rounds(2);
+    round_guard = 0;
+    while (dut.core_inst.state_reg != 2'd2 && round_guard < 30) begin
+        wait_rounds(1);
+        round_guard = round_guard + 1;
+    end
+    wait_rounds(2);
+    csr_read(REG_CORE_STATUS, rd);
+    check(rd[0] == 1'b0, "the node should be running with the probe on");
+    csr_expect(REG_CUR_RUN_ID, RUN_ID_C, "CURRENT_RUN_ID with the probe on");
+
+    entries_armed = 3;
+    post(entries_armed);
+    wait_rounds(6);
+    check(exp_head == exp_tail, "every committed slot left as a fragment");
+    check(probe_tx_frames == 3, $sformatf("%0d of our fragments were checked stamped, expected 3", probe_tx_frames));
+
+    wait_verdicts(rec_next + 2, 10);
+    decode_last_record;
+    check(rec_run == RUN_ID_C, $sformatf("record run_id %08h, expected %08h", rec_run, RUN_ID_C));
+    check(rec_pres == 8'b111, $sformatf("present_set %02h with the probe on", rec_pres));
+    for (t_node = 0; t_node < NODE_COUNT; t_node = t_node + 1) if (t_node != NODE_ID)
+        for (t_frag = 0; t_frag < peer_frags; t_frag = t_frag + 1)
+            check_page(rec_round, t_node, t_frag, "K1");
+    check(probe_rx_pages == (NODE_COUNT-1) * peer_frags,
+          $sformatf("%0d peer pages were checked stamped, expected %0d", probe_rx_pages, (NODE_COUNT-1) * peer_frags));
+
+    // The per-peer probe registers (0x550 + 16k) read back BY PEER: a ladder
+    // ToD for every peer that sent a control frame, none for ourselves. The
+    // first bitstream decoded the index from addr[6:4] and this read zero.
+    csr_read(24'h548, rd);
+    check(rd != 32'd0, "TX_MAC_TOD: our control frame's completion was timestamped");
+    for (t_node = 0; t_node < NODE_COUNT; t_node = t_node + 1) begin
+        csr_read(24'h550 + 16 * t_node + 8, rd);
+        if (t_node == NODE_ID)
+            check(rd == 32'd0, "RX_LADDER_TOD for ourselves stays zero");
+        else
+            check(rd != 32'd0, $sformatf("RX_LADDER_TOD(%0d): peer %0d's control frames left no ToD at 0x550 + 16k", t_node, t_node));
+    end
+    for (t_node = NODE_COUNT; t_node < 8; t_node = t_node + 1) begin
+        csr_read(24'h550 + 16 * t_node + 8, rd);
+        check(rd == 32'd0, $sformatf("RX_LADDER_TOD(%0d) past the cluster is zero", t_node));
+    end
+    check(verdict_fence_faults == 0, "the fence held with the probe on");
+    csr_expect(REG_FAULT, 32'd0, "FAULT with the probe on");
+end
+endtask
+
 
 task test_H4_host_stops_taking_delivery;
 begin
@@ -3734,7 +3854,9 @@ begin
     csr_write(REG_DLV_CONTROL, DLV_CTRL_VERDICT);        // payload off
     round_guard = 0;
     csr_read(REG_CORE_STATUS, rd);
-    while (rd[0] == 1'b0 && round_guard < 16) begin
+    // (N-1) x peer_frags frames a round into PAY_SLOT_COUNT slots: 32 rounds
+    // to fill 128 at 4 a round, then the halt.
+    while (rd[0] == 1'b0 && round_guard < PAY_SLOT_COUNT / ((NODE_COUNT - 1) * 2) + 16) begin
         wait_rounds(1);
         csr_read(REG_CORE_STATUS, rd);
         round_guard = round_guard + 1;
@@ -3923,6 +4045,7 @@ initial begin : main_sequence
     test_H1_short_peer_leaves_the_sound_set;
     test_H2_halt;
     test_H3_reboot;
+    test_K1_the_latency_probe;
     test_H4_host_stops_taking_delivery;
 
     test_J1_the_other_interface;

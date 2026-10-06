@@ -55,6 +55,12 @@ REG_CFG_PAY_CUTOFF_NS   = 0x060   # no fragment starts at or after
 REG_CFG_PACE_GAP        = 0x064   # [15:0] cycles between our fragments
 REG_CFG_PAY_GAP         = 0x068   # [15:0] cycles control frame -> first fragment
 REG_CFG_FRAGS_PER_ROUND = 0x06C   # [7:0]
+REG_CFG_PROBE           = 0x070   # bit 0: the latency probe into every fragment's payload
+
+# latency probes (ssr_probe.v), read-only ToDs {sec16 in HI, ns32 in LO}
+REG_TX_CTRL_TOD_LO      = 0x540
+REG_TX_MAC_TOD_LO       = 0x548
+REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO/HI, RX_LADDER_TOD_LO/HI
 
 # consensus (ssr_core)
 REG_CORE_CONTROL      = 0x100   # bit 0 enable; W bit 1 activate, bit 2 reboot (one-shot)
@@ -930,7 +936,7 @@ class SSRDevice:
 
     async def write_config(self, *, node_id, node_count, round_ns, tx_start_ns,
                            ctrl_deadline_ns, pay_cutoff_ns, pace_gap, pay_gap,
-                           frags_per_round, quorum=None, src_mac=None):
+                           frags_per_round, quorum=None, src_mac=None, probe=False):
         """The control plane's job (ssrd): the cluster and the round, as final
         numbers, into the 0x040 block. Only while CORE_CONTROL.enable is 0.
         The FPGA derives nothing; the caller (like ssrd) did the arithmetic."""
@@ -952,6 +958,7 @@ class SSRDevice:
         await wr(REG_CFG_PACE_GAP, pace_gap)
         await wr(REG_CFG_PAY_GAP, pay_gap)
         await wr(REG_CFG_FRAGS_PER_ROUND, frags_per_round)
+        await wr(REG_CFG_PROBE, 1 if probe else 0)
         assert int(await self._rb.read_dword(REG_CFG_NODE)) == (node_id | (node_count << 8))
         assert int(await self._rb.read_dword(REG_CFG_ROUND_NS)) == round_ns
 

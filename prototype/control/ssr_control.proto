@@ -56,6 +56,14 @@ message Status {
     sint64 ptp_offset_ns = 18;    // master_offset: this PHC minus the grandmaster's
     bool ptp_gm_present = 19;     // false on the grandmaster itself
     string ptp_gm = 20;           // gmIdentity: every node in a run must name the same one
+
+    // The latency probes (ssr_probe.v): ToDs of the PHC as sec << 32 | ns,
+    // control frames only, 0 until one has been seen. ssrctl subtracts them
+    // across nodes into Corundum-tx / fabric / Corundum-rx per hop.
+    uint64 tx_ctrl_tod = 21;      // our last control frame left the tx engine
+    uint64 tx_mac_tod = 22;       // the MAC finished sending our last frame
+    repeated uint64 rx_mac_tod = 23;     // [k]: the MAC finished receiving peer k's last control frame
+    repeated uint64 rx_ladder_tod = 24;  // [k]: it reached the ladder
 }
 
 service Node {
