@@ -18,7 +18,7 @@
 //       16     4  run_id       fences configurations; a mismatch is dropped
 //       20     8  round_id     the round this frame belongs to
 //       28     2  length       THIS frame's payload bytes: 0 on a control frame,
-//                              1..4032 on a fragment
+//                              1..1984 on a fragment
 //       30     1  kind         1 = CTRL, 2 = PAYLOAD
 //       31     1  flags        reserved, no bits defined
 //       32     2  frag_idx     which fragment of the round this is (0 on CTRL)
@@ -93,21 +93,38 @@ localparam integer SSR_OFF_RESERVED   = 44;
 localparam integer SSR_OFF_PAYLOAD    = 64;
 
 // THE LATENCY PROBE. A research prototype measures itself: when CFG_PROBE
-// (ssr_csr 0x070) is set, the dataplane writes three PHC times into the FIRST
-// BEAT OF THE PAYLOAD of every fragment, at these offsets from the payload's
-// start, each 6 bytes {sec[15:0], ns[31:0]} big-endian:
+// (ssr_csr 0x070) is set, the dataplane writes PHC times into the FIRST BEAT
+// OF THE PAYLOAD of every fragment, at these offsets from the payload's start
+// (docs/rev104.md section 4):
+//   ts_db      the doorbell that made the entry pending reached the NIC
+//   ts_issue   ssr_proposal_dma_reader issued the entry's read
 //   ts_arrive  the fragment's proposal slot committed (its DMA read finished)
-//   ts_tx      ssr_tx_engine composed its header (it is leaving the app block)
-//   ts_rx      the RECEIVER's ssr_rx_engine saw it (written on the way to the
-//              page, so the page carries it; the wire carries zero)
-// The application (bench/ssr_bench.c) owns bytes 0..31 of that beat - an id
-// and its own timestamps - and reads all of them back from the page. With
+//   ts_tx      ssr_tx_engine admitted the fragment (composed its header)
+//   ts_mac_rx  the RECEIVER's MAC timestamp of the frame (tuser, made a ToD)
+//   ts_rx      the RECEIVER's ssr_rx_engine took the header
+// The last two are written on the way to the page, so the page carries them
+// and the wire carries zero there. Each stamp is 4 bytes big-endian: bit 31
+// set (written), bits 29..0 the PHC's ns within its second (ssr_ts32). The
+// second is the reader's to recover from its own clock (within half a second
+// of the stamp); the bit tells a stamp at ns 0 from one never written. The
+// application (bench/ssr_bench.c) owns bytes 0..31 of that beat - an id and
+// its own timestamps - and reads all of them back from the page. With
 // CFG_PROBE clear the payload passes untouched, which is what an application
 // that is not measuring wants.
-localparam integer SSR_PROBE_OFF_TS_ARRIVE = 32;
-localparam integer SSR_PROBE_OFF_TS_TX     = 38;
-localparam integer SSR_PROBE_OFF_TS_RX     = 44;
-localparam integer SSR_W_TS                = 48;
+localparam integer SSR_PROBE_OFF_TS_DB     = 32;
+localparam integer SSR_PROBE_OFF_TS_ISSUE  = 36;
+localparam integer SSR_PROBE_OFF_TS_ARRIVE = 40;
+localparam integer SSR_PROBE_OFF_TS_TX     = 44;
+localparam integer SSR_PROBE_OFF_TS_MAC_RX = 48;
+localparam integer SSR_PROBE_OFF_TS_RX     = 52;
+localparam integer SSR_W_TS                = 32;
+
+// A stamp from the PHC's {sec[15:0], ns[31:0]}, as it goes into a frame or a
+// record: written bit, then the ns (< 10^9 < 2^30). Big-endian on the wire is
+// the caller's be32().
+function [31:0] ssr_ts32(input [47:0] tod);
+    ssr_ts32 = {2'b10, tod[29:0]};
+endfunction
 
 // ---------------------------------------------------------------- frame kind
 // A frame has to say what it is from its own contents, not from when it
@@ -117,27 +134,27 @@ localparam [7:0] SSR_KIND_CTRL    = 8'd1;
 localparam [7:0] SSR_KIND_PAYLOAD = 8'd2;
 
 // ---------------------------------------------------------------- frame = page
-// A FRAME IS EXACTLY ONE PAGE: 64 bytes of header and 4032 of payload.
+// A FRAME IS EXACTLY ONE PAGE: 64 bytes of header and 1984 of payload.
 //
 //   That one equality does most of the work in the receive path. A frame lands
 //   in host memory as one page with its own header at the top, so every page
 //   is self-describing on its own; there is no separate header page, no second
 //   descriptor for fragment 0, and a staging slot is a frame with no waste.
-//   The MTU is 4096, not 4160.
+//   The MTU is 2048, not 2112.
 //
 //   A node's payload for one round is a run of proposal entries, one per
 //   fragment, and the frames say WHICH one by index, not by byte offset:
 //
-//     frag_idx     0..4       "this is fragment k"
-//     length       <= 4032    "...carrying this many bytes"
+//     frag_idx     0..127     "this is fragment k"
+//     length       <= 1984    "...carrying this many bytes"
 //
-//   Index rather than offset because 4032 is not a power of two: an offset
+//   Index rather than offset because 1984 is not a power of two: an offset
 //   would need a divide to check and a divide to turn into a page address,
 //   while an index is a compare and a shift. The byte offset, if anyone wants
 //   it, is frag_idx * SSR_FRAG_BYTES on the host.
 //
 //   A PROPOSAL NEVER SPANS TWO ENTRIES. An entry (one fragment) holds one or
-//   more whole proposals, so a proposal is at most 4032 bytes. The cluster may
+//   more whole proposals, so a proposal is at most 1984 bytes. The cluster may
 //   commit a PREFIX of a node's fragments for a round (docs/count_ack.md 3.1),
 //   and this is what keeps a committed prefix from ending in half a proposal.
 //   The fabric does not check it - it does not know where a proposal starts or
@@ -148,27 +165,34 @@ localparam [7:0] SSR_KIND_PAYLOAD = 8'd2;
 //   entry is laid out exactly like the frame it becomes: bytes 0..63 are left
 //   EMPTY by the host (ssr_tx_engine writes the header there), the payload piece
 //   starts at SSR_OFF_PAYLOAD and is at most SSR_FRAG_BYTES long. So an entry
-//   carries at most 4032 bytes of proposals, not 4096, at offset 64; ssr_proposal_dma_reader copies whole entries and
-//   ssr_proposal_buffer streams rows 1..63 of each. The 64 bytes are padding on
+//   carries at most 1984 bytes of proposals, not 2048, at offset 64; ssr_proposal_dma_reader copies whole entries and
+//   ssr_proposal_buffer streams beats 1..31 of each. The 64 bytes are padding on
 //   purpose: it makes the proposal entry, the wire frame and the delivered
 //   host page one layout, so the host reads its own proposal (its region of
 //   the payload ring is never written) with the same parser and the same
-//   offset as a peer's page. The alternative - dense 4032-byte entries and a
-//   DMA read to slot + 64 - saves 1.6% of host memory and costs that symmetry.
+//   offset as a peer's page. The alternative - dense 1984-byte entries and a
+//   DMA read to slot + 64 - saves 3% of host memory and costs that symmetry.
 //
-// WHY 4096
+// WHY 2048 (4096 until rev104, docs/rev104.md)
 //   Two costs pull against each other: 88 bytes of wire overhead per frame
-//   (header + FCS + preamble + IFG) favours big frames, and the time the last
-//   frame of a round spends on the wire favours small ones. The optimum sits
-//   near sqrt(88 * (N-1) * bytes_per_round) - 3.4 KB at N = 3 and 64 KiB - and
-//   4096 is the page beside it.
+//   (header + FCS + preamble + IFG) favours big frames, and the tail every
+//   round must leave after its last fragment starts - the frame on the wire
+//   plus the loaded hop, which store-and-forward makes grow with the frame -
+//   favours small ones. At 4096 the tail was 3.5 us of every round (frame
+//   330 ns, prop 3100); at 2048 it is ~2.75 us (166 ns, prop ~2500): a 4 us
+//   round carries four fragments instead of one, an 8 us round 16 x 1984
+//   bytes instead of 7 x 4032 (+12 %), and the latency floor drops by ~0.75
+//   us, for 2.1 % more of the wire spent on overhead.
 //
 // A receiver holds a PREFIX of each node's fragments: one lost fragment stops
 // the count there, and the cluster commits the prefix a quorum agrees on
 // (docs/count_ack.md section 3).
-localparam integer SSR_FRAME_BYTES = 4096;                              // one page
-localparam integer SSR_FRAG_BYTES  = SSR_FRAME_BYTES - SSR_OFF_PAYLOAD;  // 4032 of payload
-localparam integer SSR_MAX_FRAGS   = 64;                                // 252 KiB per node per round
+localparam integer SSR_FRAME_BYTES = 2048;                              // one page
+localparam integer SSR_FRAG_BYTES  = SSR_FRAME_BYTES - SSR_OFF_PAYLOAD;  // 1984 of payload
+localparam integer SSR_PAGE_SHIFT  = 11;                                // log2(SSR_FRAME_BYTES)
+// The most fragments a node sends in a round: what a region of the host ring
+// can be sized to (128 pages, 256 KiB), and well inside the one-byte ack count.
+localparam integer SSR_MAX_FRAGS   = 128;
 
 localparam integer SSR_ETH_HDR_BYTES = 14;
 localparam integer SSR_CON_HDR_BYTES = 16;

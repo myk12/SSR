@@ -85,7 +85,7 @@ integer checks = 0, errors = 0;
 task check(input cond, input [8*96-1:0] msg);
 begin
     checks = checks + 1;
-    if (!cond) begin
+    if (cond !== 1'b1) begin
         errors = errors + 1;
         $display("  \033[31mFAIL\033[0m [%0t] %0s", $time, msg);
     end

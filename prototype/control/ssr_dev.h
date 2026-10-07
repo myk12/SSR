@@ -34,7 +34,8 @@ struct ssr_dev {
 	uint8_t *pay_ring;
 	uint8_t *ver_ring;
 	volatile uint32_t *regs;    /* the SSR register page, 4 KiB, uncached */
-	uint32_t zc_producer;       /* our copy of PROP_PRODUCER */
+	uint32_t zc_producer;       /* entries written (ssr_zc_post) */
+	uint32_t zc_rung;           /* what the doorbell last told the NIC: PROP_PRODUCER */
 	uint32_t zc_consumer;       /* last CONSUMER seen (from a record or the register) */
 	uint64_t zc_next_seq;       /* the record ssr_zc_poll() waits for */
 	uint64_t zc_lapped;         /* records the ring overwrote before we read them (ssr_zc_poll) */
@@ -91,7 +92,7 @@ int ssr_dev_propose_copy(struct ssr_dev *d, const void *piece, size_t len);
  * setting of the device, not of this file: it holds until changed or reloaded. */
 int ssr_dev_set_tx_mode(struct ssr_dev *d, uint32_t mode);
 /* buf must hold sizeof(struct ssr_delivery) + the payload: node_count x
- * region_pages x 4032 covers any round (3 x 64 pages = 756 KiB on the
+ * region_pages x 1984 covers any round (3 x 128 pages = 744 KiB on the
  * 2026-10 bitstream). Returns the number of bytes filled. */
 int ssr_dev_recv_copy(struct ssr_dev *d, void *buf, size_t cap);
 
@@ -100,9 +101,17 @@ int ssr_dev_map(struct ssr_dev *d);
 void ssr_dev_unmap(struct ssr_dev *d);
 /* Entries free in the proposal ring right now (reads the CONSUMER register). */
 uint32_t ssr_zc_room(struct ssr_dev *d);
-/* Write one piece (1..4032 bytes) into the next entry and ring the doorbell.
+/* Write one piece (1..1984 bytes) into the next entry and ring the doorbell.
  * -EAGAIN if the ring is full. */
 int ssr_zc_propose(struct ssr_dev *d, const void *piece, size_t len);
+/* The same in two halves, for a producer with several requests at hand:
+ * ssr_zc_post() writes the entry only, ssr_zc_doorbell() tells the NIC about
+ * every entry posted since the last one. The doorbell is an uncached write,
+ * and the stores after it wait until it has left the core: sent back to back,
+ * a request cost ~650 ns with a doorbell each (1.5 M/s, below 8000/16's 2 M/s;
+ * 2026-10-07). Entries posted but not rung are invisible to the NIC. */
+int ssr_zc_post(struct ssr_dev *d, const void *piece, size_t len);
+void ssr_zc_doorbell(struct ssr_dev *d);
 /* The next record, if it has landed: fills *r, advances the cursor, returns 1;
  * returns 0 if not yet. raw, if not NULL, receives a pointer to the 64 bytes. */
 int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw);

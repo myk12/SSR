@@ -58,23 +58,39 @@ static int ssr_ioc_enable(struct mqnic_app_ssr *ssr)
 }
 
 /* The cluster and the round, from ssrd, into the 0x040 block: the core is
- * disabled first because the block refuses writes otherwise. The identity is
- * then re-read - NODE / ROUND_NS / GEOMETRY read back the block - and, since
- * the payload ring is node_count regions per round, the rings are rebuilt
- * when its size changed. Held off proposing and reading meanwhile. */
+ * disabled first because the block refuses writes otherwise. The rings were
+ * allocated at their largest at probe; CONFIGURE only cuts them as ssrd's
+ * geometry says (docs/rev104.md 2) and refuses a cut that does not fit.
+ * Nothing is reallocated, so a process that has the rings mapped keeps valid
+ * mappings (rev103 reallocated here when N changed, but compared a size
+ * nothing recomputed, so the branch never ran - and had it run, it would have
+ * freed pages still mapped). Held off proposing and reading meanwhile. */
 static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 {
+	struct ssr_info *inf = &ssr->info;
 	struct ssr_config c;
-	u64 old_pay_bytes = ssr->info.pay_ring_bytes;
-	int ret;
+	unsigned long deadline;
+	u32 dlv;
+	int ret = 0;
 
 	if (copy_from_user(&c, uarg, sizeof(c)))
 		return -EFAULT;
+	if (c.node_count < 1 || c.node_count > SSR_VERDICT_MAX_NODES ||
+	    c.region_shift < SSR_PAGE_SHIFT || c.region_shift > inf->region_shift_max ||
+	    c.pay_depth_log2 > inf->pay_depth_log2_max ||
+	    (((u64)c.node_count << c.region_shift) << c.pay_depth_log2) > inf->pay_ring_bytes ||
+	    c.frags_per_round > (1u << (c.region_shift - SSR_PAGE_SHIFT)) ||
+	    c.prop_depth_log2 < 1 || c.prop_depth_log2 > inf->prop_depth_log2_max)
+		return -EINVAL;
 
 	mutex_lock(&ssr->prop_lock);
 	mutex_lock(&ssr->read_lock);
 	mutex_lock(&ssr->lock);
 	ssr_writel(ssr, SSR_REG_CORE_CONTROL, 0);
+	/* CFG_PAY_GEOMETRY moves every page's address: it takes a write only
+	 * with payload delivery off. The core is off, so nothing is arriving. */
+	dlv = ssr_readl(ssr, SSR_REG_DLV_CONTROL);
+	ssr_writel(ssr, SSR_REG_DLV_CONTROL, 0);
 	ssr_writel(ssr, SSR_REG_CFG_NODE, (c.node_count << 8) | c.node_id);
 	ssr_writel(ssr, SSR_REG_CFG_QUORUM, c.quorum);
 	ssr_writel(ssr, SSR_REG_CFG_SRC_MAC_LO, get_unaligned_be32(c.src_mac + 2));
@@ -84,29 +100,45 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	ssr_writel(ssr, SSR_REG_CFG_TX_START_NS, c.tx_start_ns);
 	ssr_writel(ssr, SSR_REG_CFG_CTRL_DEADLINE_NS, c.ctrl_deadline_ns);
 	ssr_writel(ssr, SSR_REG_CFG_PAY_CUTOFF_NS, c.pay_cutoff_ns);
-	ssr_writel(ssr, SSR_REG_CFG_PACE_GAP, c.pace_gap);
+	ssr_writel(ssr, SSR_REG_CFG_PACE_PERIOD, c.pace_period);
 	ssr_writel(ssr, SSR_REG_CFG_PAY_GAP, c.pay_gap);
 	ssr_writel(ssr, SSR_REG_CFG_FRAGS_PER_ROUND, c.frags_per_round);
 	ssr_writel(ssr, SSR_REG_CFG_PROBE, c.probe);
-	ret = ssr_read_identity(ssr);
-	mutex_unlock(&ssr->lock);
+	ssr_writel(ssr, SSR_REG_CFG_PAY_GEOMETRY, c.region_shift | (c.pay_depth_log2 << 8));
 
-	if (!ret && ssr->info.pay_ring_bytes != old_pay_bytes) {
-		ssr_rings_hw_teardown(ssr);
-		ssr_rings_free(ssr);
-		ret = ssr_rings_alloc(ssr);
-		if (ret)
-			dev_err(ssr->dev, "no rings for %u nodes; the device is dead until reprobed\n",
-				ssr->info.node_count);
-		else
-			ssr_rings_hw_setup(ssr);
+	/* The proposal ring's depth moves every entry's address too: empty it
+	 * first (a flush: the consumer jumps to the producer), then the depth. */
+	ssr_writel(ssr, SSR_REG_PROP_CONTROL, SSR_PROP_CTRL_ENABLE | SSR_PROP_CTRL_FLUSH);
+	deadline = jiffies + HZ;
+	while (ssr_readl(ssr, SSR_REG_PROP_STATUS) & SSR_PROP_STATUS_PENDING) {
+		if (time_after(jiffies, deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		usleep_range(5, 20);
 	}
+	if (!ret) {
+		ssr_writel(ssr, SSR_REG_PROP_DEPTH_LOG2, c.prop_depth_log2);
+		inf->prop_depth_log2 = c.prop_depth_log2;
+		ssr_datapath_follow_producer(ssr);
+	}
+	ssr_writel(ssr, SSR_REG_DLV_CONTROL, dlv);
+	if (!ret)
+		ret = ssr_read_identity(ssr);
+	if (!ret && (inf->region_shift != c.region_shift || inf->pay_depth_log2 != c.pay_depth_log2)) {
+		dev_err(ssr->dev, "CFG_PAY_GEOMETRY did not take: GEOMETRY says 2^%u / 2^%u\n",
+			inf->region_shift, inf->pay_depth_log2);
+		ret = -EIO;
+	}
+	mutex_unlock(&ssr->lock);
 	mutex_unlock(&ssr->read_lock);
 	mutex_unlock(&ssr->prop_lock);
 	if (!ret)
-		dev_info(ssr->dev, "configured: node %u of %u, quorum %u, round %u ns, ctrl %u..%u ns, cutoff %u ns, %u frags\n",
+		dev_info(ssr->dev, "configured: node %u of %u, quorum %u, round %u ns, ctrl %u..%u ns, cutoff %u ns, %u frags, "
+			 "region 2^%u x 2^%u rounds, proposal ring 2^%u\n",
 			 c.node_id, c.node_count, c.quorum, c.round_ns, c.tx_start_ns,
-			 c.ctrl_deadline_ns, c.pay_cutoff_ns, c.frags_per_round);
+			 c.ctrl_deadline_ns, c.pay_cutoff_ns, c.frags_per_round,
+			 c.region_shift, c.pay_depth_log2, c.prop_depth_log2);
 	return ret;
 }
 

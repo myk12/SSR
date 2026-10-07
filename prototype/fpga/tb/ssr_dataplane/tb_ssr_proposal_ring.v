@@ -54,10 +54,10 @@ localparam integer SEG_DW      = 512;
 localparam integer SEG_BE      = 64;
 localparam integer RAM_AW      = 17;
 localparam integer SEG_AW      = RAM_AW - 7;
-localparam integer SLOT_BYTES  = 4096;
+localparam integer SLOT_BYTES  = 2048;
 localparam integer SLOT_COUNT  = 8;
 localparam integer SLOT_W      = 3;
-localparam integer BEATS       = 64;         // a 4 KiB slot, 64 B a beat
+localparam integer BEATS       = 32;         // a 2 KiB slot, 64 B a beat
 localparam integer ROWS        = BEATS / 2;  // two beats to a RAM row
 localparam integer MAX_IF      = 4;
 localparam integer DEPTH_LOG2  = 4;          // 16 entries: the tests wrap it
@@ -84,7 +84,7 @@ integer checks = 0, errors = 0;
 task check(input cond, input [8*120-1:0] msg);
 begin
     checks = checks + 1;
-    if (!cond) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
+    if (cond !== 1'b1) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
 end
 endtask
 task banner(input [8*160-1:0] t); begin $display(""); $display("---- %0s", t); end endtask
@@ -183,7 +183,7 @@ ssr_proposal_dma_reader #(
 ) reader (
     .clk(clk), .rst(rst),
     .i_enable(p_enable), .i_flush(p_flush), .i_clear_error(p_clear), .i_ring_base(p_base),
-    .i_depth_log2(p_depth), .i_producer(p_producer),
+    .i_depth_log2(p_depth), .i_producer(p_producer), .i_ptp_tod(ptp_tod),
     .o_idle(p_idle), .o_error(p_error), .o_pending(p_pending), .o_error_code(p_errcode),
     .o_fetch(p_fetch), .o_inflight(p_inflight), .o_reads(p_reads), .o_read_errors(p_rerrs),
     .m_axis_dma_read_desc_dma_addr(rd_addr), .m_axis_dma_read_desc_ram_sel(rd_sel),
@@ -192,7 +192,7 @@ ssr_proposal_dma_reader #(
     .m_axis_dma_read_desc_ready(rd_ready),
     .s_axis_dma_read_desc_status_tag(st_tag), .s_axis_dma_read_desc_status_error(st_err),
     .s_axis_dma_read_desc_status_valid(st_valid),
-    .i_resv_ready(resv_ready), .i_resv_slot(resv_slot), .i_resv_addr(resv_addr), .o_resv(resv),
+    .i_resv_ready(resv_ready), .i_resv_slot(resv_slot), .i_resv_addr(resv_addr), .o_resv(resv), .o_resv_db_ts(resv_db), .o_resv_issue_ts(resv_issue),
     .o_done(done), .o_done_slot(done_slot), .i_commit(commit), .i_settled(settled),
     .o_rewind(rewind), .o_flush(flush), .o_hold(hold), .o_consumer(consumer_out)
 );
@@ -202,13 +202,15 @@ ssr_proposal_buffer #(
 ) buffer (
     .clk(clk), .rst(rst),
     .o_resv_ready(resv_ready), .o_resv_slot(resv_slot), .o_resv_addr(resv_addr), .i_resv(resv),
+    .i_resv_db_ts(resv_db), .i_resv_issue_ts(resv_issue),
     .i_done(done), .i_done_slot(done_slot), .o_commit(commit), .o_settled(settled),
     .i_rewind(rewind), .i_flush(flush), .i_hold(hold),
     .dma_ram_wr_cmd_sel(2'b00), .dma_ram_wr_cmd_be(wr_be), .dma_ram_wr_cmd_data(wr_data),
     .dma_ram_wr_cmd_addr(wr_addr), .dma_ram_wr_cmd_valid(wr_valid), .dma_ram_wr_cmd_ready(wr_ready),
     .dma_ram_wr_done(wr_done),
     .o_buf_rd_data(out_data), .o_buf_rd_be(out_be), .o_buf_rd_valid(out_valid), .i_buf_rd_ready(out_ready),
-    .o_buf_tx_last(out_last), .o_buf_tx_len(out_len), .i_ptp_tod(48'd0), .o_buf_tx_tod(), .o_buf_slot_count(slot_count)
+    .o_buf_tx_last(out_last), .o_buf_tx_len(out_len), .i_ptp_tod(ptp_tod), .o_buf_tx_tod(slot_tod), .o_buf_tx_db(slot_db), .o_buf_tx_issue(slot_issue),
+    .o_buf_slot_count(slot_count)
 );
 
 // ---------------------------------------------------------------- the host
@@ -261,10 +263,10 @@ end
 // jump (clear_error back to CONSUMER, flush forward to PRODUCER).
 integer fetch_expect = 0;
 always @(posedge clk) if (!rst && rd_valid && rd_ready) begin
-    if (rd_addr != RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 12)) begin
+    if (rd_addr != RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 11)) begin
         errors = errors + 1;
         $display("  FAIL [%0t] read descriptor for %h, expected entry %0d at %h", $time, rd_addr,
-                 fetch_expect, RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 12));
+                 fetch_expect, RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 11));
     end
     checks = checks + 1;
     fetch_expect = fetch_expect + 1;
@@ -277,7 +279,7 @@ initial begin : engine
         f = -1;
         for (ei = ET-1; ei >= 0; ei = ei - 1) if (e_busy[ei] && e_left[ei] == 0) f = ei;
         if (!rst && f >= 0) begin
-            pos = (e_addr[f] - RING_BASE) >> 12;
+            pos = (e_addr[f] - RING_BASE) >> 11;
             seq = ring_seq[pos];
             if (seq == force_err_entry) begin
                 force_err_entry = -1;
@@ -301,6 +303,38 @@ initial begin : engine
     end
 end
 
+// ---------------------------------------------------------------- the stamps
+// The PHC: 4 ns a cycle. Every change of the producer is a doorbell, logged
+// with its time; every slot streamed carries ts_db, ts_issue and its commit
+// time, checked against that log: ts_db must be the FIRST doorbell whose
+// producer passed the entry (docs/rev104.md 4.3), and the three in order.
+wire [31:0] resv_db, resv_issue, slot_db, slot_issue;
+wire [47:0] slot_tod;
+reg  [47:0] ptp_tod = 48'd0;
+always @(posedge clk) ptp_tod <= ptp_tod + 48'd4;
+localparam integer DBL = 256;
+reg [31:0] dbl_prod [0:DBL-1];
+reg [29:0] dbl_ns   [0:DBL-1];
+integer    dbl_n = 0, dbl_first = 0;
+reg [31:0] prod_seen = 32'd0;
+always @(posedge clk) if (!rst && p_producer != prod_seen) begin
+    prod_seen <= p_producer;
+    dbl_prod[dbl_n % DBL] <= p_producer;
+    dbl_ns[dbl_n % DBL]   <= ptp_tod[29:0];
+    dbl_n <= dbl_n + 1;
+end
+// expected ts_db of entry e: the first logged doorbell with producer > e
+function [31:0] db_of(input integer e);
+    integer i;
+begin
+    db_of = 32'd0;
+    for (i = dbl_n - 1; i >= 0 && i >= dbl_n - DBL; i = i - 1)
+        if (dbl_prod[i % DBL] > e) db_of = {2'b10, dbl_ns[i % DBL]};
+end
+endfunction
+reg     stamps_on = 1'b0;     // off across flushes and clears (a re-read entry's doorbell is spent)
+integer stamp_slots = 0;
+
 // ---------------------------------------------------------------- the sink (ssr_tx_engine)
 reg     sink_random = 1'b0;
 reg     sink_on     = 1'b1;
@@ -315,6 +349,16 @@ always @(posedge clk) if (!rst) begin
     // without a beat is a bubble.
     if (in_slot && out_ready && !out_valid) bubbles = bubbles + 1;
     if (out_valid && out_ready) begin
+        if (stamps_on && expect_beat == 1) begin
+            stamp_slots = stamp_slots + 1;
+            checks = checks + 1;
+            if (slot_db !== db_of(expect_entry) || slot_db[31] !== 1'b1
+                || slot_issue[29:0] < slot_db[29:0] || slot_tod[29:0] < slot_issue[29:0]) begin
+                errors = errors + 1;
+                $display("  FAIL [%0t] entry %0d: ts_db %h (expected %h), ts_issue %h, commit %h",
+                         $time, expect_entry, slot_db, db_of(expect_entry), slot_issue, slot_tod[31:0]);
+            end
+        end
         in_slot = 1'b1;
         checks = checks + 1;
         if (out_data !== word(expect_entry, expect_beat)) begin
@@ -370,6 +414,7 @@ initial begin
 
     // ---- P0: the doorbell. Posted but disabled: nothing is read.
     banner("P0  nothing is read until enabled, and then only what was posted");
+    stamps_on = 1'b1;                     // P0-P2: every slot's ts_db / ts_issue checked
     post(3);
     repeat (50) @(posedge clk);
     check(descs == 0, "no read while disabled");
@@ -406,6 +451,9 @@ initial begin
     sink_random = 1'b0;
     repeat (50) @(posedge clk);
     check(slots_out == 50, "50 slots");
+
+    check(stamp_slots == 50, "every slot of P0-P2 had its stamps checked");
+    stamps_on = 1'b0;                     // P3-P6 flush and clear: a re-read entry's doorbell is spent
 
     // ---- P3: an error. Entry 53 fails; 50..52 go out, 53.. wait; clear; all go.
     banner("P3  a failed read: CONSUMER stops on it, nothing more is read, clear re-fetches it and the rest");
@@ -497,6 +545,17 @@ initial begin
     repeat (100) @(posedge clk);
     check(slots_out == 66, "73 whole, then only 77");
     check(bubbles == 0, "still one beat per cycle");
+
+    // ---- P7: one doorbell per entry while the reader is held back: each
+    // entry's ts_db is its own doorbell, not the first one still queued.
+    banner("P7  ts_db: one doorbell per entry, the reader behind - each entry gets its own");
+    stamps_on = 1'b1; stamp_slots = 0;
+    sink_on = 1'b0;
+    for (g = 0; g < 12; g = g + 1) begin post(1); repeat (37) @(posedge clk); end
+    sink_on = 1'b1;
+    wait_out(78, 80000);
+    repeat (50) @(posedge clk);
+    check(stamp_slots == 12, "the twelve slots had their stamps checked");
 
     $display("");
     $display("  tb_ssr_proposal_ring: %0d checks, %0d failures", checks, errors);

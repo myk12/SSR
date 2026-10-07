@@ -88,11 +88,7 @@ Each step fails on its own if the previous one is wrong.
 
 `fpga/docs/host_driver.md` §5 has the commands.
 
-On the testbed, steps 2-4 and a run are one command (2026-10-06):
-`prototype/testbed/deploy.py [--mqnic] [--ssrd | --run] [--skip-build] [--dry-run]` builds the
-module on every `[nodeN]` host of `control/ssr.cfg` (one build per kernel release), stops ssrd,
-reloads `mqnic_app_ssr` (and `mqnic` with `--mqnic`: every card on that host, so not while
-someone else uses the host's other card), reruns ncs-fabric's netns step where an interface
-left its namespace, checks srcversion / `/dev/ssrN` / links / control pings, and with `--run`
-starts ssrd (log in `/var/tmp/$USER/ssr/ssrd.log`) and does ssrctl prepare + start. It refuses
-while an ssr-bench runs anywhere.
+On the testbed all of this is `testbed/ssrtb` (`testbed/README.md`): `ssrtb status` to look,
+`ssrtb bringup BIT` for a new bitstream (flash, build and load the driver, netns, verify,
+ssrd, a run), `ssrtb deploy` / `ssrtb up` for a new driver or a fresh run, `ssrtb flush`
+for a flood. It refuses to touch a card while an ssr-bench runs on it.

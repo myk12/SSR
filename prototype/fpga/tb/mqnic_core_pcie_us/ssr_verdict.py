@@ -36,7 +36,7 @@ WHERE THE PAGES ARE
 
         payload_base + ((R mod D_HOST) * N + k) << REGION_SHIFT
 
-    and page f of it is at + (f << 12). Every page carries the frame header it
+    and page f of it is at + (f << 11). Every page carries the frame header it
     arrived with in its first 64 bytes and the payload from offset 64. D_HOST,
     N and REGION_SHIFT come from the GEOMETRY register (ssr_csr, 0x018).
 
@@ -65,13 +65,18 @@ OFF_NODE_COUNT = 22
 OFF_SELF_INDEX = 23
 OFF_FRAG_COUNTS = 24      # 2 bytes per node, node k at OFF_FRAG_COUNTS + 2*k
 OFF_PROP_CONSUMER = 40    # u32: the proposal ring's consumer index (flow control)
-OFF_DECIDE_TS = 44        # 6 bytes {sec16, ns32}: when the core committed (a latency probe)
-OFF_RESERVED = 44
+# the latency probe: 4-byte stamps as in ssr_packet.py (ts_ns decodes them)
+OFF_DECIDE_TS = 44        # when the core committed
+OFF_LANDED_TS = 48        # when the round's last payload page landed (its DMA completion)
+OFF_LAST_FRAG_TS = 52     # when the round's latest peer fragment was counted
+OFF_LAST_CTRL_TS = 56     # when the latest witness for the round was taken
+OFF_RESERVED = 60
 
-RESERVED_BYTES = 20
+RESERVED_BYTES = 4
 RECORD_BYTES = 64
 
-PAGE_BYTES = 4096
+PAGE_BYTES = 2048
+PAGE_SHIFT = 11
 PAGE_PAYLOAD_OFFSET = 64  # the frame header sits on top of every page
 
 # The count table is fixed at eight entries so the record stays one beat
@@ -83,7 +88,7 @@ MAX_NODES = 8
 RECORD_FIELDS = struct.Struct("!QQIBBBB" + "H" * MAX_NODES + "I")
 RECORD_USED_BYTES = RECORD_FIELDS.size          # 44
 
-assert RECORD_USED_BYTES == OFF_RESERVED
+assert RECORD_USED_BYTES == OFF_DECIDE_TS            # the probe stamps follow the fields
 assert OFF_RESERVED + RESERVED_BYTES == RECORD_BYTES
 
 
@@ -98,7 +103,11 @@ class VerdictRecord:
     self_index: int
     frag_counts: tuple[int, ...]    # MAX_NODES entries
     proposal_consumer: int = 0      # the proposal ring's consumer when written
-    decide_ts: int = 0              # {sec16, ns32} of the PHC when the core committed, as ns
+    # the probe stamps, ns within the PHC's second (None: not written)
+    decide_ts: int | None = None
+    landed_ts: int | None = None
+    last_frag_ts: int | None = None
+    last_ctrl_ts: int | None = None
 
     def readable_nodes(self) -> list[int]:
         """Nodes with committed pages that reached this host."""
@@ -127,7 +136,7 @@ def region_offset(round_id: int, node: int, *, node_count: int,
 
 def page_offset(round_id: int, node: int, frag_idx: int, **geometry) -> int:
     """Byte offset of one page inside the payload ring."""
-    return region_offset(round_id, node, **geometry) + (frag_idx << 12)
+    return region_offset(round_id, node, **geometry) + (frag_idx << PAGE_SHIFT)
 
 
 def record_offset(seq: int, *, verdict_depth_log2: int) -> int:
@@ -145,7 +154,7 @@ def encode(*, round_id: int, seq: int, run_id: int, commit_set: int,
     rec = RECORD_FIELDS.pack(round_id, seq, run_id, commit_set, present_set,
                              node_count, self_index, *counts, proposal_consumer)
     assert len(rec) == RECORD_USED_BYTES
-    return rec + b"\x00" * RESERVED_BYTES
+    return rec + b"\x00" * (RECORD_BYTES - RECORD_USED_BYTES)   # stamps unwritten, reserved zero
 
 
 def decode(raw: bytes) -> VerdictRecord:
@@ -161,10 +170,12 @@ def decode(raw: bytes) -> VerdictRecord:
     if node_count > MAX_NODES:
         raise ValueError(f"record claims {node_count} nodes, the format holds {MAX_NODES}")
 
-    decide_ts = (int.from_bytes(raw[OFF_DECIDE_TS:OFF_DECIDE_TS + 2], "big") * 1_000_000_000
-                 + int.from_bytes(raw[OFF_DECIDE_TS + 2:OFF_DECIDE_TS + 6], "big"))
+    def ts(off):
+        v = int.from_bytes(raw[off:off + 4], "big")
+        return (v & 0x3FFF_FFFF) if v >> 31 else None
     return VerdictRecord(round_id=round_id, seq=seq, run_id=run_id,
                          commit_set=commit_set, present_set=present_set,
                          node_count=node_count, self_index=self_index,
                          frag_counts=frag_counts, proposal_consumer=proposal_consumer,
-                         decide_ts=decide_ts)
+                         decide_ts=ts(OFF_DECIDE_TS), landed_ts=ts(OFF_LANDED_TS),
+                         last_frag_ts=ts(OFF_LAST_FRAG_TS), last_ctrl_ts=ts(OFF_LAST_CTRL_TS))

@@ -33,8 +33,14 @@ localparam integer RAM_SEL_WIDTH  = 1;
 localparam integer RAM_ADDR_WIDTH = 17;
 localparam [0:0]   RAM_SEL        = 1'b0;
 localparam integer N              = 3;
-localparam integer REGION_SHIFT   = 15;
-localparam integer DEPTH_LOG2     = 8;
+localparam integer PAGE_SHIFT     = 11;     // 2 KiB pages
+// The geometry is a run-time input now (CFG_PAY_GEOMETRY); W1-W8 run at a
+// region of 16 pages and a ring of 256 rounds, W9 at another.
+reg [4:0]  region_shift = 5'd15;
+reg [4:0]  depth_log2   = 5'd8;
+reg [47:0] ptp_tod      = 48'd0;
+reg [63:0] q_round      = 64'd0;
+wire [31:0] q_landed;
 localparam integer TAG_COUNT      = 4;      // small, so starvation is reachable
 localparam [15:0]  TAG_BASE       = 16'h0100;   // not 0, so the base compare is exercised
 localparam integer UNIT_COUNT     = 4;
@@ -50,7 +56,7 @@ integer checks = 0, errors = 0;
 task check(input cond, input [8*96-1:0] msg);
 begin
     checks = checks + 1;
-    if (!cond) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
+    if (cond !== 1'b1) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
 end
 endtask
 task banner(input [8*96-1:0] msg); begin $display(""); $display("---- %0s", msg); end endtask
@@ -91,11 +97,13 @@ wire [2:0]  c_hw;
 ssr_payload_dma_writer #(
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH), .DMA_LEN_WIDTH(DMA_LEN_WIDTH), .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
     .RAM_SEL_WIDTH(RAM_SEL_WIDTH), .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH), .P_RAM_SEL(RAM_SEL),
-    .P_REGION_SHIFT(REGION_SHIFT), .P_HOST_DEPTH_LOG2(DEPTH_LOG2),
+    .P_PAGE_SHIFT(PAGE_SHIFT), .P_REGION_SHIFT_MAX(18), .P_HOST_DEPTH_LOG2_MAX(12),
     .TAG_COUNT(TAG_COUNT), .TAG_BASE(TAG_BASE), .UNIT_COUNT(UNIT_COUNT), .SLOT_PTR_W(SLOT_PTR_W)
 ) dut (
     .clk(clk), .rst(rst),
     .i_enable(enable), .i_ring_base(RING_BASE), .i_cfg_node_count(N),
+    .i_cfg_region_shift(region_shift), .i_cfg_depth_log2(depth_log2), .i_ptp_tod(ptp_tod),
+    .i_q_round(q_round), .o_q_landed_ts(q_landed),
     .i_head_valid(head_valid), .i_head_addr(head_addr), .i_head_len(head_len),
     .i_head_round_id(head_round), .i_head_node_id(head_node), .i_head_frag_idx(head_frag),
     .i_head_slot(head_slot), .o_head_pop(head_pop),
@@ -145,7 +153,7 @@ always @* begin
     head_frag  = hq_frag [hq_rd % HQ];
     head_len   = hq_len  [hq_rd % HQ];
     head_slot  = hq_slot [hq_rd % HQ];
-    head_addr  = {hq_slot[hq_rd % HQ], 12'd0};
+    head_addr  = {hq_slot[hq_rd % HQ], 11'd0};
 end
 
 // ---------------------------------------------------------------- engine model
@@ -190,8 +198,8 @@ endtask
 function [63:0] expect_addr(input [63:0] round, input [7:0] node, input [15:0] frag);
     reg [63:0] region_index;
 begin
-    region_index = (round[DEPTH_LOG2-1:0] * N) + node;
-    expect_addr  = RING_BASE + (region_index << REGION_SHIFT) + ({48'd0, frag} << 12);
+    region_index = ((round & ((64'd1 << depth_log2) - 1)) * N) + node;
+    expect_addr  = RING_BASE + (region_index << region_shift) + ({48'd0, frag} << PAGE_SHIFT);
 end
 endfunction
 
@@ -214,20 +222,20 @@ initial begin
     settle(4);
 
     // ============================================================ W1
-    banner("W1  the address: ring_base + ((round mod D) * N + node) << 15 + (frag << 12)");
-    stage_frame(64'd100, 8'd0, 16'd0, 16'd4096);
-    stage_frame(64'd100, 8'd2, 16'd3, 16'd4096);
+    banner("W1  the address: ring_base + ((round mod D) * N + node) << 15 + (frag << 11)");
+    stage_frame(64'd100, 8'd0, 16'd0, 16'd2048);
+    stage_frame(64'd100, 8'd2, 16'd3, 16'd2048);
     stage_frame(64'd100 + 64'd256, 8'd1, 16'd1, 16'd164);     // round wraps D_HOST
-    stage_frame(64'hFFFF_FFFF_FFFF_FF05, 8'd1, 16'd0, 16'd4096);
+    stage_frame(64'hFFFF_FFFF_FFFF_FF05, 8'd1, 16'd0, 16'd2048);
     settle(12);
     check(eq_wr == 4, "four descriptors should have reached the engine");
     check(eq_addr[0] == expect_addr(64'd100, 8'd0, 16'd0), "W1 addr of (100, 0, 0)");
     check(eq_addr[1] == expect_addr(64'd100, 8'd2, 16'd3), "W1 addr of (100, 2, 3)");
     check(eq_addr[2] == expect_addr(64'd356, 8'd1, 16'd1), "W1 round 356 must land where round 100 does: mod D_HOST");
-    check(eq_addr[2] == eq_addr[0] + (64'd1 << REGION_SHIFT) + (64'd1 << 12),
+    check(eq_addr[2] == eq_addr[0] + (64'd1 << region_shift) + (64'd1 << PAGE_SHIFT),
           "W1 and specifically one region and one page past (100, 0, 0)");
     check(eq_addr[3] == expect_addr(64'hFFFF_FFFF_FFFF_FF05, 8'd1, 16'd0), "W1 only the low bits of round_id matter");
-    check(eq_ram[1] == 16'h1000, "W1 ram_addr is the head's addr, unchanged");
+    check(eq_ram[1] == 16'h0800, "W1 ram_addr is the head's addr, unchanged");
     check(eq_len[2] == 16'd164,  "W1 len is the head's len, unchanged");
     check(eq_sel[0] == RAM_SEL,  "W1 ram_sel is the staging RAM's");
     check(eq_tag[0] != eq_tag[1] && eq_tag[1] != eq_tag[2] && eq_tag[0] != eq_tag[2], "W1 tags are distinct");
@@ -248,12 +256,13 @@ initial begin
     banner("W3  the engine says not-ready: nothing is issued, nothing is lost");
     d_ready = 1'b0;
     base = eq_wr;
-    stage_frame(64'd200, 8'd0, 16'd0, 16'd4096);
-    stage_frame(64'd200, 8'd0, 16'd1, 16'd4096);
+    stage_frame(64'd200, 8'd0, 16'd0, 16'd2048);
+    stage_frame(64'd200, 8'd0, 16'd1, 16'd2048);
     settle(10);
     check(eq_wr == base, "W3 no descriptor may be taken while ready is low");
     check(d_valid, "W3 but one must be offered, and held");
-    check(hq_rd == hq_wr - 1, "W3 exactly one pop: the offered one; the second waits in the stage");
+    check(hq_rd == hq_wr, "W3 two pops: the offered descriptor and the one held in A behind it");
+    check(dut.a_valid_reg, "W3 the second is held in A, not dropped");
     d_ready = 1'b1;
     settle(6);
     check(eq_wr == base + 2, "W3 both go once ready returns");
@@ -264,7 +273,7 @@ initial begin
     // ============================================================ W4
     banner("W4  no tag: the head is held, not popped, and the wait is counted");
     base = eq_wr;
-    for (i = 0; i < TAG_COUNT + 2; i = i + 1) stage_frame(64'd300, 8'd1, i[15:0], 16'd4096);
+    for (i = 0; i < TAG_COUNT + 2; i = i + 1) stage_frame(64'd300, 8'd1, i[15:0], 16'd2048);
     settle(20);
     check(eq_wr == base + TAG_COUNT, "W4 exactly TAG_COUNT descriptors may be out at once");
     check(hq_wr - hq_rd == 2, "W4 the two that could not get a tag are still in the stage");
@@ -279,9 +288,9 @@ initial begin
     // ============================================================ W5
     banner("W5  the fence: a unit is idle only when ALL its descriptors have completed");
     base = eq_wr;
-    stage_frame(64'd404, 8'd0, 16'd0, 16'd4096);           // unit 0
-    stage_frame(64'd404, 8'd2, 16'd0, 16'd4096);           // unit 0
-    stage_frame(64'd405, 8'd0, 16'd0, 16'd4096);           // unit 1
+    stage_frame(64'd404, 8'd0, 16'd0, 16'd2048);           // unit 0
+    stage_frame(64'd404, 8'd2, 16'd0, 16'd2048);           // unit 0
+    stage_frame(64'd405, 8'd0, 16'd0, 16'd2048);           // unit 1
     settle(8);
     check(unit_idle[0] == 1'b0 && unit_idle[1] == 1'b0, "W5 units 0 and 1 busy");
     check(unit_idle[2] == 1'b1 && unit_idle[3] == 1'b1, "W5 units 2 and 3 idle");
@@ -300,7 +309,7 @@ initial begin
     // ============================================================ W6
     banner("W6  a failed DMA: the slot is still released, and the failure is reported by (round, node)");
     base = eq_wr;
-    stage_frame(64'd500, 8'd2, 16'd0, 16'd4096);
+    stage_frame(64'd500, 8'd2, 16'd0, 16'd2048);
     settle(6);
     k = n_done;
     complete(base, 4'd3);                                  // error code 3
@@ -329,13 +338,56 @@ initial begin
     banner("W8  disabled: the head is held");
     enable = 1'b0;
     base = eq_wr;
-    stage_frame(64'd600, 8'd0, 16'd0, 16'd4096);
+    stage_frame(64'd600, 8'd0, 16'd0, 16'd2048);
     settle(8);
     check(eq_wr == base && hq_rd == hq_wr - 1, "W8 nothing issues while disabled");
     enable = 1'b1;
     settle(4);
     check(eq_wr == base + 1, "W8 and it goes when enabled");
     complete_all(1'b0); settle(3);
+
+    // ============================================================ W9
+    banner("W9  another geometry: one-page regions, a ring of 4096 rounds");
+    region_shift = 5'd11; depth_log2 = 5'd12;
+    base = eq_wr;
+    stage_frame(64'd5000,          8'd2, 16'd0, 16'd2048);
+    stage_frame(64'd5000 + 64'd4096, 8'd1, 16'd0, 16'd2048);  // wraps the 4096-round ring
+    stage_frame(64'd4095,          8'd0, 16'd0, 16'd2048);    // the ring's last round
+    settle(10);
+    check(eq_addr[base]   == expect_addr(64'd5000, 8'd2, 16'd0), "W9 addr of (5000, 2, 0)");
+    check(eq_addr[base]   == RING_BASE + ((64'd904 * 3 + 2) << 11), "W9 and by hand: 5000 mod 4096 = 904, one page a region");
+    check(eq_addr[base+1] == eq_addr[base] - (64'd1 << 11), "W9 round 9096 lands at round 5000's slot, one region (node) down");
+    check(eq_addr[base+2] == RING_BASE + ((64'd4095 * 3) << 11), "W9 the ring's last round");
+    complete_all(1'b0); settle(3);
+    region_shift = 5'd15; depth_log2 = 5'd8;
+
+    // ============================================================ W10
+    banner("W10 landed_ts: the time of a round's LAST page completion, 0 for a round with none");
+    base = eq_wr;
+    stage_frame(64'd700, 8'd0, 16'd0, 16'd2048);
+    stage_frame(64'd700, 8'd2, 16'd0, 16'd2048);
+    settle(8);
+    @(negedge clk); ptp_tod = {16'd7, 32'd111_000};
+    complete(base + 1, 4'd0);
+    @(negedge clk); ptp_tod = {16'd7, 32'd222_000};
+    complete(base + 0, 4'd0);                              // the last one, though issued first
+    eq_rd = eq_wr;
+    settle(2);
+    q_round = 64'd700; settle(1);
+    check(q_landed == {2'b10, 30'd222_000}, "W10 round 700: the later completion's ns, written bit set");
+    q_round = 64'd701; settle(1);
+    check(q_landed == 32'd0, "W10 round 701 had no page: 0");
+    // round 704 takes 700's unit: 700 is no longer known
+    base = eq_wr;
+    stage_frame(64'd704, 8'd1, 16'd0, 16'd2048);
+    settle(6);
+    q_round = 64'd700; settle(1);
+    check(q_landed == 32'd0, "W10 a unit that moved on answers 0 for its old round");
+    q_round = 64'd704; settle(1);
+    check(q_landed == 32'd0, "W10 and 0 for its new round until a page of it completes");
+    @(negedge clk); ptp_tod = {16'd7, 32'd333_000};
+    complete_all(1'b0); settle(2);
+    check(q_landed == {2'b10, 30'd333_000}, "W10 round 704 once its page completed");
 
     $display("");
     $display("  tb_ssr_payload_dma_writer: %0d checks, %0d failures", checks, errors);

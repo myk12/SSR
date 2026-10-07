@@ -107,10 +107,10 @@ module ssr_rx_engine #(
     // Upper bound on ONE FRAGMENT's payload. The real length of each frame
     // comes from the header's length field; this exists so a corrupt length
     // cannot make the engine promise the stage more beats than a slot can hold.
-    // It must equal SSR_FRAG_BYTES (4032) - checked below - because the
+    // It must equal SSR_FRAG_BYTES (1984) - checked below - because the
     // transmit side, the stage and the host page layout are all sized from
     // that one constant: header + payload = one page.
-    parameter integer P_MAX_PAYLOAD_BYTES = 4032,
+    parameter integer P_MAX_PAYLOAD_BYTES = 1984,
 
     parameter [15:0]  P_ETHERTYPE     = 16'h88B5,
 
@@ -140,8 +140,8 @@ module ssr_rx_engine #(
     // i_ptp_tod is {sec[15:0], ns[31:0]}, i_rel_ns the relative clock's ns:
     // the frame's receive timestamp (tuser) is in that base, and their
     // difference is Corundum's receive pipeline. With i_cfg_probe set, the
-    // first payload beat gets ts_rx (now) at SSR_PROBE_OFF_TS_RX on its way
-    // to the stage.
+    // first payload beat of a fragment gets ts_mac_rx and ts_rx, taken at its
+    // header beat, on its way to the stage (ssr_packet.vh).
     input  wire                             i_cfg_probe,
     input  wire [47:0]                      i_ptp_tod,
     input  wire [31:0]                      i_rel_ns,
@@ -265,19 +265,33 @@ endfunction
 function [31:0] rd32(input [AXIS_DATA_WIDTH-1:0] d, input integer off);
     rd32 = {d[off*8 +: 8], d[(off+1)*8 +: 8], d[(off+2)*8 +: 8], d[(off+3)*8 +: 8]};
 endfunction
-function [47:0] be48(input [47:0] v);
-    be48 = {v[7:0], v[15:8], v[23:16], v[31:24], v[39:32], v[47:40]};
+function [31:0] be32(input [31:0] v);
+    be32 = {v[7:0], v[15:8], v[23:16], v[31:24]};
 endfunction
 
-// The first payload beat as the page will carry it: ts_rx written in. The
-// MAC's receive timestamp rides in tuser above the bad-frame bit, ns at
-// [16 +: 32] in either of Corundum's formats.
+// The MAC's receive timestamp rides in tuser above the bad-frame bit, ns at
+// [16 +: 32] in either of Corundum's formats, on the relative clock. How long
+// the MAC has held the frame is i_rel_ns - rx_mac_ns; the ToD it arrived at
+// is the PHC now less that (as ssr_probe does for control frames).
+wire [31:0] rx_mac_ns = s_axis_tuser[1+16 +: 32];
+
+// A fragment's two receive stamps, taken at its header beat: ts_rx (now) and
+// ts_mac_rx (now less the MAC's hold), both as ns within the second. The
+// subtraction borrows a second when the frame arrived in the previous one.
+reg [29:0] hdr_rx_ns_reg  = 30'd0;
+reg [29:0] hdr_mac_ns_reg = 30'd0;
+wire [31:0] hdr_pipe_ns = i_rel_ns - rx_mac_ns;
+wire [31:0] hdr_now_ns  = i_ptp_tod[31:0];
+wire [31:0] hdr_mac_ns  = (hdr_now_ns >= hdr_pipe_ns) ? hdr_now_ns - hdr_pipe_ns
+                                                       : hdr_now_ns + 32'd1_000_000_000 - hdr_pipe_ns;
+
+// The first payload beat as the page will carry it: both stamps written in.
 reg [AXIS_DATA_WIDTH-1:0] pl_stamped;
 always @* begin
     pl_stamped = s_axis_tdata;
-    pl_stamped[SSR_PROBE_OFF_TS_RX*8 +: 48] = be48(i_ptp_tod);
+    pl_stamped[SSR_PROBE_OFF_TS_MAC_RX*8 +: 32] = be32({2'b10, hdr_mac_ns_reg});
+    pl_stamped[SSR_PROBE_OFF_TS_RX    *8 +: 32] = be32({2'b10, hdr_rx_ns_reg});
 end
-wire [31:0] rx_mac_ns = s_axis_tuser[1+16 +: 32];
 function [63:0] rd64(input [AXIS_DATA_WIDTH-1:0] d, input integer off);
     rd64 = {d[off*8 +: 8], d[(off+1)*8 +: 8], d[(off+2)*8 +: 8], d[(off+3)*8 +: 8],
             d[(off+4)*8 +: 8], d[(off+5)*8 +: 8], d[(off+6)*8 +: 8], d[(off+7)*8 +: 8]};
@@ -503,6 +517,9 @@ always @(posedge clk) begin
                     o_pl_frag_idx   <= hdr_frag_idx;
                     o_pl_hdr_data   <= s_axis_tdata;
                     o_pl_sof        <= 1'b1;
+
+                    hdr_rx_ns_reg   <= hdr_now_ns[29:0];
+                    hdr_mac_ns_reg  <= hdr_mac_ns[29:0];
 
                     state_reg <= S_PAYLOAD;
                 end

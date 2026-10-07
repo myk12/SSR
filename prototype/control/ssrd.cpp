@@ -165,9 +165,9 @@ Ptp ptp_query(const std::string &uds)
  * core and the tx engine compare against. docs/round_structure.md section 3
  * and docs/count_ack.md section 5 are the argument; this is the arithmetic:
  *
- *   frame_ns     one fragment on the wire: 4096 B of frame plus FCS, preamble and
- *                inter-frame gap, 4120 B (329.6 ns at 100G; 327 until 2026-10-06,
- *                which left out the 24 B)
+ *   frame_ns     one fragment on the wire: a page (2048 B since rev104, 4096
+ *                before) plus FCS, preamble and inter-frame gap, 2072 B
+ *                (165.76 ns at 100G)
  *   ctrl_ns      one 64 B control frame (6)
  *   tx_start     settle. Our control frame carries the counts of the previous
  *                round, which are final once the last fragment has landed and
@@ -189,7 +189,7 @@ Ptp ptp_query(const std::string &uds)
  *                serialised, and the ladder's settle. ctrl_prop is the CONTROL
  *                frame's one-hop delay, apart from prop: at tx_start the egress
  *                queues are empty (the cutoff saw to that), so a 64 B control
- *                frame crosses in ~1.6 us, while a 4 KiB fragment takes ~2.5 us
+ *                frame crosses in ~1.6 us, while a 4 KiB fragment took ~2.5 us
  *                and may wait behind another peer's fragment at the receiver's
  *                egress (2026-10-05). Defaults to prop.
  *   prop         the FRAGMENT's one-hop delay UNDER LOAD, egress queueing
@@ -200,19 +200,18 @@ Ptp ptp_query(const std::string &uds)
  *   pay_gap      after our control frame, before payload: 2*guard + ctrl_ns,
  *                so our payload cannot queue ahead of a late peer's control
  *                frame at a switch egress
- *   pace_gap     the rate cap: a fragment every (N-1) frame times (plus
- *                PACE_MARGIN), so a receiver taking from N-1 peers never
- *                exceeds line rate. The tx engine loads the gap when the
- *                frame's last beat leaves it, and the 512-bit bus hands a
- *                4096-B frame over in TX_BUS_CYCLES, faster than the wire, so
- *                the gap is the period MINUS the bus time, not (N-2) frame
- *                times: with (N-2) frame times the sender spaced fragments
- *                592 ns apart instead of 659 (measured from t3, 2026-10-06),
- *                two peers overfilled a receiver's port by 12 % for as long as
- *                they both sent, its egress queue grew ~70 ns a fragment pair,
- *                the hop reached 4.6 us at 43 fragments a round, past prop_ns,
- *                and a late fragment halted a node. If the bus stalls the
- *                period only grows, which is safe
+ *   pace_period  the rate cap: a fragment every (N-1) frame times (plus
+ *                PACE_MARGIN), counted from one fragment's start to the next
+ *                one's, so a receiver taking from N-1 peers never exceeds line
+ *                rate. Until rev104 the tx engine counted a gap from the
+ *                frame's last beat, the bus hands a frame over faster than the
+ *                wire takes it, and this had to subtract the bus time; with
+ *                (N-2) frame times instead the sender spaced fragments 592 ns
+ *                apart instead of 659 (2026-10-06), two peers overfilled a
+ *                receiver's port by 12 %, the hop reached 4.6 us at 43
+ *                fragments a round, past prop_ns, and a node halted. If the
+ *                MAC stalls the period between starts only grows, which is safe
+ *   geometry     region_shift, pay_depth_log2, prop_depth_log2: below
  *   cutoff       the last start whose fragment is counted at every peer
  *                before that peer's boundary
  *
@@ -223,11 +222,8 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
                     guard = cfg.num("cluster", "guard_ns"), frags = cfg.num("cluster", "frags_per_round");
     const long long ctrl_prop = cfg.s.at("cluster").count("ctrl_prop_ns") ? cfg.num("cluster", "ctrl_prop_ns") : prop;
     const long long settle = info.settle_ns, clk = info.clk_mhz, rate = info.line_rate_gbps;
-    const long long wire_bits = (4096 + 4 + 8 + 12) * 8, ctrl_bits = 64 * 8;     /* + FCS, preamble, IFG */
+    const long long wire_bits = ((long long)info.page_bytes + 4 + 8 + 12) * 8, ctrl_bits = 64 * 8;   /* + FCS, preamble, IFG */
     const long long frame_ns = (wire_bits + rate - 1) / rate, ctrl_ns = (ctrl_bits + rate - 1) / rate;
-    /* The tx engine's time for one 4096-B frame on its 512-bit bus: 64 beats and
-     * two cycles of the FSM (592 ns spacing measured = 66 + 82 cycles at 250 MHz). */
-    const long long TX_BUS_CYCLES = 66;
     const double PACE_MARGIN = 0.02;   /* the senders' combined rate at 98 % of the port: its queue drains */
     auto cycles = [&](long long ns) { return (ns * clk + 999) / 1000; };
     auto fail = [](const std::string &why) { fprintf(stderr, "ssr.cfg: %s\n", why.c_str()); exit(2); };
@@ -243,18 +239,35 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     c.tx_start_ns = settle;
     c.ctrl_deadline_ns = c.tx_start_ns + guard + ctrl_prop + (node_count - 1) * ctrl_ns + settle;
     c.pay_gap = cycles(2 * guard + ctrl_ns);
-    {
-        const double period_cycles = (double)wire_bits * (node_count - 1) / rate * clk / 1000.0 * (1.0 + PACE_MARGIN);
-        const long long pace = (long long)ceil(period_cycles) - TX_BUS_CYCLES;
-        c.pace_gap = pace > 0 ? pace : 0;
-    }
+    /* The rate cap is a period, start to start (rev104; until then a gap after
+     * the last beat, and this subtracted the bus time): N-1 senders share a
+     * receiver's port at 98 % of it. 85 cycles at N = 3, 2 KiB. */
+    c.pace_period = (uint32_t)ceil((double)wire_bits * (node_count - 1) / rate * clk / 1000.0 * (1.0 + PACE_MARGIN));
     c.pay_cutoff_ns = round - frame_ns - prop - guard - settle;
     c.frags_per_round = frags;
     c.probe = cfg.s.at("cluster").count("probe") ? (uint32_t)cfg.num("cluster", "probe") : 1;
 
-    const long long pay_gap_ns = c.pay_gap * 1000 / clk;
-    const long long period_ns = (TX_BUS_CYCLES + c.pace_gap) * 1000 / clk;     /* start to start, as sent */
-    const long long last_start = c.tx_start_ns + ctrl_ns + pay_gap_ns + (frags - 1) * period_ns;
+    /* When the fragments really start (measured 2026-10-07, 8000/2500/16 under a
+     * full ring: 15.27 fragments a round, not 16). The tx engine counts in core
+     * cycles, and the core clock is the PCIe user clock: the host's reference is
+     * spread-spectrum (down to -0.5 %), so a cycle is 4.00 to 4.02 PHC ns, 340.85
+     * on average over a pace period (+2500 ppm, the mean of the spread). Counted
+     * in cycles from the start pulse, which comes one cycle after the first core
+     * cycle whose offset reaches tx_start (so up to two cycles late): first start
+     * = pulse + pay_gap + 1 cycles (148..152 ns at 8000 ns, measured), each next
+     * one P cycles later. On top, the core's view of the PHC (Corundum's ToD CDC
+     * into that clock) wanders: fragment starts 5 periods apart vary by -19..+22
+     * ns (p1..p99). The old model (ctrl_ns + pay_gap_ns + (frags-1) P x 4 ns) put
+     * the 16th start 6 ns before the cutoff; it really lands 5248..5278 and
+     * missed the cutoff in 3 rounds of 4. A config that fails this check still
+     * runs safely (the cutoff is enforced in hardware), it just sends fewer
+     * fragments a round than it says, and every load computed from frags is off. */
+    const double SSC = 0.005;            /* the longest core cycle, relative */
+    const long long TOD_WANDER_NS = 20;  /* the core's ToD against the PHC */
+    const long long first_start = c.tx_start_ns + 2 * 1000 / clk + (c.pay_gap + 1) * 1000 / clk;
+    const long long period_ns = (long long)c.pace_period * 1000 / clk;     /* start to start, nominal */
+    const long long last_start = c.tx_start_ns + 2 * 1000 / clk +
+        (long long)ceil((c.pay_gap + 1 + (frags - 1) * (double)c.pace_period) * 1000.0 / clk * (1.0 + SSC)) + TOD_WANDER_NS;
     if (node_count < 2 || node_count > 8) fail("node count must be 2..8 (the ack vector is 8 bytes)");
     if (node_id >= node_count) fail("node id past the node count");
     if (c.quorum < 1 || c.quorum > node_count) fail("quorum must be 1..N");
@@ -266,7 +279,40 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
         fail("the control deadline plus the evaluation settle leaves no payload period");
     if (c.pay_cutoff_ns <= c.tx_start_ns) fail("the payload cutoff is before the control frame: round_ns is too short");
     if (frags < 1 || frags > (long long)info.region_pages)
-        fail("frags_per_round must be 1.." + std::to_string(info.region_pages) + " (a region's pages)");
+        fail("frags_per_round must be 1.." + std::to_string(info.region_pages) + " (the largest region's pages)");
+
+    /* The rings' geometry for this round (docs/rev104.md 2). A region holds a
+     * round's fragments of one node, in a power of two of pages; the payload
+     * ring as many rounds as the driver's ring (allocated once, pay_ring_mib)
+     * holds, so every round length keeps the same memory and the longest span
+     * it can: 8 ms at 4 us, 4 ms at 8 us, 2 ms at 16 and 32 us with 48 MiB. The
+     * proposal ring holds two rounds' fragments plus what the NIC holds. */
+    {
+        uint32_t page_shift = 0, pages = 1;
+        while ((1u << page_shift) < info.page_bytes) page_shift++;
+        while (pages < (uint32_t)frags) pages <<= 1;
+        c.region_shift = page_shift;
+        while ((1u << (c.region_shift - page_shift)) < pages) c.region_shift++;
+        if (c.region_shift > info.region_shift_max)
+            fail("a region of " + std::to_string(pages) + " pages is past the bitstream's largest");
+        c.pay_depth_log2 = 0;
+        while (c.pay_depth_log2 + 1 <= info.pay_depth_log2_max &&
+               (((uint64_t)node_count << c.region_shift) << (c.pay_depth_log2 + 1)) <= info.pay_ring_bytes)
+            c.pay_depth_log2++;
+        if (c.pay_depth_log2 < 4)
+            fail("the payload ring holds fewer than 16 rounds at this geometry: load the module with a larger pay_ring_mib");
+        const uint32_t want = 2 * (uint32_t)frags + info.prop_slots;
+        c.prop_depth_log2 = 6;
+        while ((1u << c.prop_depth_log2) < want && c.prop_depth_log2 < info.prop_depth_log2_max) c.prop_depth_log2++;
+        if ((1u << c.prop_depth_log2) < want)
+            fail("the proposal ring cannot hold two rounds' fragments plus the NIC's slots");
+        /* An experiment may set the depth itself (the rule's adequacy is what is measured). */
+        if (cfg.s.at("cluster").count("prop_ring_log2")) {
+            c.prop_depth_log2 = (uint32_t)cfg.num("cluster", "prop_ring_log2");
+            if (c.prop_depth_log2 < 1 || c.prop_depth_log2 > info.prop_depth_log2_max)
+                fail("prop_ring_log2 must be 1.." + std::to_string(info.prop_depth_log2_max));
+        }
+    }
     if ((node_count - 1) * frags > (long long)info.stage_slots)
         fail("(N-1) x frags_per_round exceeds the " + std::to_string(info.stage_slots) + " staging slots");
     if (last_start > c.pay_cutoff_ns)
@@ -274,10 +320,12 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
              std::to_string(last_start) + " ns, past the cutoff at " + std::to_string(c.pay_cutoff_ns) +
              " ns; fewer frags_per_round or a longer round_ns");
     printf("round: %u ns, N %u, quorum %u; ctrl frame at %u, deadline %u, payload [%lld, %u], %u frags, "
-           "pace %u cycles (a fragment every %lld ns), skew gap %u cycles (prop %lld, ctrl_prop %lld, guard %lld, settle %lld, frame %lld ns), probe %s\n",
+           "pace %u cycles (a fragment every %lld ns), skew gap %u cycles (prop %lld, ctrl_prop %lld, guard %lld, settle %lld, frame %lld ns), probe %s; "
+           "payload ring 2^%u-byte regions x 2^%u rounds (%.1f ms), proposal ring 2^%u\n",
            c.round_ns, node_count, c.quorum, c.tx_start_ns, c.ctrl_deadline_ns,
-           c.tx_start_ns + ctrl_ns + pay_gap_ns, c.pay_cutoff_ns, c.frags_per_round, c.pace_gap, period_ns, c.pay_gap,
-           prop, ctrl_prop, guard, settle, frame_ns, c.probe ? "on" : "off");
+           first_start, c.pay_cutoff_ns, c.frags_per_round, c.pace_period, period_ns, c.pay_gap,
+           prop, ctrl_prop, guard, settle, frame_ns, c.probe ? "on" : "off",
+           c.region_shift, c.pay_depth_log2, (double)(1u << c.pay_depth_log2) * round / 1e6, c.prop_depth_log2);
     return c;
 }
 

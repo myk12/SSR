@@ -8,7 +8,7 @@
  *
  * WHAT A SLOT IS
  *   One page, and the frame it becomes is one page: 64 bytes of header and
- *   4032 of payload. The host writes its payload at offset 64 of a proposal
+ *   1984 of payload. The host writes its payload at offset 64 of a proposal
  *   entry and leaves its first 64 bytes alone (ssr_packet.vh, "A PROPOSAL ENTRY
  *   HAS THE SAME SHAPE AS A FRAME"); the DMA copies the whole entry into a slot,
  *   and ssr_tx_engine composes the header and puts it in front. So the transmit
@@ -89,7 +89,7 @@ module ssr_proposal_buffer #
     parameter RAM_SEG_BE_WIDTH = RAM_SEG_DATA_WIDTH/8,
     parameter RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH-$clog2(RAM_SEG_COUNT*RAM_SEG_BE_WIDTH),
     parameter RAM_PIPELINE = 2,
-    parameter PROPOSAL_SLOT_BYTES = 4096,
+    parameter PROPOSAL_SLOT_BYTES = 2048,
     parameter PROPOSAL_SLOT_COUNT = 8,
     // derived; do not override
     parameter SLOT_PTR_WIDTH = PROPOSAL_SLOT_COUNT > 1 ? $clog2(PROPOSAL_SLOT_COUNT) : 1
@@ -103,6 +103,10 @@ module ssr_proposal_buffer #
     output wire [SLOT_PTR_WIDTH-1:0]                        o_resv_slot,
     output wire [RAM_ADDR_WIDTH-1:0]                        o_resv_addr,   // that slot's first byte
     input  wire                                             i_resv,        // a read was issued into it
+    // The entry's doorbell and read-issue stamps (ssr_packet.vh's 4-byte
+    // format), taken with i_resv: they ride with the slot to ssr_tx_engine.
+    input  wire [31:0]                                      i_resv_db_ts,
+    input  wire [31:0]                                      i_resv_issue_ts,
     input  wire                                             i_done,        // a read completed without error
     input  wire [SLOT_PTR_WIDTH-1:0]                        i_done_slot,
     output wire                                             o_commit,      // one slot became transmittable
@@ -132,6 +136,8 @@ module ssr_proposal_buffer #
     // ssr_tx_engine stamps it into the header (ts_arrive). A latency probe.
     input  wire [47:0]                                      i_ptp_tod,
     output wire [47:0]                                      o_buf_tx_tod,
+    output wire [31:0]                                      o_buf_tx_db,      // the head slot's ts_db
+    output wire [31:0]                                      o_buf_tx_issue,   // and ts_issue
 
     // How many whole slots are committed right now. Nothing in ssr_dataplane
     // reads it any more - ssr_tx_engine starts a fragment when the first beat
@@ -205,6 +211,20 @@ integer tod_i;
 initial for (tod_i = 0; tod_i < PROPOSAL_SLOT_COUNT; tod_i = tod_i + 1) slot_tod[tod_i] = 48'd0;
 always @(posedge clk) if (commit_fire) slot_tod[commit_slot] <= i_ptp_tod;
 assign o_buf_tx_tod = slot_tod[head_slot];
+
+// ... and when its doorbell came and its read was issued, from the reader.
+reg [31:0] slot_db    [0:PROPOSAL_SLOT_COUNT-1];
+reg [31:0] slot_issue [0:PROPOSAL_SLOT_COUNT-1];
+initial for (tod_i = 0; tod_i < PROPOSAL_SLOT_COUNT; tod_i = tod_i + 1) begin
+    slot_db[tod_i]    = 32'd0;
+    slot_issue[tod_i] = 32'd0;
+end
+always @(posedge clk) if (i_resv) begin
+    slot_db[resv_slot]    <= i_resv_db_ts;
+    slot_issue[resv_slot] <= i_resv_issue_ts;
+end
+assign o_buf_tx_db    = slot_db[head_slot];
+assign o_buf_tx_issue = slot_issue[head_slot];
 assign o_settled = !commit_fire;
 
 assign o_buf_slot_count = {{(8-PW){1'b0}}, committed};

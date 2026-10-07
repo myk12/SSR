@@ -60,12 +60,40 @@ static struct mqnic_app_ssr *ssr_by_minor[SSR_MAX_DEVICES];
 
 /* ------------------------------------------------------------- the poller */
 
+/* The poller is for the read() path only, and it polls only while that path
+ * is in use: while someone sleeps on wq (a blocked read(), a poll() or epoll
+ * registration) or for POLLER_LINGER after a read()/poll() kicked it (which
+ * covers the moment between the kick and the sleeper's enqueue, and the gap
+ * between back-to-back reads). Until 2026-10-07 it polled from probe to remove:
+ * a wake-up every 5-10 us, ~20 % of a core and ~60k timer interrupts a second
+ * on every host, with nobody reading (the zero-copy bench never does), on a
+ * core the scheduler picks - noise for exactly the measurements that ask for
+ * none. */
+#define POLLER_LINGER	(msecs_to_jiffies(10) + 1)
+
+static bool ssr_poller_wanted(struct mqnic_app_ssr *ssr)
+{
+	return waitqueue_active(&ssr->wq) ||
+	       time_before(jiffies, READ_ONCE(ssr->poll_kick) + POLLER_LINGER);
+}
+
+static void ssr_poller_kick(struct mqnic_app_ssr *ssr)
+{
+	WRITE_ONCE(ssr->poll_kick, jiffies);
+	wake_up(&ssr->poller_wq);
+}
+
 static int ssr_poller_fn(void *arg)
 {
 	struct mqnic_app_ssr *ssr = arg;
 
 	while (!kthread_should_stop()) {
 		u64 seq = READ_ONCE(ssr->next_seq);
+
+		if (!ssr_poller_wanted(ssr)) {
+			wait_event_interruptible(ssr->poller_wq, ssr_poller_wanted(ssr) || kthread_should_stop());
+			continue;
+		}
 
 		if (seq != ssr->woken_seq && ssr_record_due(ssr)) {
 			ssr->woken_seq = seq;
@@ -292,6 +320,7 @@ again:
 			ret = -EAGAIN;
 			goto out;
 		}
+		ssr_poller_kick(ssr);
 		ret = wait_event_interruptible(ssr->wq, ssr_record_due(ssr) || READ_ONCE(ssr->dead));
 		if (ret)
 			goto out;
@@ -370,6 +399,7 @@ static __poll_t ssr_poll(struct file *file, poll_table *wait)
 	struct mqnic_app_ssr *ssr = file->private_data;
 
 	poll_wait(file, &ssr->wq, wait);
+	ssr_poller_kick(ssr);
 	if (READ_ONCE(ssr->dead))
 		return EPOLLERR | EPOLLHUP;
 	return ssr_record_due(ssr) ? (EPOLLIN | EPOLLRDNORM) : 0;    /* lapped: read() skips ahead */
@@ -498,6 +528,7 @@ int ssr_datapath_add(struct mqnic_app_ssr *ssr)
 	mutex_init(&ssr->prop_lock);
 	mutex_init(&ssr->read_lock);
 	init_waitqueue_head(&ssr->wq);
+	init_waitqueue_head(&ssr->poller_wq);
 
 	ssr->minor = ida_alloc_max(&ssr_minor_ida, SSR_MAX_DEVICES - 1, GFP_KERNEL);
 	if (ssr->minor < 0)

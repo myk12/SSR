@@ -40,8 +40,8 @@
 #define SSR_DEV_NAME_FMT        "ssr%d"
 
 /* The rings and registers in the mmap() address space of the device. */
-#define SSR_MMAP_PROP_RING      0x00000000ULL   /* 2^prop_depth_log2 entries of 4 KiB */
-#define SSR_MMAP_PAY_RING       0x10000000ULL   /* 2^pay_depth_log2 * N regions of 2^region_shift */
+#define SSR_MMAP_PROP_RING      0x00000000ULL   /* 2^prop_depth_log2_max entries of 2 KiB (2^prop_depth_log2 in use) */
+#define SSR_MMAP_PAY_RING       0x10000000ULL   /* pay_ring_bytes; in use 2^pay_depth_log2 * N regions of 2^region_shift */
 #define SSR_MMAP_VER_RING       0x20000000ULL   /* 2^ver_depth_log2 records of 64 B */
 #define SSR_MMAP_REGS           0x30000000ULL   /* the SSR register page, 4 KiB, uncached */
 
@@ -49,13 +49,13 @@ struct ssr_info {
 	__u32 node_id;
 	__u32 node_count;
 	__u32 round_ns;
-	__u32 page_bytes;           /* 4096: an entry, a frame, a page */
+	__u32 page_bytes;           /* 2048: an entry, a frame, a page */
 	__u32 region_shift;         /* a node's pages for one round: 2^region_shift bytes */
 	__u32 pay_depth_log2;       /* payload ring: 2^n rounds */
 	__u32 ver_depth_log2;       /* verdict ring: 2^n records */
-	__u32 prop_depth_log2;      /* proposal ring: 2^n entries */
+	__u32 prop_depth_log2;      /* proposal ring: 2^n entries in use (set at CONFIGURE) */
 	__u64 prop_ring_bytes;
-	__u64 pay_ring_bytes;
+	__u64 pay_ring_bytes;       /* allocated once at probe (pay_ring_mib); CONFIGURE cuts it */
 	__u64 ver_ring_bytes;
 	__u32 regs_bytes;           /* 4096 */
 	__u32 reserved;
@@ -66,16 +66,24 @@ struct ssr_info {
 	__u32 clk_mhz;
 	__u32 line_rate_gbps;
 	__u32 stage_slots;          /* (node_count - 1) * frags_per_round must fit */
-	__u32 region_pages;         /* the ceiling on frags_per_round */
+	__u32 region_pages;         /* the ceiling on frags_per_round (LIMITS: the largest region's pages) */
 	__u32 prop_slots;
+	/* how far CONFIGURE may cut the rings (LIMITS2, and the proposal ring as
+	 * allocated): docs/rev104.md section 2 */
+	__u32 region_shift_max;
+	__u32 pay_depth_log2_max;
+	__u32 prop_depth_log2_max;
+	__u32 reserved2;
 };
 
 /*
  * The cluster and the round, as final numbers. ssrd derives them from
  * ssr.cfg and ssr_info's build constants (the FPGA derives nothing); the
- * driver writes them into the 0x040 block with the core disabled, re-reads
- * the identity, and re-allocates the payload ring if node_count changed.
- * Before the first ACTIVATE of a run; never while one is in progress.
+ * driver writes them into the 0x040 block with the core disabled, cuts the
+ * rings it allocated at probe as the geometry says (it refuses one that does
+ * not fit: -EINVAL), and re-reads the identity. Nothing is reallocated: an
+ * mmap()ed ring stays valid. Before the first ACTIVATE of a run; never while
+ * one is in progress.
  */
 struct ssr_config {
 	__u32 node_id;
@@ -88,10 +96,14 @@ struct ssr_config {
 	__u32 tx_start_ns;          /* our control frame leaves here */
 	__u32 ctrl_deadline_ns;     /* peers' control frames in by; R is decided here in R+1 */
 	__u32 pay_cutoff_ns;        /* no fragment starts at or after */
-	__u32 pace_gap;             /* cycles between our fragments */
+	__u32 pace_period;          /* cycles from one fragment's start to the next one's */
 	__u32 pay_gap;              /* cycles from our control frame to our first fragment */
 	__u32 frags_per_round;      /* <= region_pages */
 	__u32 probe;                /* 1: stamp the latency probe into every fragment's payload */
+	/* the rings' geometry for this round length (docs/rev104.md 2) */
+	__u32 region_shift;         /* log2 bytes of one (round, node) region: >= frags_per_round pages */
+	__u32 pay_depth_log2;       /* payload ring: 2^n rounds; 2^n * N * region <= pay_ring_bytes */
+	__u32 prop_depth_log2;      /* proposal ring: 2^n entries <= 2^prop_depth_log2_max */
 };
 
 struct ssr_activate {
@@ -180,7 +192,7 @@ struct ssr_delivery {
 /* How write() finds room in the proposal ring. Both stay, so the two kernel
  * paths can be measured side by side (the bench's --mode copy / copyfast):
  *   LAZY       (default) our own producer copy, the consumer register read
- *              only when the ring looks full: a syscall, a 4 KiB copy and a
+ *              only when the ring looks full: a syscall, a 2 KiB copy and a
  *              posted doorbell per piece.
  *   REG_READS  PROP_PRODUCER, PROP_CONSUMER and PROP_STATUS read on every
  *              call, as write() did until 2026-10-06: three non-posted PCIe

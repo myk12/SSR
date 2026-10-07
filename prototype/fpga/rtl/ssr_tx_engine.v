@@ -38,25 +38,25 @@
  *   this: each node holds its own rate at or below R/(N-1), so the (N-1) of
  *   them together cannot exceed R and there is no incast to avoid.
  *
- *   The cap is one gap after each fragment, loaded when the fragment's last
- *   beat leaves this engine. The 512-bit bus hands a 4096-B frame over in 66
- *   cycles (264 ns), faster than the wire takes it (4120 B, 329.6 ns), so the
- *   gap is NOT (N-2) frame times: it is the whole period minus the bus time,
+ *   The cap is a PERIOD, counted from one fragment's admission (its start)
+ *   to the next one's:
  *
- *     i_cfg_pace_gap = (N-1) x 329.6 ns x 1.02 / 4 ns - 66 = 103   at N = 3
+ *     i_cfg_pace_period = (N-1) x 165.76 ns x 1.02 / 4 ns = 85   at N = 3
  *
- *   (ssrd's derive_round). With (N-2) frame times, 82 cycles, the fragments
- *   left 592 ns apart instead of 659, two peers overfilled a receiver's port
- *   by 12 % while both sent and its queue grew with the burst (measured
- *   2026-10-06). Counting the period from the frame's START would make the
- *   bus speed irrelevant; that is an RTL change left for later.
- *
- *   At N = 2 it is zero, which is right: with one peer there is nothing to
- *   share the receiver with.
+ *   (ssrd's derive_round; 2072 bytes on the wire for a 2048-byte frame), so a
+ *   receiver taking from N-1 peers sees at most 98 % of its line. Until rev104
+ *   the counter was a GAP loaded when the frame's last beat left this engine,
+ *   so the period was the bus time plus the gap, and the bus hands a frame
+ *   over faster than the wire takes it: the first gap of (N-2) frame times
+ *   spaced 4 KiB fragments 592 ns apart instead of 659, two peers overfilled
+ *   a receiver's port by 12 % and its queue grew with the burst (measured
+ *   2026-10-06; ssrd then subtracted the bus time). Counted from the start,
+ *   the bus speed no longer enters. A frame held up by the MAC (tready low)
+ *   eats into the gap after it, never into the period between starts.
  *
  *   The switch still sees a transient - all (N-1) senders are PTP-aligned, so
  *   their frames start together and the egress queue grows to (N-2) frames
- *   before the pacing gaps let it drain. At N = 3 that is one frame, 4160 B.
+ *   before the pacing gaps let it drain. At N = 3 that is one frame, 2072 B.
  *   Bounded, and small, because the pacing is per FRAGMENT and not per round;
  *   an unpaced sender would queue a whole round's payload instead.
  *
@@ -156,7 +156,7 @@ module ssr_tx_engine #(
     // that is i_buf_tx_len, decided per slot by ssr_proposal_buffer. Must equal
     // SSR_FRAG_BYTES (4032: a page less the header), checked below. Defaulted
     // to match so the module elaborates standalone.
-    parameter integer P_MAX_PAYLOAD_BYTES = 4032,
+    parameter integer P_MAX_PAYLOAD_BYTES = 1984,
 
     parameter integer AXIS_DATA_WIDTH = 512,
     parameter integer AXIS_KEEP_WIDTH = AXIS_DATA_WIDTH/8,
@@ -194,14 +194,14 @@ module ssr_tx_engine #(
     // frame - or our payload can queue ahead of a late peer's control frame at
     // a switch egress. See the banner. 32 cycles = 128 ns at 250 MHz.
     input  wire [15:0]                      i_cfg_pay_gap,
-    // The rate cap: cycles of silence after each payload fragment, so this
-    // node's average transmit rate stays at or below R/(N-1). See the banner.
-    // 82 = 327.7 ns of frame time * (3-2) peers / 4 ns per cycle.
-    input  wire [15:0]                      i_cfg_pace_gap,
+    // The rate cap: cycles from one fragment's admission to the next one's,
+    // so this node's transmit rate stays at or below R/(N-1). See the banner.
+    input  wire [15:0]                      i_cfg_pace_period,
 
     // ---- the PHC, {sec[15:0], ns[31:0]}: the latency probes -----------------
     // With i_cfg_probe set, the first payload beat of every fragment gets
-    // ts_arrive (the slot's commit) and ts_tx (now) at SSR_PROBE_OFF_*.
+    // ts_db, ts_issue (from the slot), ts_arrive (the slot's commit) and ts_tx
+    // (now) at SSR_PROBE_OFF_*, 4 bytes each (ssr_packet.vh).
     // o_tx_ctrl_tod is this clock when our last control frame was composed
     // (ssr_probe).
     input  wire                             i_cfg_probe,
@@ -229,6 +229,8 @@ module ssr_tx_engine #(
     input  wire                                         i_buf_tx_last,
     input  wire [DMA_LEN_WIDTH-1:0]                     i_buf_tx_len,
     input  wire [47:0]                                  i_buf_tx_tod,    // when the slot committed: ts_arrive
+    input  wire [31:0]                                  i_buf_tx_db,     // ts_db of the slot, already a stamp
+    input  wire [31:0]                                  i_buf_tx_issue,  // ts_issue of the slot, already a stamp
 
     // ---- to the port MAC (direct tap) -----------------------------------
     output wire [AXIS_DATA_WIDTH-1:0]       m_axis_tdata,
@@ -412,18 +414,30 @@ wire [AXIS_KEEP_WIDTH-1:0] offered_keep = offered_keep_wide[AXIS_KEEP_WIDTH-1:0]
 // ---------------------------------------------------------------- header beat
 reg [47:0] arrive_tod_reg = 48'd0;   // ts_arrive: the slot's commit
 reg [47:0] tx_tod_reg     = 48'd0;   // ts_tx: when this frame's header was composed
+reg [31:0] db_ts_reg      = 32'd0;   // ts_db and ts_issue, as the slot brought them
+reg [31:0] issue_ts_reg   = 32'd0;
 reg        first_pl_reg   = 1'b0;    // the frame's first payload beat is still to be loaded
 
 // The first payload beat with the probe written in. It is usually loaded on
-// the very cycle the fragment is admitted (pay_accepted), before the two
-// registers above have taken their values, so that cycle reads the inputs.
-wire [47:0] probe_arrive = pay_accepted ? i_buf_tx_tod : arrive_tod_reg;
-wire [47:0] probe_tx     = pay_accepted ? i_ptp_tod    : tx_tod_reg;
+// the very cycle the fragment is admitted, in S_IDLE, before the registers
+// above have taken their values, so S_IDLE reads the inputs. The select is
+// the state, a register, and NOT pay_accepted: pay_accepted is the end of
+// the cutoff compare and already drives the buffer's read; giving it 128
+// more mux selects and the stamps' load enables is what put rev104's first
+// build 0.14 ns over (core round offset -> pay_accepted -> buffer RAM). In
+// S_IDLE a beat is only ever taken on an admission, so the two are the same.
+wire        in_idle      = (state_reg == S_IDLE);
+wire [47:0] probe_arrive = in_idle ? i_buf_tx_tod   : arrive_tod_reg;
+wire [47:0] probe_tx     = in_idle ? i_ptp_tod      : tx_tod_reg;
+wire [31:0] probe_db     = in_idle ? i_buf_tx_db    : db_ts_reg;
+wire [31:0] probe_issue  = in_idle ? i_buf_tx_issue : issue_ts_reg;
 reg  [AXIS_DATA_WIDTH-1:0] first_beat_stamped;
 always @* begin
     first_beat_stamped = i_buf_rd_data;
-    first_beat_stamped[SSR_PROBE_OFF_TS_ARRIVE*8 +: 48] = be48(probe_arrive);
-    first_beat_stamped[SSR_PROBE_OFF_TS_TX    *8 +: 48] = be48(probe_tx);
+    first_beat_stamped[SSR_PROBE_OFF_TS_DB    *8 +: 32] = be32(probe_db);
+    first_beat_stamped[SSR_PROBE_OFF_TS_ISSUE *8 +: 32] = be32(probe_issue);
+    first_beat_stamped[SSR_PROBE_OFF_TS_ARRIVE*8 +: 32] = be32(ssr_ts32(probe_arrive));
+    first_beat_stamped[SSR_PROBE_OFF_TS_TX    *8 +: 32] = be32(ssr_ts32(probe_tx));
 end
 
 reg [AXIS_DATA_WIDTH-1:0] header_bits;
@@ -492,6 +506,16 @@ always @(posedge clk) begin
 
     if (ctrl_dropped) missed_count_reg <= missed_count_reg + 32'd1;
 
+    // The stamps follow their inputs through S_IDLE and freeze when it is
+    // left: what they hold then is the admission cycle's (the control
+    // branch below overrides them for a control frame).
+    if (state_reg == S_IDLE) begin
+        arrive_tod_reg <= i_buf_tx_tod;
+        tx_tod_reg     <= i_ptp_tod;
+        db_ts_reg      <= i_buf_tx_db;
+        issue_ts_reg   <= i_buf_tx_issue;
+    end
+
     case (state_reg)
         S_IDLE: begin
             // Control first. With one pulse this is no longer a priority
@@ -531,9 +555,15 @@ always @(posedge clk) begin
                 length_reg        <= offered_len;
                 payload_beats_reg <= offered_beats;
                 last_keep_reg     <= offered_keep;
-                arrive_tod_reg    <= i_buf_tx_tod;
-                tx_tod_reg        <= i_ptp_tod;
                 first_pl_reg      <= !(payload_space && i_buf_rd_valid);   // not loaded this cycle?
+
+                // THE RATE CAP, counted from this admission: the next fragment
+                // may start a whole period from now (see the banner). The same
+                // counter as the skew gap, which ran down before this admission
+                // could happen.
+                // Loaded with one less: the counter is zero, and the next
+                // admission possible, exactly i_cfg_pace_period cycles later.
+                gap_cnt_reg       <= (i_cfg_pace_period != 16'd0) ? i_cfg_pace_period - 16'd1 : 16'd0;
 
                 if (offered_len > P_MAX_PAYLOAD_BYTES[15:0])
                     oversize_count_reg <= oversize_count_reg + 32'd1;
@@ -580,17 +610,9 @@ always @(posedge clk) begin
                     pay_frame_count_reg <= pay_frame_count_reg + 32'd1;
 
                     // One fragment done. pay_accepted picks the next one up out
-                    // of S_IDLE once the pacing gap has run down, while the
-                    // buffer has one and the round is open.
-                    //
-                    // THIS RELOAD IS THE RATE CAP. Without it the fragments go
-                    // back to back at whatever the transmit path can manage and
-                    // (N-1) senders can swamp one receiver. It is the same
-                    // counter the skew gap uses, reloaded with a different
-                    // value, because the two never overlap: the skew gap runs
-                    // once after the control frame, the pacing gap after every
-                    // fragment.
-                    gap_cnt_reg  <= i_cfg_pace_gap;
+                    // of S_IDLE once the pacing period, loaded at this one's
+                    // admission, has run down, while the buffer has one and the
+                    // round is open.
                     frag_idx_reg <= frag_idx_reg + {{(FRAG_CNT_W-1){1'b0}}, 1'b1};
 
                     state_reg <= S_IDLE;
@@ -609,7 +631,7 @@ always @(posedge clk) begin
     // same cycle leave the register loaded, which is what keeps the stream
     // gapless.
     if (payload_space && i_buf_rd_valid) begin
-        beat_data_reg  <= (i_cfg_probe && (pay_accepted || first_pl_reg)) ? first_beat_stamped : i_buf_rd_data;
+        beat_data_reg  <= (i_cfg_probe && (in_idle || first_pl_reg)) ? first_beat_stamped : i_buf_rd_data;
         first_pl_reg   <= 1'b0;
         beat_last_reg  <= i_buf_tx_last;
         beat_valid_reg <= 1'b1;

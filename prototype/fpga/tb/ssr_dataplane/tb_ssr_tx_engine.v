@@ -40,6 +40,9 @@
  *   pay_accepted: drop "&& pay_budget"                         R2 fails
  *   ctrl_accepted branch: do not reset frag_idx_reg            R2 fails (indices run on)
  *   header: ack on payload frames too (drop "is_ctrl_reg ?")   R1 fails
+ *   pacing: load the period at the last beat, not at admission R8 fails (starts a frame
+ *                                                              plus a period apart)
+ *   probe: drop the ts_db / ts_issue writes                   R9 fails
  */
 
 module tb_ssr_tx_engine;
@@ -51,13 +54,16 @@ localparam integer NODE_ID   = 1;
 localparam integer NODE_CNT  = 3;
 localparam integer FRAGS_MAX = 4;
 localparam integer PAY_GAP   = 32;   // skew gap, once after the control frame
-localparam integer PACE_GAP  = 20;   // rate cap, after every fragment
+localparam integer PACE_GAP  = 20;   // idle cycles the rate cap leaves after a fragment
 localparam integer CLK_P     = 4;
 
 `include "ssr_packet.vh"
 
-// 4032 payload bytes is 63 beats; with the header beat a frame is 64 = one page.
+// 1984 payload bytes is 31 beats; with the header beat a frame is 32 = one page.
 localparam integer FRAG_BEATS = SSR_FRAG_BYTES / 64;
+// The rate cap is a period from one fragment's start to the next one's: the
+// frame's beats plus the idle gap.
+localparam integer PACE_PERIOD = FRAG_BEATS + 1 + PACE_GAP;
 
 // ---------------------------------------------------------------- clock / reset
 reg clk = 1'b0, rst = 1'b1;
@@ -70,6 +76,11 @@ reg [63:0]  round_id   = 64'd0;
 reg [31:0]  run_id     = 32'd7;
 reg [63:0]  ack        = 64'h0000_0000_0003_0207;   // node 0: 7, node 1: 2, node 2: 3
 reg         pay_open   = 1'b0;
+reg         probe_on   = 1'b0;
+reg  [47:0] ptp_tod    = 48'h0012_1234_5678;
+reg  [47:0] slot_tod   = 48'h0012_0000_1111;
+reg  [31:0] slot_db    = 32'h8000_0101;
+reg  [31:0] slot_issue = 32'h8000_0202;
 
 wire [DW-1:0] buf_data;
 wire          buf_valid;
@@ -96,8 +107,9 @@ ssr_tx_engine #(
 ) dut (
     .clk(clk), .rst(rst),
     .i_cfg_node_id(NODE_ID), .i_cfg_src_mac(48'h02_00_00_00_00_00),
-    .i_cfg_frags_per_round(FRAGS_MAX), .i_cfg_pay_gap(PAY_GAP), .i_cfg_pace_gap(PACE_GAP),
-    .i_cfg_probe(1'b0), .i_ptp_tod(48'd0), .o_tx_ctrl_tod(), .i_buf_tx_tod(48'd0),
+    .i_cfg_frags_per_round(FRAGS_MAX), .i_cfg_pay_gap(PAY_GAP), .i_cfg_pace_period(PACE_PERIOD),
+    .i_cfg_probe(probe_on), .i_ptp_tod(ptp_tod), .o_tx_ctrl_tod(), .i_buf_tx_tod(slot_tod),
+    .i_buf_tx_db(slot_db), .i_buf_tx_issue(slot_issue),
     .i_tx_start_pulse(start_pulse),
     .i_tx_round_id(round_id), .i_tx_run_id(run_id), .i_tx_pay_open(pay_open),
     .i_tx_ack(ack),
@@ -122,7 +134,7 @@ integer checks = 0, errors = 0;
 task check(input cond, input [8*96-1:0] msg);
 begin
     checks = checks + 1;
-    if (!cond) begin
+    if (cond !== 1'b1) begin
         errors = errors + 1;
         $display("  \033[31mFAIL\033[0m [%0t] %0s", $time, msg);
     end
@@ -178,6 +190,7 @@ reg [15:0] f_frag;
 reg [31:0] f_run;
 reg [63:0] f_round;
 integer    f_beats;
+reg [DW-1:0] first_pl;   // the most recent fragment's first payload beat
 
 always @(posedge clk) begin
     if (rst) begin in_frame <= 1'b0; end
@@ -201,6 +214,7 @@ always @(posedge clk) begin
         end else begin
             f_beats  <= f_beats + 1;
             in_frame <= !m_tlast;
+            if (f_beats == 1 && f_kind == SSR_KIND_PAYLOAD) first_pl <= m_tdata;
         end
         if (m_tlast) frames_seen <= frames_seen + 1;
     end
@@ -275,8 +289,9 @@ integer pace_n = 0;
 integer pace_at [0:7];
 always @(posedge clk) begin
     cyc = cyc + 1;
-    if (pace_arm && m_tvalid && m_tready && !in_frame
-        && m_tdata[SSR_OFF_KIND*8 +: 8] == SSR_KIND_PAYLOAD && pace_n < 8) begin
+    // Admissions, not wire starts: the period is enforced between admissions,
+    // and a MAC stall may hold one frame's start on the wire back.
+    if (pace_arm && dut.pay_accepted && pace_n < 8) begin
         pace_at[pace_n] = cyc;
         pace_n = pace_n + 1;
     end
@@ -297,7 +312,7 @@ end
 
 // A round's worth of frames: control, gap, n fragments paced.
 function integer round_cycles(input integer n);
-    round_cycles = PAY_GAP + n*(FRAG_BEATS + 1 + PACE_GAP) + 40;
+    round_cycles = PAY_GAP + n*PACE_PERIOD + 40;
 endfunction
 
 initial begin : main
@@ -444,7 +459,7 @@ initial begin : main
     settle(400);
 
     // ------------------------------------------------------------------ R8
-    banner("R8  the rate cap: consecutive fragments are P_PACE_GAP_CYCLES apart");
+    banner("R8  the rate cap: consecutive fragments START a pacing period apart");
     // This is what replaced TDMA. Without it the fragments go back to back at
     // whatever the transmit path can manage, and (N-1) senders can swamp one
     // receiver. A single transmitter cannot observe the incast it prevents, so
@@ -453,15 +468,58 @@ initial begin : main
     pace_arm  = 1'b1;
     pace_n    = 0;
     start_round(64'd111);
-    settle(PAY_GAP + 3*(FRAG_BEATS + PACE_GAP) + 60);
+    settle(PAY_GAP + 3*PACE_PERIOD + 60);
     end_round;
     pace_arm = 1'b0;
 
-    check(pace_n >= 2, "did not see two fragments start");
-    check((pace_at[1] - pace_at[0]) >= (FRAG_BEATS + PACE_GAP),
-          "fragments went out back to back - the rate cap is not being applied");
-    $display("     fragment starts at cycles %0d and %0d (delta %0d, need >= %0d)",
-             pace_at[0], pace_at[1], pace_at[1] - pace_at[0], FRAG_BEATS + PACE_GAP);
+    check(pace_n >= 3, "did not see three fragments start");
+    check((pace_at[1] - pace_at[0]) == PACE_PERIOD && (pace_at[2] - pace_at[1]) == PACE_PERIOD,
+          "fragments did not start exactly a pacing period apart");
+    $display("     fragment starts at cycles %0d, %0d, %0d (deltas %0d, %0d; period %0d)",
+             pace_at[0], pace_at[1], pace_at[2], pace_at[1] - pace_at[0], pace_at[2] - pace_at[1], PACE_PERIOD);
+    settle(4);
+
+    // With the MAC stalling inside a frame, the stall eats into the gap after
+    // it: the next start is still one period after this one's, or as soon as
+    // the frame is out when the stall is longer than the gap - never earlier.
+    banner("R8b the rate cap under back-pressure: never closer than a period");
+    settle(round_cycles(3));
+    post(3);
+    pace_arm = 1'b1;
+    pace_n   = 0;
+    start_round(64'd112);
+    fork
+        begin : stall
+            integer k;
+            for (k = 0; k < 3*PACE_PERIOD + PAY_GAP + 40; k = k + 1) begin
+                @(negedge clk); m_tready = (($random & 3) != 0);
+            end
+            m_tready = 1'b1;
+        end
+    join
+    settle(3*PACE_PERIOD + 200);
+    end_round;
+    pace_arm = 1'b0;
+    check(pace_n >= 3, "did not see three fragments start under back-pressure");
+    check((pace_at[1] - pace_at[0]) >= PACE_PERIOD && (pace_at[2] - pace_at[1]) >= PACE_PERIOD,
+          "two fragments started closer than a pacing period");
+    $display("     deltas %0d, %0d (period %0d)", pace_at[1] - pace_at[0], pace_at[2] - pace_at[1], PACE_PERIOD);
+    settle(round_cycles(1));
+
+    // ------------------------------------------------------------------ R9
+    banner("R9  CFG_PROBE: ts_db, ts_issue, ts_arrive, ts_tx in the first payload beat, 4 bytes each");
+    probe_on = 1'b1;
+    post(1);
+    start_round(64'd113);
+    settle(round_cycles(1));
+    end_round;
+    probe_on = 1'b0;
+    check(rd32(first_pl, SSR_PROBE_OFF_TS_DB)     == slot_db,    "ts_db is not the slot's");
+    check(rd32(first_pl, SSR_PROBE_OFF_TS_ISSUE)  == slot_issue, "ts_issue is not the slot's");
+    check(rd32(first_pl, SSR_PROBE_OFF_TS_ARRIVE) == {2'b10, slot_tod[29:0]}, "ts_arrive is not the slot's commit, as a stamp");
+    check(rd32(first_pl, SSR_PROBE_OFF_TS_TX)     == {2'b10, ptp_tod[29:0]},  "ts_tx is not the PHC at admission, as a stamp");
+    check(rd32(first_pl, 0) == 32'd0 && rd32(first_pl, SSR_PROBE_OFF_TS_MAC_RX) == 32'd0,
+          "the probe wrote outside the sender's stamps");
     settle(4);
 
     // ------------------------------------------------------------------ report

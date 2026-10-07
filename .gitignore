@@ -3,6 +3,8 @@
 # ==============================================================================
 prototype/fpga/build/
 prototype/fpga/build2/
+prototype/fpga/build3/
+prototype/fpga/build4/
 prototype/fpga/*.vcd
 
 # Icarus Verilog generated files
@@ -94,4 +96,8 @@ __pycache__/
 prototype/fpga/tb/ssr_dataplane/build/
 prototype/control/build/
 prototype/bench/build/
+prototype/bench/results/
 prototype/control/bin/
+prototype/swssr/bin/
+
+

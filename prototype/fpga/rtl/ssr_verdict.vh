@@ -48,20 +48,32 @@
 //                               proposal ring, delivered with the record it is
 //                               polling anyway, so the fast path reads no MMIO.
 //                               A free-running 32-bit count; compare modulo 2^32.
+//   ---------------- the latency probe (CFG_PROBE; 4-byte stamps as in
+//                    ssr_packet.vh: bit 31 written, bits 29..0 ns) ---------
+//       44     4  decide_ts     ssr_core committed this round
+//       48     4  landed_ts     the LAST payload page of this round landed in
+//                               this host's memory (its DMA completion); not
+//                               written when no peer page came
+//       52     4  last_frag_ts  the latest peer fragment of this round counted
+//                               (ssr_presence_tracker): its margin to the next
+//                               boundary is prop's
+//       56     4  last_ctrl_ts  the latest control frame of R+1 taken as a
+//                               witness for this round (ssr_core): its margin
+//                               to the control deadline is ctrl_prop's
 //   ---------------- reserved ----------------
-//       44    20  zero.
+//       60     4  zero.
 //
 // WHERE THE PAGES ARE
 //   Node k's region for round R is at
 //
 //     payload_base + ((R mod D_HOST) * N + k) << REGION_SHIFT
 //
-//   and page f of it is at + (f << 12). Every page carries the frame header it
+//   and page f of it is at + (f << 11). Every page carries the frame header it
 //   arrived with in its first 64 bytes and the payload from offset 64, so a
 //   page says which node, round and fragment it is. How many of them count is
 //   only in this record: pages past frag_count[k] may hold bytes that arrived
-//   but were not agreed on. D_HOST, N and REGION_SHIFT are ssr_dataplane parameters exposed
-//   through its CSRs.
+//   but were not agreed on. D_HOST and REGION_SHIFT are set at run time
+//   (CFG_PAY_GEOMETRY, docs/rev104.md section 2), N with the cluster.
 //
 // THREE FIELDS, THREE QUESTIONS
 //   frag_count  what the protocol decided: the prefix of each node's
@@ -93,10 +105,12 @@ localparam integer SSRV_OFF_NODE_COUNT  = 22;
 localparam integer SSRV_OFF_SELF_INDEX  = 23;
 localparam integer SSRV_OFF_FRAG_COUNTS = 24;   // 2 bytes per node, node k at +2k
 localparam integer SSRV_OFF_PROP_CONSUMER = 40;
-localparam integer SSRV_OFF_DECIDE_TS   = 44;   // 6 bytes {sec[15:0], ns[31:0]}: the PHC when
-                                                // ssr_core committed this round (latency probe)
-localparam integer SSRV_OFF_RESERVED    = 44;
-localparam integer SSRV_RESERVED_BYTES  = 20;
+localparam integer SSRV_OFF_DECIDE_TS    = 44;   // the probe stamps, 4 bytes each
+localparam integer SSRV_OFF_LANDED_TS    = 48;
+localparam integer SSRV_OFF_LAST_FRAG_TS = 52;
+localparam integer SSRV_OFF_LAST_CTRL_TS = 56;
+localparam integer SSRV_OFF_RESERVED     = 60;
+localparam integer SSRV_RESERVED_BYTES   = 4;
 
 localparam integer SSRV_RECORD_BYTES    = 64;   // one beat, one PCIe write
 

@@ -121,6 +121,11 @@ module ssr_core (
     output reg                              o_commit_valid,
     output reg [63:0]                       o_commit_round_id,
     output reg [7:0]                        o_commit_set,
+    // last_ctrl_ts for the verdict record: when the latest control frame that
+    // made a witness for the committed round was taken (4-byte stamp,
+    // ssr_packet.vh), 0 if only we were. Its margin to the control deadline is
+    // the margin ctrl_prop leaves (docs/rev104.md 4.4).
+    output reg [31:0]                       o_commit_last_ctrl_ts = 32'd0,
 
     output wire                             o_halt,
     output wire                             o_time_fault,
@@ -695,6 +700,10 @@ wire        rx_accept        = i_rx_valid && rx_node_in_range;
 
 // --------------------------------------------------------------- sequential
 
+// when PREVIOUS's latest witness came (for last_ctrl_ts)
+reg [29:0] previous_stage_last_ns_reg  = 30'd0;
+reg        previous_stage_last_any_reg = 1'b0;
+
 always @(posedge clk) begin
     o_commit_valid <= 1'b0;
 
@@ -705,6 +714,8 @@ always @(posedge clk) begin
     // wrong shifts the whole protocol by a round.
     if (rx_accept) begin
         previous_stage_witness_reg[rx_index] <= 1'b1;
+        previous_stage_last_ns_reg           <= i_ptp_tod_ns[29:0];
+        previous_stage_last_any_reg          <= 1'b1;
     end
 
     // ---- round boundary -------------------------------------------------
@@ -763,6 +774,7 @@ always @(posedge clk) begin
                 // Our vector about it is ssr_presence_tracker's, and goes out
                 // in our control frame this round without passing through here.
                 previous_stage_witness_reg    <= (8'd1 << SELF);
+                previous_stage_last_any_reg   <= 1'b0;
 
                 o_tx_round_id  <= round_id_reg;
                 o_tx_run_id    <= current_run_id_reg;
@@ -811,6 +823,7 @@ always @(posedge clk) begin
             o_commit_valid    <= 1'b1;
             o_commit_round_id <= previous_stage_round_id_reg;
             o_commit_set      <= eval_sound_set;
+            o_commit_last_ctrl_ts <= previous_stage_last_any_reg ? {2'b10, previous_stage_last_ns_reg} : 32'd0;
         end
     end
 

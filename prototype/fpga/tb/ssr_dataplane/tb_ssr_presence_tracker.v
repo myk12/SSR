@@ -36,7 +36,7 @@ integer checks = 0, errors = 0;
 task check(input cond, input [8*96-1:0] msg);
 begin
     checks = checks + 1;
-    if (!cond) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
+    if (cond !== 1'b1) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
 end
 endtask
 
@@ -52,6 +52,8 @@ wire        qb_hit;
 wire [7:0]  qb_present;
 wire [127:0] qb_frag;
 wire [31:0] late_count, err_count, err_miss_count;
+wire [31:0] qb_last;
+reg  [47:0] ptp_tod = 48'd0;
 
 ssr_presence_tracker #(
     .P_ROUND_DEPTH(DEPTH)
@@ -65,6 +67,7 @@ ssr_presence_tracker #(
     .i_err_valid(err_valid), .i_err_round_id(err_round), .i_err_node(err_node),
     .o_prev_ack(prev_ack),
     .i_qb_round_id(qb_round), .o_qb_hit(qb_hit), .o_qb_present(qb_present), .o_qb_frag_count(qb_frag),
+    .o_qb_last_frag_ts(qb_last), .i_ptp_tod(ptp_tod),
     .o_late_count(late_count), .o_err_count(err_count), .o_err_miss_count(err_miss_count)
 );
 
@@ -213,6 +216,22 @@ initial begin
     query(64'd14);
     check(cnt(2) == 1, "counted into round 14, which was still open on that edge");
     check(prev_ack == ack3(8'd0, 8'd0, 8'd1), "and the ack about 14 includes it");
+
+    $display("---- P8b last_frag_ts: when the round's latest counted peer fragment was counted");
+    open_round_t(64'd16);
+    query(64'd16);
+    check(qb_last == 32'd0, "no fragment of round 16 yet: 0");
+    ptp_tod = {16'd3, 32'd500_000};
+    fragment(1, 64'd16, 0);
+    ptp_tod = {16'd3, 32'd700_000};
+    fragment(2, 64'd16, 0);
+    ptp_tod = {16'd3, 32'd900_000};
+    fragment(2, 64'd16, 5);                          // out of order: not counted, not stamped
+    query(64'd16);
+    check(qb_last == {2'b10, 30'd700_000}, "the latest COUNTED fragment's time, written bit set");
+    open_round_t(64'd20);                            // reuses 16's slot
+    query(64'd20);
+    check(qb_last == 32'd0, "a reused slot starts unstamped");
 
     $display("---- P9  reset forgets every round");
     @(negedge clk); rst = 1; @(negedge clk); rst = 0;

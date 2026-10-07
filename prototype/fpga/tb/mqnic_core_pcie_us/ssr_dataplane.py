@@ -25,7 +25,7 @@ import ssr_packet
 # ----------------------------------------------------------
 
 SSR_RB_TYPE     = 0x53535201
-SSR_RB_VERSION  = 0x00000300
+SSR_RB_VERSION  = 0x00000400
 
 # identity and build geometry
 REG_TYPE        = 0x000
@@ -34,11 +34,12 @@ REG_NEXT_PTR    = 0x008
 REG_SCRATCH     = 0x00C
 REG_NODE        = 0x010   # [7:0] this node's id, [15:8] node count
 REG_ROUND_NS    = 0x014
-REG_GEOMETRY    = 0x018   # node_count | region_shift<<8 | pay_depth_log2<<16 | ver_depth_log2<<24
+REG_GEOMETRY    = 0x018   # node_count | region_shift<<8 | pay_depth_log2<<16 (configured) | ver_depth_log2<<24
 REG_PAGE_BYTES  = 0x01C
 REG_FAULT       = 0x020   # sticky: an internal contract broke (ssr_csr.v, FAULT BITS)
 REG_BUILD       = 0x024   # settle_ns | eval_settle_cycles<<8 | clk_mhz<<16 | line_rate_gbps<<24
-REG_LIMITS      = 0x028   # staging slots | region pages<<8 | proposal slots<<16
+REG_LIMITS      = 0x028   # staging slots [15:0] | proposal slots<<16 | max frags per round<<24
+REG_LIMITS2     = 0x02C   # max region shift | max payload depth log2<<8
 
 # the cluster and the round: written by the control plane before the first
 # activation, only while CORE_CONTROL.enable is 0; final numbers, nothing is
@@ -52,10 +53,11 @@ REG_CFG_ROUNDS_PER_SEC  = 0x054   # 1e9 / round_ns
 REG_CFG_TX_START_NS     = 0x058   # our control frame leaves here
 REG_CFG_CTRL_DEADLINE_NS = 0x05C  # peers' control frames in by; evaluate
 REG_CFG_PAY_CUTOFF_NS   = 0x060   # no fragment starts at or after
-REG_CFG_PACE_GAP        = 0x064   # [15:0] cycles between our fragments
+REG_CFG_PACE_PERIOD     = 0x064   # [15:0] cycles from one fragment's start to the next one's
 REG_CFG_PAY_GAP         = 0x068   # [15:0] cycles control frame -> first fragment
 REG_CFG_FRAGS_PER_ROUND = 0x06C   # [7:0]
 REG_CFG_PROBE           = 0x070   # bit 0: the latency probe into every fragment's payload
+REG_CFG_PAY_GEOMETRY    = 0x074   # [4:0] region shift, [12:8] payload depth log2; core and delivery off
 
 # latency probes (ssr_probe.v), read-only ToDs {sec16 in HI, ns32 in LO}
 REG_TX_CTRL_TOD_LO      = 0x540
@@ -396,8 +398,8 @@ class ProposalRing:
     # An entry has the same shape as the frame it becomes (ssr_packet.vh, "A
     # PROPOSAL ENTRY HAS THE SAME SHAPE AS A FRAME"): slot_len bytes, of which
     # the first OFF_PAYLOAD (64) are left empty for ssr_tx_engine's header and the
-    # rest carry one piece of at most FRAG_BYTES (4032). The host therefore
-    # cuts its byte stream at 4032, not at 4096; the 64 bytes are padding on
+    # rest carry one piece of at most FRAG_BYTES (1984). The host therefore
+    # cuts its byte stream at 1984, not at 2048; the 64 bytes are padding on
     # purpose, so that a proposal entry, a wire frame and a delivered page are
     # one layout.
     @staticmethod
@@ -544,7 +546,7 @@ class Delivery:
         g = self._geometry
         if g.page_bytes != ssr_packet.FRAME_BYTES:
             raise RuntimeError(f"PAGE_BYTES {g.page_bytes} does not match ssr_packet.FRAME_BYTES {ssr_packet.FRAME_BYTES}")
-        if g.node_count == 0 or g.region_shift < 12:
+        if g.node_count == 0 or g.region_shift < ssr_packet.PAGE_SHIFT:
             raise RuntimeError(f"implausible delivery geometry: {g}")
 
         self._pay_region = self.device.alloc_dma_region(g.payload_ring_bytes, fill=0x00)
@@ -935,8 +937,9 @@ class SSRDevice:
                            round_ns=int(await self._rb.read_dword(REG_ROUND_NS)))
 
     async def write_config(self, *, node_id, node_count, round_ns, tx_start_ns,
-                           ctrl_deadline_ns, pay_cutoff_ns, pace_gap, pay_gap,
-                           frags_per_round, quorum=None, src_mac=None, probe=False):
+                           ctrl_deadline_ns, pay_cutoff_ns, pace_period, pay_gap,
+                           frags_per_round, region_shift, pay_depth_log2,
+                           quorum=None, src_mac=None, probe=False):
         """The control plane's job (ssrd): the cluster and the round, as final
         numbers, into the 0x040 block. Only while CORE_CONTROL.enable is 0.
         The FPGA derives nothing; the caller (like ssrd) did the arithmetic."""
@@ -955,10 +958,14 @@ class SSRDevice:
         await wr(REG_CFG_TX_START_NS, tx_start_ns)
         await wr(REG_CFG_CTRL_DEADLINE_NS, ctrl_deadline_ns)
         await wr(REG_CFG_PAY_CUTOFF_NS, pay_cutoff_ns)
-        await wr(REG_CFG_PACE_GAP, pace_gap)
+        await wr(REG_CFG_PACE_PERIOD, pace_period)
         await wr(REG_CFG_PAY_GAP, pay_gap)
         await wr(REG_CFG_FRAGS_PER_ROUND, frags_per_round)
         await wr(REG_CFG_PROBE, 1 if probe else 0)
+        # the payload ring's geometry (docs/rev104.md 2): delivery is still off
+        assert (1 << (region_shift - ssr_packet.PAGE_SHIFT)) >= frags_per_round
+        await wr(REG_CFG_PAY_GEOMETRY, region_shift | (pay_depth_log2 << 8))
+        assert int(await self._rb.read_dword(REG_CFG_PAY_GEOMETRY)) == region_shift | (pay_depth_log2 << 8)
         assert int(await self._rb.read_dword(REG_CFG_NODE)) == (node_id | (node_count << 8))
         assert int(await self._rb.read_dword(REG_CFG_ROUND_NS)) == round_ns
 
