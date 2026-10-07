@@ -111,6 +111,7 @@ module ssr_verdict_dma_writer #
     input  wire                             i_commit_valid,
     input  wire [63:0]                      i_commit_round_id,
     input  wire [7:0]                       i_commit_set,
+    input  wire [31:0]                      i_commit_last_ctrl_ts,   // ssr_core's last_ctrl_ts, a stamp
     input  wire [31:0]                      i_run_id,
     // ssr_proposal_dma_reader's consumer index, sampled when the record is built.
     input  wire [31:0]                      i_prop_consumer,
@@ -128,6 +129,10 @@ module ssr_verdict_dma_writer #
     input  wire                             i_q_hit,
     input  wire [7:0]                       i_q_present,
     input  wire [8*16-1:0]                  i_q_frag_count,
+    input  wire [31:0]                      i_q_last_frag_ts,   // the tracker's last_frag_ts for it
+    // ssr_payload_dma_writer's landed_ts for the same round: complete when
+    // the fence is open, which is when it is read.
+    input  wire [31:0]                      i_q_landed_ts,
 
     /*
      * DMA write descriptor out, completion in.
@@ -182,9 +187,6 @@ function [15:0] be16(input [15:0] v); be16 = {v[7:0], v[15:8]}; endfunction
 function [31:0] be32(input [31:0] v);
     be32 = {v[7:0], v[15:8], v[23:16], v[31:24]};
 endfunction
-function [47:0] be48(input [47:0] v);
-    be48 = {v[7:0], v[15:8], v[23:16], v[31:24], v[39:32], v[47:40]};
-endfunction
 function [63:0] be64(input [63:0] v);
     be64 = {v[7:0], v[15:8], v[23:16], v[31:24],
             v[39:32], v[47:40], v[55:48], v[63:56]};
@@ -195,6 +197,7 @@ reg [63:0] q_round  [0:QUEUE_DEPTH-1];
 reg [7:0]  q_set    [0:QUEUE_DEPTH-1];
 reg [31:0] q_run    [0:QUEUE_DEPTH-1];
 reg [47:0] q_tod    [0:QUEUE_DEPTH-1];
+reg [31:0] q_ctrl   [0:QUEUE_DEPTH-1];
 reg [QW:0] q_wr_reg = 0, q_rd_reg = 0;      // one extra bit tells full from empty
 
 wire [QW:0] q_count = q_wr_reg - q_rd_reg;
@@ -208,6 +211,7 @@ wire [63:0] head_round = q_round[q_rd_reg[QW-1:0]];
 wire [7:0]  head_set   = q_set[q_rd_reg[QW-1:0]];
 wire [31:0] head_run   = q_run[q_rd_reg[QW-1:0]];
 wire [47:0] head_tod   = q_tod[q_rd_reg[QW-1:0]];
+wire [31:0] head_ctrl  = q_ctrl[q_rd_reg[QW-1:0]];
 
 // ---------------------------------------------------------------- the FSM
 localparam [1:0] S_IDLE  = 2'd0,   // nothing queued, or disabled
@@ -242,7 +246,10 @@ always @* begin
     record_next[SSRV_OFF_NODE_COUNT*8  +: 8]  = i_cfg_node_count;
     record_next[SSRV_OFF_SELF_INDEX*8  +: 8]  = i_cfg_node_id;
     record_next[SSRV_OFF_PROP_CONSUMER*8 +: 32] = be32(i_prop_consumer);
-    record_next[SSRV_OFF_DECIDE_TS*8   +: 48] = be48(head_tod);
+    record_next[SSRV_OFF_DECIDE_TS*8    +: 32] = be32({2'b10, head_tod[29:0]});
+    record_next[SSRV_OFF_LANDED_TS*8    +: 32] = be32(i_q_landed_ts);
+    record_next[SSRV_OFF_LAST_FRAG_TS*8 +: 32] = i_q_hit ? be32(i_q_last_frag_ts) : 32'd0;
+    record_next[SSRV_OFF_LAST_CTRL_TS*8 +: 32] = be32(head_ctrl);
     for (rk = 0; rk < SSRV_MAX_NODES; rk = rk + 1)
         record_next[(SSRV_OFF_FRAG_COUNTS + 2*rk)*8 +: 16] =
             i_q_hit ? be16(i_q_frag_count[rk*16 +: 16]) : 16'd0;
@@ -281,6 +288,7 @@ always @(posedge clk) begin
         q_set[q_wr_reg[QW-1:0]]   <= i_commit_set;
         q_run[q_wr_reg[QW-1:0]]   <= i_run_id;
         q_tod[q_wr_reg[QW-1:0]]   <= i_ptp_tod;
+        q_ctrl[q_wr_reg[QW-1:0]]  <= i_commit_last_ctrl_ts;
         q_wr_reg <= q_wr_reg + 1;
     end
     if (q_drop) overflow_count_reg <= overflow_count_reg + 32'd1;

@@ -1,6 +1,6 @@
 """SSR wire format - Python mirror of rtl/ssr_packet.vh.
 
-A FRAME IS A PAGE: 64 bytes of header and up to 4032 of payload, 4096 in all,
+A FRAME IS A PAGE: 64 bytes of header and up to 1984 of payload, 2048 in all,
 so that a fragment lands in exactly one host page with its header on top.
 
     offset  size  field
@@ -15,7 +15,7 @@ so that a fragment lands in exactly one host page with its header on top.
         16     4  run_id       fences configurations; a mismatch is dropped
         20     8  round_id     the round this frame belongs to
         28     2  length       THIS frame's payload bytes. Zero on a control
-                               frame, 1..4032 on a fragment.
+                               frame, 1..1984 on a fragment.
         30     1  kind         1 = CTRL (one per node per round, first),
                                2 = PAYLOAD (a fragment)
         31     1  flags        reserved, no bits defined
@@ -28,7 +28,7 @@ so that a fragment lands in exactly one host page with its header on top.
     ---------------- reserved ----------------
         44    20  zero. Padding that pushes the payload to a beat boundary.
     ---------------- payload ----------------
-        64     N  up to FRAG_BYTES (4032)
+        64     N  up to FRAG_BYTES (1984)
 
 Multi-byte fields are network byte order.
 
@@ -60,10 +60,16 @@ OFF_ACK = 36            # 8 single bytes, node k at OFF_ACK + k
 ACK_BYTES = 8
 OFF_RESERVED = 44
 # The latency probe, in the FIRST PAYLOAD BEAT when CFG_PROBE is set: offsets
-# from the payload's start, 6 bytes {sec16, ns32} each (ssr_packet.vh).
-PROBE_OFF_TS_ARRIVE = 32
-PROBE_OFF_TS_TX = 38
-PROBE_OFF_TS_RX = 44
+# from the payload's start, 4 bytes each, big-endian, bit 31 = written and
+# bits 29..0 the PHC's ns within its second (ssr_packet.vh). The sender writes
+# db / issue / arrive / tx, the receiver mac_rx / rx on the way to the page.
+PROBE_OFF_TS_DB = 32
+PROBE_OFF_TS_ISSUE = 36
+PROBE_OFF_TS_ARRIVE = 40
+PROBE_OFF_TS_TX = 44
+PROBE_OFF_TS_MAC_RX = 48
+PROBE_OFF_TS_RX = 52
+PROBE_TS_BYTES = 4
 OFF_PAYLOAD = 64
 
 KIND_CTRL = 1
@@ -78,10 +84,11 @@ HEADER_USED_BYTES = ETH_HEADER_BYTES + CONSENSUS_HEADER_BYTES   # 44 carry field
 HEADER_BEAT_BYTES = 64
 HEADER_BYTES = HEADER_BEAT_BYTES
 
-FRAME_BYTES = 4096                      # one page
-FRAG_BYTES = FRAME_BYTES - OFF_PAYLOAD  # 4032 of payload
-MAX_FRAGS = 64                          # the format's ceiling; the cluster's
-                                        # P_FRAGS_PER_ROUND is the real bound
+FRAME_BYTES = 2048                      # one page
+PAGE_SHIFT = 11
+FRAG_BYTES = FRAME_BYTES - OFF_PAYLOAD  # 1984 of payload
+MAX_FRAGS = 128                         # the format's ceiling; the cluster's
+                                        # frags_per_round is the real bound
 
 # Ethernet pads to 60 bytes before the FCS.
 MIN_FRAME_BYTES = 60
@@ -183,3 +190,16 @@ def decode(frame: bytes) -> SSRFrame:
                     eth_type=eth_type, node_id=node_id, run_id=run_id,
                     round_id=round_id, kind=kind, frag_idx=frag_idx, ack=ack,
                     payload=bytes(frame[OFF_PAYLOAD:OFF_PAYLOAD + length]))
+
+
+def ts_ns(raw: bytes, off: int):
+    """A 4-byte probe stamp at off: its ns within the second, or None if it
+    was never written (bit 31 clear)."""
+    v = int.from_bytes(raw[off:off + 4], "big")
+    return (v & 0x3FFF_FFFF) if v >> 31 else None
+
+
+def ts_diff(a: int, b: int) -> int:
+    """a - b for two stamps of the same clock, ns within a second each: the
+    difference taken across a second boundary, signed, within +-0.5 s."""
+    return (a - b + 500_000_000) % 1_000_000_000 - 500_000_000

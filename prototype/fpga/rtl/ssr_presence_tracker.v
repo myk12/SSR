@@ -121,6 +121,11 @@ module ssr_presence_tracker #
     output wire                     o_qb_hit,
     output wire [7:0]               o_qb_present,      // no DMA error for (round, k)
     output wire [8*16-1:0]          o_qb_frag_count,   // node k at [16k +: 16]
+    // last_frag_ts: when the latest peer fragment of the queried round was
+    // counted (4-byte stamp, ssr_packet.vh), 0 if none was. Its margin to the
+    // next boundary is the margin prop leaves (docs/rev104.md 4.4).
+    output wire [31:0]              o_qb_last_frag_ts,
+    input  wire [47:0]              i_ptp_tod,
 
     output wire [31:0]              o_late_count,      // fragments for a round not open
     output wire [31:0]              o_err_count,       // present bits withdrawn by a DMA error
@@ -207,10 +212,22 @@ reg [31:0] err_miss_count_reg = 32'd0;
 // test already refuses - could never survive into the new one anyway. The
 // open round moves at the same edge, so a fragment landing on the boundary
 // cycle is counted into the round it belongs to, which is still the open one.
+// when each round's latest peer fragment was counted
+reg [29:0] slot_last_ns  [0:DEPTH-1];
+reg        slot_last_any [0:DEPTH-1];
+integer li;
+initial for (li = 0; li < DEPTH; li = li + 1) begin
+    slot_last_ns[li]  = 30'd0;
+    slot_last_any[li] = 1'b0;
+end
+
 integer k;
 always @(posedge clk) begin
-    if (pl_count)
+    if (pl_count) begin
         count[open_slot*8 + pl_node_reg[2:0]] <= pl_have + 8'd1;
+        slot_last_ns[open_slot]  <= i_ptp_tod[29:0];
+        slot_last_any[open_slot] <= 1'b1;
+    end
     if (self_count)
         count[open_slot*8 + SELF] <= count[open_slot*8 + SELF] + 8'd1;
     late_count_reg <= late_count_reg + {31'd0, pl_late} + {31'd0, self_late};
@@ -227,6 +244,7 @@ always @(posedge clk) begin
         open_round_reg       <= i_open_round_id;
         slot_valid[new_slot] <= 1'b1;
         slot_round[new_slot] <= i_open_round_id;
+        slot_last_any[new_slot] <= 1'b0;
         for (k = 0; k < 8; k = k + 1) begin
             failed[new_slot*8+k] <= 1'b0;
             count[new_slot*8+k]  <= 8'd0;
@@ -273,6 +291,8 @@ generate
             qb_hit ? {8'd0, count[qb_slot*8 + gn]} : 16'd0;
     end
 endgenerate
+
+assign o_qb_last_frag_ts = (qb_hit && slot_last_any[qb_slot]) ? {2'b10, slot_last_ns[qb_slot]} : 32'd0;
 
 assign o_late_count     = late_count_reg;
 assign o_err_count      = err_count_reg;

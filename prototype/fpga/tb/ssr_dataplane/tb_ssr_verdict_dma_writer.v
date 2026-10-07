@@ -58,7 +58,7 @@ integer checks = 0, errors = 0;
 task check(input cond, input [8*96-1:0] msg);
 begin
     checks = checks + 1;
-    if (!cond) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
+    if (cond !== 1'b1) begin errors = errors + 1; $display("  FAIL [%0t] %0s", $time, msg); end
 end
 endtask
 
@@ -96,6 +96,12 @@ wire [SEG_COUNT-1:0]        rd_resp_valid;
 reg  [SEG_COUNT-1:0]        rd_resp_ready = {SEG_COUNT{1'b1}};
 
 wire [63:0] seq;
+// the four probe stamps: the PHC at the commit, and what the core, the
+// tracker and the payload writer report for the round
+reg  [47:0] ptp_tod    = {16'd9, 32'd123_456_789};
+reg  [31:0] last_ctrl  = 32'h8000_0303;
+reg  [31:0] last_frag  = 32'h8000_0202;
+reg  [31:0] landed     = 32'h8000_0101;
 wire [31:0] record_count, err_count, overflow_count, stale_count;
 
 ssr_verdict_dma_writer #(
@@ -107,10 +113,12 @@ ssr_verdict_dma_writer #(
 ) dut (
     .clk(clk), .rst(rst),
     .i_enable(enable), .i_ring_base(BASE),
-    .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_ptp_tod(48'd0),
+    .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_ptp_tod(ptp_tod),
     .i_commit_valid(commit_valid), .i_commit_round_id(commit_round), .i_commit_set(commit_set), .i_run_id(run_id), .i_prop_consumer(prop_consumer),
+    .i_commit_last_ctrl_ts(last_ctrl),
     .i_unit_idle(unit_idle),
     .o_q_round_id(q_round), .i_q_hit(q_hit), .i_q_present(q_present), .i_q_frag_count(q_frag),
+    .i_q_last_frag_ts(last_frag), .i_q_landed_ts(landed),
     .m_axis_dma_write_desc_dma_addr(desc_addr), .m_axis_dma_write_desc_ram_sel(desc_ram_sel),
     .m_axis_dma_write_desc_ram_addr(desc_ram_addr), .m_axis_dma_write_desc_len(desc_len),
     .m_axis_dma_write_desc_tag(desc_tag), .m_axis_dma_write_desc_valid(desc_valid),
@@ -232,6 +240,10 @@ begin
               "record: a frag_count entry");
     check(got_record[SSRV_OFF_PROP_CONSUMER*8 +: 32] == {prop_consumer[7:0], prop_consumer[15:8], prop_consumer[23:16], prop_consumer[31:24]},
           "record: proposal_consumer, big-endian");
+    check(got_record[SSRV_OFF_DECIDE_TS*8    +: 32] == be32({2'b10, ptp_tod[29:0]}), "record: decide_ts, the PHC at the commit, as a stamp");
+    check(got_record[SSRV_OFF_LANDED_TS*8    +: 32] == be32(landed),    "record: landed_ts, the payload writer's");
+    check(got_record[SSRV_OFF_LAST_FRAG_TS*8 +: 32] == (q_hit ? be32(last_frag) : 32'd0), "record: last_frag_ts, the tracker's (0 when it misses)");
+    check(got_record[SSRV_OFF_LAST_CTRL_TS*8 +: 32] == be32(last_ctrl), "record: last_ctrl_ts, the core's at the commit");
     check(got_record[SSRV_OFF_RESERVED*8 +: SSRV_RESERVED_BYTES*8] == 0, "record: reserved bytes are zero");
 end
 endtask

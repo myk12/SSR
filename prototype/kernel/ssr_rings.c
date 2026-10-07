@@ -2,7 +2,7 @@
 /*
  * ssr_rings.c - the three rings in host memory, and pointing the NIC at them.
  *
- *   proposal ring   host -> NIC   2^prop_depth_log2 entries of 4 KiB
+ *   proposal ring   host -> NIC   2^prop_depth_log2 entries of 2 KiB (256 allocated)
  *   payload ring    NIC -> host   2^pay_depth_log2 rounds x N nodes x 2^region_shift
  *   verdict ring    NIC -> host   2^ver_depth_log2 records of 64 B
  *
@@ -154,8 +154,14 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 	struct ssr_info *inf = &ssr->info;
 	bool small;
 
-	inf->prop_ring_bytes = (u64)inf->page_bytes << inf->prop_depth_log2;
-	inf->pay_ring_bytes = ((u64)inf->node_count << inf->region_shift) << inf->pay_depth_log2;
+	/* Both at their largest, once: CONFIGURE only cuts them (docs/rev104.md 2). */
+	inf->prop_ring_bytes = (u64)inf->page_bytes << inf->prop_depth_log2_max;
+	inf->pay_ring_bytes = (u64)ssr_pay_ring_mib << 20;
+	if ((((u64)inf->node_count << inf->region_shift) << inf->pay_depth_log2) > inf->pay_ring_bytes) {
+		dev_err(ssr->dev, "the bitstream's reset geometry (2^%u regions x %u x 2^%u) exceeds pay_ring_mib %u\n",
+			inf->region_shift, inf->node_count, inf->pay_depth_log2, ssr_pay_ring_mib);
+		return -EINVAL;
+	}
 	inf->ver_ring_bytes = (u64)SSR_VERDICT_RECORD_BYTES << inf->ver_depth_log2;
 
 	ssr->prop_page = ssr_ring_pages(ssr, inf->prop_ring_bytes, &small);

@@ -4,7 +4,7 @@
 
 #define SSR_APP_ID 0x53535201
 #define SSR_RB_TYPE 0x53535201
-#define SSR_RB_VERSION 0x00000300
+#define SSR_RB_VERSION 0x00000400   /* rev104: 2 KiB pages, run-time ring geometry (rtl/ssr_csr.v) */
 
 #define SSR_AUXILIARY_NAME "mqnic.app_53535201"
 
@@ -27,6 +27,7 @@
 #define SSR_REG_FAULT           0x020   /* sticky since reset, see SSR_FAULT_* */
 #define SSR_REG_BUILD           0x024   /* see SSR_BUILD_* */
 #define SSR_REG_LIMITS          0x028   /* see SSR_LIMITS_* */
+#define SSR_REG_LIMITS2         0x02c   /* see SSR_LIMITS2_* */
 
 /* What the control plane's derivation of the round needs from the bitstream. */
 #define SSR_BUILD_SETTLE_NS(b)        ((b) & 0xff)          /* the tracker's settle after the last arrival */
@@ -34,9 +35,11 @@
 #define SSR_BUILD_CLK_MHZ(b)          (((b) >> 16) & 0xff)
 #define SSR_BUILD_LINE_RATE_GBPS(b)   (((b) >> 24) & 0xff)
 /* What the configuration must stay within. */
-#define SSR_LIMITS_STAGE_SLOTS(l)     ((l) & 0xff)          /* (N-1) * frags_per_round must fit */
-#define SSR_LIMITS_REGION_PAGES(l)    (((l) >> 8) & 0xff)   /* the ceiling on CFG_FRAGS_PER_ROUND */
+#define SSR_LIMITS_STAGE_SLOTS(l)     ((l) & 0xffff)        /* (N-1) * frags_per_round must fit */
 #define SSR_LIMITS_PROP_SLOTS(l)      (((l) >> 16) & 0xff)
+#define SSR_LIMITS_MAX_FRAGS(l)       (((l) >> 24) & 0xff)  /* the ceiling on CFG_FRAGS_PER_ROUND */
+#define SSR_LIMITS2_REGION_SHIFT_MAX(l)  ((l) & 0xff)       /* the largest region CFG_PAY_GEOMETRY may name */
+#define SSR_LIMITS2_PAY_DEPTH_MAX(l)     (((l) >> 8) & 0xff)  /* the deepest payload ring, log2 rounds */
 
 /*
  * The cluster and the round (rtl/ssr_csr.v, 0x040). The FPGA derives nothing:
@@ -53,10 +56,12 @@
 #define SSR_REG_CFG_TX_START_NS     0x058   /* our control frame leaves here */
 #define SSR_REG_CFG_CTRL_DEADLINE_NS 0x05c  /* peers' control frames in by; R is decided here in R+1 */
 #define SSR_REG_CFG_PAY_CUTOFF_NS   0x060   /* no fragment starts at or after */
-#define SSR_REG_CFG_PACE_GAP        0x064   /* [15:0] cycles between our fragments (the rate cap) */
+#define SSR_REG_CFG_PACE_PERIOD     0x064   /* [15:0] cycles from one fragment's start to the next (the rate cap) */
 #define SSR_REG_CFG_PAY_GAP         0x068   /* [15:0] cycles from our control frame to our first fragment */
-#define SSR_REG_CFG_FRAGS_PER_ROUND 0x06c   /* [7:0] <= SSR_LIMITS_REGION_PAGES */
+#define SSR_REG_CFG_FRAGS_PER_ROUND 0x06c   /* [7:0] <= the region's pages */
 #define SSR_REG_CFG_PROBE           0x070   /* bit 0: stamp the latency probe into every fragment */
+#define SSR_REG_CFG_PAY_GEOMETRY    0x074   /* [4:0] region shift, [12:8] payload ring depth log2; written
+                                             * only while the core and payload delivery are off */
 
 #define SSR_NODE_ID(n)          ((n) & 0xff)
 #define SSR_NODE_COUNT(n)       (((n) >> 8) & 0xff)
@@ -105,7 +110,7 @@
  * (base, depth, PROP_CONTROL.enable). To propose: write entries at the producer
  * index, then write the new producer index to PROP_PRODUCER - one posted MMIO
  * write, the doorbell. Indices are free-running u32 counts of entries; entry i
- * lives at base + ((i mod depth) << 12).
+ * lives at base + ((i mod depth) << 11).
  *
  * Flow control: an entry below PROP_CONSUMER is whole on the NIC and may be
  * overwritten; post only while producer - consumer < depth. PROP_CONSUMER is also
@@ -115,7 +120,7 @@
  * AN ENTRY HAS THE SAME SHAPE AS A FRAME (rtl/ssr_packet.vh): bytes 0..63 are
  * left empty - ssr_tx_engine writes the frame header there - and the payload
  * piece, at most SSR_PROPOSAL_PIECE_BYTES, starts at SSR_PROPOSAL_PAYLOAD_OFF.
- * Cut the application's byte stream at 4032, not 4096; one entry becomes one
+ * Cut the application's byte stream at 1984, not 2048; one entry becomes one
  * fragment, one wire frame, one page at the peers.
  *
  * A failed read sets PROP_STATUS.error and PROP_CONSUMER stops on the failed entry;
@@ -124,9 +129,9 @@
  * jumps to PRODUCER). Both are carried out once no read is in flight: wait
  * for PROP_STATUS.pending to clear before posting again.
  */
-#define SSR_PROPOSAL_ENTRY_BYTES        4096    /* one slot, one frame, one page */
+#define SSR_PROPOSAL_ENTRY_BYTES        2048    /* one slot, one frame, one page */
 #define SSR_PROPOSAL_PAYLOAD_OFF        64      /* the header row belongs to the FPGA */
-#define SSR_PROPOSAL_PIECE_BYTES        (SSR_PROPOSAL_ENTRY_BYTES - SSR_PROPOSAL_PAYLOAD_OFF)   /* 4032 */
+#define SSR_PROPOSAL_PIECE_BYTES        (SSR_PROPOSAL_ENTRY_BYTES - SSR_PROPOSAL_PAYLOAD_OFF)   /* 1984 */
 
 #define SSR_REG_PROP_CONTROL    0x200
 #define SSR_REG_PROP_STATUS     0x204
@@ -242,25 +247,36 @@
 /*
  * Where the pages are (rtl/ssr_verdict.vh):
  *   region(R, k) = payload_base + (((R mod 2^pay_depth_log2) * N + k) << region_shift)
- *   page(R, k, f) = region(R, k) + (f << 12)
- * Every page carries the frame header it arrived with in its first 64 bytes.
+ *   page(R, k, f) = region(R, k) + (f << 11)
+ * region_shift and pay_depth_log2 are set at CONFIGURE (CFG_PAY_GEOMETRY) and
+ * read back from GEOMETRY. Every page carries the frame header it arrived with
+ * in its first 64 bytes.
  */
-#define SSR_PAGE_SHIFT              12
+#define SSR_PAGE_SHIFT              11
 #define SSR_PAGE_PAYLOAD_OFFSET     64
 
 /*
- * The latency probe (rtl/ssr_packet.vh, THE LATENCY PROBE). With CFG_PROBE set
- * the dataplane writes three PHC times into the first payload beat of every
- * fragment, at these offsets from the payload's start (page + 64), each 6
- * bytes big-endian {sec[15:0], ns[31:0]}. Bytes 0..31 of that beat are the
- * application's (bench/ssr_bench.c: an id and its own timestamps).
- *   ts_arrive  the proposal slot's DMA read finished
- *   ts_tx      ssr_tx_engine composed the header
- *   ts_rx      the receiver's ladder saw it (written into the page)
+ * The latency probe (rtl/ssr_packet.vh, THE LATENCY PROBE; docs/rev104.md 4).
+ * With CFG_PROBE set the dataplane writes PHC times into the first payload
+ * beat of every fragment, at these offsets from the payload's start (page +
+ * 64). Each stamp is 4 bytes big-endian: bit 31 set (written), bits 29..0 the
+ * PHC's ns within its second; the reader recovers the second from its own
+ * clock. Bytes 0..31 of that beat are the application's (bench/ssr_bench.c).
+ *   ts_db      the doorbell that made the entry pending reached the NIC
+ *   ts_issue   the entry's DMA read was issued
+ *   ts_arrive  the proposal slot committed (its DMA read finished)
+ *   ts_tx      ssr_tx_engine admitted the fragment
+ *   ts_mac_rx  the receiver's MAC took it (written into the page)
+ *   ts_rx      the receiver's rx engine took its header (written into the page)
  */
-#define SSR_PROBE_OFF_TS_ARRIVE     32
-#define SSR_PROBE_OFF_TS_TX         38
-#define SSR_PROBE_OFF_TS_RX         44
+#define SSR_PROBE_OFF_TS_DB         32
+#define SSR_PROBE_OFF_TS_ISSUE      36
+#define SSR_PROBE_OFF_TS_ARRIVE     40
+#define SSR_PROBE_OFF_TS_TX         44
+#define SSR_PROBE_OFF_TS_MAC_RX     48
+#define SSR_PROBE_OFF_TS_RX         52
+#define SSR_PROBE_TS_WRITTEN        0x80000000u
+#define SSR_PROBE_TS_NS_MASK        0x3fffffffu
 
 /* The verdict record, 64 bytes, all multi-byte fields big-endian. */
 #define SSR_VERDICT_RECORD_BYTES    64
@@ -274,7 +290,10 @@
 #define SSR_VERDICT_OFF_FRAG_COUNTS 24    /* u16[8]: the committed prefix - read pages 0..n-1 of node k
                                            where present_set[k] */
 #define SSR_VERDICT_OFF_PROP_CONSUMER 40  /* u32: the proposal ring's CONSUMER when written */
-#define SSR_VERDICT_OFF_DECIDE_TS   44    /* 6 bytes {sec16, ns32}: when the core committed this round */
+#define SSR_VERDICT_OFF_DECIDE_TS    44   /* the probe stamps, 4 bytes each as above: the core committed */
+#define SSR_VERDICT_OFF_LANDED_TS    48   /* the round's last payload page landed here */
+#define SSR_VERDICT_OFF_LAST_FRAG_TS 52   /* its latest peer fragment was counted (prop's margin) */
+#define SSR_VERDICT_OFF_LAST_CTRL_TS 56   /* its latest witness was taken (ctrl_prop's margin) */
 #define SSR_VERDICT_MAX_NODES       8
 
 #endif /* SSR_REGS_H */

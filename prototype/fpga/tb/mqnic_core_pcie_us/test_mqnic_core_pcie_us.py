@@ -792,12 +792,15 @@ class SSRBench:
         tb.log.info("Init SSR driver")
         await self.dev.probe(tb.driver)
         # What ssrd does: the cluster and the round into the 0x040 block. The
-        # numbers are the AU200 build's own (docs/count_ack.md section 5), so
-        # the block is exercised over PCIe without changing what the tests see.
+        # numbers are the AU200 build's reset values for 2 KiB frames at 4000
+        # ns (prop 250 in the model: cutoff 4000 - 166 - 250 - 50 - 32, a
+        # fragment every 85 cycles), and the payload ring cut for 5 fragments:
+        # 8 pages a region (shift 14), 64 rounds - a geometry other than the
+        # reset one, so CFG_PAY_GEOMETRY is exercised.
         await self.dev.write_config(node_id=SSR_NODE_ID, node_count=3, round_ns=SSR_ROUND_NS,
                                     tx_start_ns=ssr_sim.TX_START_NS, ctrl_deadline_ns=SSR_CTRL_WINDOW_NS,
-                                    pay_cutoff_ns=3341, pace_gap=82, pay_gap=32, frags_per_round=5,
-                                    probe=probe)
+                                    pay_cutoff_ns=3502, pace_period=85, pay_gap=32, frags_per_round=5,
+                                    region_shift=14, pay_depth_log2=6, probe=probe)
         ident = await self.dev.read_identity()
         tb.log.info("SSR identity: %s", ident)
         assert ident.node_id == SSR_NODE_ID and ident.node_count == 3 and ident.round_ns == SSR_ROUND_NS
@@ -1228,55 +1231,67 @@ async def run_test_ssr_halt_recover(dut):
     await b.finish()
 
 
-def _tod48(b: bytes) -> int:
-    """{sec[15:0], ns[31:0]} big-endian, as ns."""
-    return int.from_bytes(b[:2], "big") * 1_000_000_000 + int.from_bytes(b[2:6], "big")
-
-
 @cocotb.test()
 async def run_test_ssr_probe(dut):
     """CFG_PROBE: the dataplane stamps its PHC times into the first payload
-    beat of every fragment (ssr_packet.vh, THE LATENCY PROBE). Ours leave with
-    ts_arrive / ts_tx and a zero ts_rx; a peer's page carries ts_rx with the
-    rest of the beat untouched; the stamps are ordered and plausible; the
-    record's decide_ts follows."""
+    beat of every fragment (ssr_packet.vh, THE LATENCY PROBE; 4-byte stamps,
+    docs/rev104.md 4). Ours leave with ts_db / ts_issue / ts_arrive / ts_tx and
+    the receiver's two left as written; a peer's page carries ts_mac_rx and
+    ts_rx with the rest of the beat untouched; the record carries decide_ts,
+    landed_ts, last_frag_ts and last_ctrl_ts; all are ordered and plausible."""
     b = await SSRBench(dut).bringup(probe=True)
     dev, tb = b.dev, b.tb
-    A, X, R = ssr_packet.PROBE_OFF_TS_ARRIVE, ssr_packet.PROBE_OFF_TS_TX, ssr_packet.PROBE_OFF_TS_RX
+    P = ssr_packet
+    S0, S1 = P.PROBE_OFF_TS_DB, P.PROBE_OFF_TS_MAC_RX          # the sender's stamps: 32..47
+    R0, R1 = P.PROBE_OFF_TS_MAC_RX, P.PROBE_OFF_TS_RX + 4      # the receiver's: 48..55
+    ts, diff = P.ts_ns, P.ts_diff
 
     def outside(p: bytes) -> bytes:
-        return p[:A] + p[R + 6:]
+        return p[:S0] + p[R1:]
 
-    # A peer's pages: only ts_rx differs from what it sent, and it is set.
+    # A peer's pages: only the receiver's stamps differ from what it sent.
     delivered = await b.next_record()
+    rx = []
     for node in SSR_PEERS:
         stream = ssr_peer_stream(node, 0)
         for i, page in enumerate(delivered.pages[node]):
-            sent = stream[i * ssr_packet.FRAG_BYTES:(i + 1) * ssr_packet.FRAG_BYTES]
+            sent = stream[i * P.FRAG_BYTES:(i + 1) * P.FRAG_BYTES]
             assert outside(page) == outside(sent), f"node {node} frag {i}: bytes outside the stamps changed"
-            assert page[A:R] == sent[A:R], f"node {node} frag {i}: the receiver touched ts_arrive/ts_tx"
-            assert _tod48(page[R:]) != 0, f"node {node} frag {i}: no ts_rx in the page"
-    assert delivered.record.decide_ts != 0, "the record carries decide_ts"
-    rx_last = max(_tod48(page[R:]) for node in SSR_PEERS for page in delivered.pages[node])
-    assert 0 < delivered.record.decide_ts - rx_last < 3 * SSR_ROUND_NS, \
-        f"decide_ts {delivered.record.decide_ts} vs the last ts_rx {rx_last}: the round is decided one round later"
+            assert page[S0:S1] == sent[S0:S1], f"node {node} frag {i}: the receiver touched the sender's stamps"
+            mac, r = ts(page, P.PROBE_OFF_TS_MAC_RX), ts(page, P.PROBE_OFF_TS_RX)
+            assert mac is not None and r is not None, f"node {node} frag {i}: no ts_mac_rx / ts_rx in the page"
+            assert 0 <= diff(r, mac) < 2000, f"node {node} frag {i}: ts_rx - ts_mac_rx = {diff(r, mac)} ns"
+            rx.append(r)
+    rec = delivered.record
+    assert None not in (rec.decide_ts, rec.landed_ts, rec.last_frag_ts, rec.last_ctrl_ts), f"record stamps: {rec}"
+    rx_last = max(rx, key=lambda v: diff(v, rx[0]))
+    tb.log.info("probe record: last ts_rx %d, last_frag %d, landed %d, last_ctrl %d, decide %d",
+                rx_last, rec.last_frag_ts, rec.landed_ts, rec.last_ctrl_ts, rec.decide_ts)
+    assert 0 < diff(rec.decide_ts, rx_last) < 3 * SSR_ROUND_NS, \
+        f"decide_ts {rec.decide_ts} vs the last ts_rx {rx_last}: the round is decided one round later"
+    assert 0 <= diff(rec.last_frag_ts, rx_last) < SSR_ROUND_NS, "last_frag_ts: the last fragment counted after it reached the engine"
+    assert diff(rec.landed_ts, rec.last_frag_ts) >= 0, "landed_ts: the last page lands after it was counted"
+    assert 0 <= diff(rec.decide_ts, rec.last_ctrl_ts) < SSR_ROUND_NS, "last_ctrl_ts: the last witness before the decision"
 
-    # Our fragment on the wire: the two sender stamps, the rest as we wrote it
-    # (ts_rx included: the sender does not zero it, the application does).
+    # Our fragment on the wire: the four sender stamps, the rest as we wrote it
+    # (the receiver's stamps included: the sender leaves them alone).
     await b.quiet()
-    piece = bytes((0xC0 + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES))
-    piece = piece[:R] + bytes(6) + piece[R + 6:]
+    piece = bytes((0xC0 + j) & 0xFF for j in range(P.FRAG_BYTES))
+    piece = piece[:R0] + bytes(R1 - R0) + piece[R1:]
     await dev.proposal.propose([piece])
     (rid, idx, payload), = await b.collect_fragments(1)
     assert outside(payload) == outside(piece), "bytes outside the stamps changed on the way out"
-    assert payload[R:R + 6] == bytes(6), "the sender leaves ts_rx as the application wrote it"
-    arrive, tx = _tod48(payload[A:]), _tod48(payload[X:])
+    assert payload[R0:R1] == bytes(R1 - R0), "the sender leaves the receiver's stamps as the application wrote them"
+    db, issue, arrive, tx = (ts(payload, o) for o in (P.PROBE_OFF_TS_DB, P.PROBE_OFF_TS_ISSUE,
+                                                     P.PROBE_OFF_TS_ARRIVE, P.PROBE_OFF_TS_TX))
+    assert None not in (db, issue, arrive, tx), f"sender stamps: {db} {issue} {arrive} {tx}"
     # The PHC is not the simulator's clock (it started later), so the stamps
     # are placed against the PHC times already seen: the peers' ts_rx of the
     # record above came one to two rounds before the piece was posted.
-    tb.log.info("probe: last ts_rx %d ns, ts_arrive %d ns, ts_tx %d ns", rx_last, arrive, tx)
-    assert 0 < tx - arrive < SSR_ROUND_NS, f"ts_tx - ts_arrive = {tx - arrive} ns: the slot waits at most for its round"
-    assert rx_last < arrive < rx_last + 6 * SSR_ROUND_NS, "ts_arrive is not within a few rounds of the stamps before it"
+    tb.log.info("probe: ts_db %d, ts_issue %d, ts_arrive %d, ts_tx %d (last ts_rx %d)", db, issue, arrive, tx, rx_last)
+    assert 0 <= diff(issue, db) and 0 < diff(arrive, issue) and 0 < diff(tx, arrive) < SSR_ROUND_NS, \
+        "ts_db <= ts_issue < ts_arrive < ts_tx, and the slot waits at most a round for its window"
+    assert 0 < diff(db, rx_last) < 6 * SSR_ROUND_NS, "ts_db is not within a few rounds of the stamps before it"
     await b.finish()
 
 

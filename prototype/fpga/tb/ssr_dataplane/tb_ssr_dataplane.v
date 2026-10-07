@@ -288,24 +288,25 @@ localparam integer RAM_SEG_BE_WIDTH   = RAM_SEG_DATA_WIDTH/8;
 localparam integer RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH - $clog2(RAM_SEG_COUNT*RAM_SEG_BE_WIDTH);
 
 // A proposal slot IS a frame IS a page.
-localparam integer SLOT_BYTES = 4096;
+localparam integer SLOT_BYTES = 2048;
+localparam integer PAGE_SHIFT = 11;
 localparam integer SLOT_COUNT = 16;
 localparam integer BEAT_BYTES = RAM_SEG_BE_WIDTH;                 // 64: a beat is a segment
 localparam integer ROW_BYTES  = RAM_SEG_COUNT*RAM_SEG_BE_WIDTH;   // 128
-localparam integer SLOT_BEATS = SLOT_BYTES/BEAT_BYTES;            // 64
-localparam integer SLOT_ROWS  = SLOT_BYTES/ROW_BYTES;             // 32
-localparam integer FRAG_BYTES = SLOT_BYTES - BEAT_BYTES;          // 4032
-localparam integer FRAG_BEATS = SLOT_BEATS - 1;                   // 63
+localparam integer SLOT_BEATS = SLOT_BYTES/BEAT_BYTES;            // 32
+localparam integer SLOT_ROWS  = SLOT_BYTES/ROW_BYTES;             // 16
+localparam integer FRAG_BYTES = SLOT_BYTES - BEAT_BYTES;          // 1984
+localparam integer FRAG_BEATS = SLOT_BEATS - 1;                   // 31
 
 // Speculative delivery geometry, mirroring the wrapper's own arithmetic.
 // Recomputed here rather than read out of the DUT so that a change to either
 // side has to be made on both; A2 then checks the two agree.
-localparam integer PAY_SLOT_COUNT    = 128;
+localparam integer PAY_SLOT_COUNT    = 256;
 localparam integer ROUND_DEPTH       = 4;
 localparam integer HOST_DEPTH_LOG2   = 6;
 localparam integer VERDICT_DEPTH_LOG2= 8;
-localparam integer REGION_SHIFT      = 18;                                    // 64 pages = SSR_MAX_FRAGS
-localparam integer REGION_PAGES      = (1 << REGION_SHIFT) / SLOT_BYTES;      // 64
+localparam integer REGION_SHIFT      = 18;                                    // 128 pages = SSR_MAX_FRAGS
+localparam integer REGION_PAGES      = (1 << REGION_SHIFT) / SLOT_BYTES;      // 128
 
 // Transmit tags. Corundum's tx_engine tags every host frame {1, descriptor
 // index}: the TOP bit set, the index in the low 5 bits, and it acts only on a
@@ -373,8 +374,9 @@ localparam [23:0] REG_CFG_PROBE           = 24'h070;
 
 // K1 sets CFG_PROBE: from then on the first payload beat of every fragment
 // carries the dataplane's stamps at SSR_PROBE_OFF_* (ssr_packet.vh). The
-// sender writes ts_arrive and ts_tx and nothing else (ts_rx leaves as the
-// application wrote it); the receiver writes ts_rx and nothing else. The
+// sender writes ts_db, ts_issue, ts_arrive and ts_tx (bytes 32..47) and
+// nothing else (48..55 leave as the application wrote them); the receiver
+// writes ts_mac_rx and ts_rx (48..55) and nothing else. The
 // byte-for-byte checks mask exactly those bytes and check the stamps instead.
 reg     probe_on = 1'b0;
 integer probe_tx_frames = 0;      // our fragments seen stamped on the wire
@@ -382,14 +384,18 @@ integer probe_rx_pages  = 0;      // peer pages seen stamped in host memory
 function [AXIS_DATA_WIDTH-1:0] mask_tx_stamps(input [AXIS_DATA_WIDTH-1:0] w);
 begin
     mask_tx_stamps = w;
-    mask_tx_stamps[SSR_PROBE_OFF_TS_ARRIVE*8 +: 2*48] = {2*48{1'b0}};
+    mask_tx_stamps[SSR_PROBE_OFF_TS_DB*8 +: 4*32] = {4*32{1'b0}};
 end
 endfunction
 function [AXIS_DATA_WIDTH-1:0] mask_rx_stamp(input [AXIS_DATA_WIDTH-1:0] w);
 begin
     mask_rx_stamp = w;
-    mask_rx_stamp[SSR_PROBE_OFF_TS_RX*8 +: 48] = 48'd0;
+    mask_rx_stamp[SSR_PROBE_OFF_TS_MAC_RX*8 +: 2*32] = {2*32{1'b0}};
 end
+endfunction
+// A 4-byte stamp's ns (ssr_packet.vh: big-endian, bit 31 the written bit).
+function [29:0] ts_ns(input [AXIS_DATA_WIDTH-1:0] w, input integer off);
+    ts_ns = {w[off*8 +: 8], w[(off+1)*8 +: 8], w[(off+2)*8 +: 8], w[(off+3)*8 +: 8]};
 endfunction
 // The source MAC ssrd derives from the node id: "SSR" then the id.
 localparam [47:0] CFG_SRC_MAC          = {8'h02, 8'h53, 8'h53, 8'h52, 8'h00, NODE_ID[7:0]};
@@ -537,7 +543,7 @@ reg [8*160-1:0] test_name   = "(reset)";
 task check(input condition, input string message);
 begin
     checks = checks + 1;
-    if (!condition) begin
+    if (condition !== 1'b1) begin
         errors = errors + 1;
         $display("[%0t] ERROR: %0s", $realtime, message);
     end
@@ -935,6 +941,7 @@ ssr_dataplane #(
     .P_FRAGS_PER_ROUND(FRAGS_PER_ROUND),
     .P_PAY_SLOT_COUNT(PAY_SLOT_COUNT),
     .P_ROUND_DEPTH(ROUND_DEPTH),
+    .P_REGION_SHIFT(REGION_SHIFT),
     .P_HOST_DEPTH_LOG2(HOST_DEPTH_LOG2),
     .P_VERDICT_DEPTH_LOG2(VERDICT_DEPTH_LOG2)
 ) dut (
@@ -1148,9 +1155,9 @@ always @(posedge clk) if (!rst) begin : rd_accept
               $sformatf("descriptor len %0d, expected %0d", rd_desc_len, SLOT_BYTES));
         check(rd_desc_ram_sel == 0, "proposal descriptors must select RAM_SEL_PROP");
         // The ring is read in order: entry fetch_expect, at its ring position.
-        check(rd_desc_dma_addr == PROP_RING_BASE + ((fetch_expect % (1 << PROP_DEPTH_LOG2)) << 12),
+        check(rd_desc_dma_addr == PROP_RING_BASE + ((fetch_expect % (1 << PROP_DEPTH_LOG2)) << PAGE_SHIFT),
               $sformatf("descriptor for %h, expected entry %0d at %h", rd_desc_dma_addr, fetch_expect,
-                        PROP_RING_BASE + ((fetch_expect % (1 << PROP_DEPTH_LOG2)) << 12)));
+                        PROP_RING_BASE + ((fetch_expect % (1 << PROP_DEPTH_LOG2)) << PAGE_SHIFT)));
         fetch_expect = fetch_expect + 1;
         f = -1;
         for (et_i = ET-1; et_i >= 0; et_i = et_i - 1) if (!et_busy[et_i]) f = et_i;
@@ -1176,7 +1183,7 @@ initial begin : proposal_dma_engine
         f = -1;
         for (et_i = ET-1; et_i >= 0; et_i = et_i - 1) if (et_busy[et_i] && et_left[et_i] == 0) f = et_i;
         if (!rst && f >= 0) begin
-            seq = ring_seq[(et_addr[f] - PROP_RING_BASE) >> 12];
+            seq = ring_seq[(et_addr[f] - PROP_RING_BASE) >> PAGE_SHIFT];
             if (seq == rd_force_error_entry) begin
                 rd_force_error_entry = -1;
                 rd_status_error = 4'd1;
@@ -1328,7 +1335,7 @@ end
 //                  SECTION 11 - TRANSMIT FRAME MONITOR
 // ############################################################################
 // Every frame that leaves the port is checked here. An SSR frame is either a
-// control frame - one beat, length 0, frag_idx 0 - or a fragment: length 4032,
+// control frame - one beat, length 0, frag_idx 0 - or a fragment: length 1984,
 // 63 beats that are beats 1..63 of the next committed slot, never beat 0.
 //
 // Two properties of the transmit path are checked here too, on every round of
@@ -1472,10 +1479,17 @@ always @(posedge clk) begin
                 // host's header space and must never go on the wire.
                 if (cur_entry >= 0 && probe_on && payload_beat == 0) begin
                     check(mask_tx_stamps(port_tx_tdata) === mask_tx_stamps(host_word(cur_entry, 1)),
-                          $sformatf("SSR frame %0d payload beat 0 (probe on) does not match entry a%0h outside ts_arrive/ts_tx",
+                          $sformatf("SSR frame %0d payload beat 0 (probe on) does not match entry a%0h outside the sender's stamps",
                                     ssr_frames, 8'hA0 + cur_entry));
-                    check(port_tx_tdata[SSR_PROBE_OFF_TS_ARRIVE*8 +: 48] != 48'd0, "probe: ts_arrive stamped");
-                    check(port_tx_tdata[SSR_PROBE_OFF_TS_TX*8     +: 48] != 48'd0, "probe: ts_tx stamped");
+                    // every stamp written (bit 31: the first byte's top bit)
+                    // and in order: doorbell, read issued, read done, sent
+                    check(port_tx_tdata[SSR_PROBE_OFF_TS_DB*8+7] && port_tx_tdata[SSR_PROBE_OFF_TS_ISSUE*8+7]
+                          && port_tx_tdata[SSR_PROBE_OFF_TS_ARRIVE*8+7] && port_tx_tdata[SSR_PROBE_OFF_TS_TX*8+7],
+                          "probe: ts_db, ts_issue, ts_arrive, ts_tx all stamped");
+                    check(ts_ns(port_tx_tdata, SSR_PROBE_OFF_TS_DB) <= ts_ns(port_tx_tdata, SSR_PROBE_OFF_TS_ISSUE)
+                          && ts_ns(port_tx_tdata, SSR_PROBE_OFF_TS_ISSUE) <= ts_ns(port_tx_tdata, SSR_PROBE_OFF_TS_ARRIVE)
+                          && ts_ns(port_tx_tdata, SSR_PROBE_OFF_TS_ARRIVE) <= ts_ns(port_tx_tdata, SSR_PROBE_OFF_TS_TX),
+                          "probe: ts_db <= ts_issue <= ts_arrive <= ts_tx");
                     probe_tx_frames = probe_tx_frames + 1;
                 end else if (cur_entry >= 0)
                     check(port_tx_tdata === host_word(cur_entry, payload_beat + 1),
@@ -1582,7 +1596,11 @@ begin
     @(negedge clk);
     peer_tdata  = hdr;
     peer_tkeep  = hdr_keep;
-    peer_tuser  = {{(AXIS_RX_USER_WIDTH-1){1'b0}}, bad_user};
+    // The MAC's receive timestamp, relative clock {ns[31:0], fns}: as if the
+    // MAC had taken the frame 100 ns before its header reaches the app block.
+    peer_tuser  = {AXIS_RX_USER_WIDTH{1'b0}};
+    peer_tuser[0] = bad_user;
+    peer_tuser[1+16 +: 32] = ptp_ns_all[31:0] - 32'd100;
     peer_tvalid = 1'b1;
     peer_tlast  = (beats == 0);
     @(posedge clk);
@@ -1983,7 +2001,7 @@ function integer addr_frag(input [63:0] a);
     reg [63:0] off;
 begin
     off = a - PAYLOAD_BASE;
-    addr_frag = (off >> 12) % REGION_PAGES;
+    addr_frag = (off >> PAGE_SHIFT) % REGION_PAGES;
 end
 endfunction
 
@@ -2016,7 +2034,7 @@ always @(posedge clk) if (!rst && wr_desc_valid && wr_desc_ready) begin
     check(wr_desc_tag >= DMA_TAG_PAY_BASE && wr_desc_tag < DMA_TAG_PAY_BASE + 16'd16,
           "a page descriptor carries a pool tag");
     check(wr_desc_len == SLOT_BYTES[DMA_LEN_WIDTH-1:0], "a full fragment is one page");
-    check(wr_desc_dma_addr[11:0] == 12'd0, "a page lands page-aligned");
+    check(wr_desc_dma_addr[PAGE_SHIFT-1:0] == 0, "a page lands page-aligned");
     out_by_ridx[addr_ridx(wr_desc_dma_addr) % 256] = out_by_ridx[addr_ridx(wr_desc_dma_addr) % 256] + 1;
 end
 
@@ -2229,6 +2247,7 @@ endtask
 // The most recent record, unpacked.
 reg [63:0] rec_round, rec_seq, rec_addr;
 reg [31:0] rec_run, rec_pcons;
+reg [31:0] rec_decide, rec_landed, rec_last_frag, rec_last_ctrl;   // the probe stamps
 reg [7:0]  rec_set, rec_pres, rec_nodes, rec_self;
 reg [15:0] rec_fc [0:7];
 integer    rec_k;
@@ -2256,6 +2275,10 @@ begin
     rec_pcons = cb32(rec_data[s], SSRV_OFF_PROP_CONSUMER);
     for (rec_k = 0; rec_k < 8; rec_k = rec_k + 1)
         rec_fc[rec_k] = cb16(rec_data[s], SSRV_OFF_FRAG_COUNTS + 2*rec_k);
+    rec_decide    = cb32(rec_data[s], SSRV_OFF_DECIDE_TS);
+    rec_landed    = cb32(rec_data[s], SSRV_OFF_LANDED_TS);
+    rec_last_frag = cb32(rec_data[s], SSRV_OFF_LAST_FRAG_TS);
+    rec_last_ctrl = cb32(rec_data[s], SSRV_OFF_LAST_CTRL_TS);
 end
 endtask
 
@@ -2264,7 +2287,7 @@ function [63:0] page_addr(input [63:0] round, input integer node, input integer 
     reg [63:0] region;
 begin
     region    = (round % (1 << HOST_DEPTH_LOG2)) * NODE_COUNT + node;
-    page_addr = PAYLOAD_BASE + (region << REGION_SHIFT) + (frag << 12);
+    page_addr = PAYLOAD_BASE + (region << REGION_SHIFT) + (frag << PAGE_SHIFT);
 end
 endfunction
 
@@ -2288,8 +2311,9 @@ begin
             hdr = pg_data[s*SLOT_BEATS + 1];
             check(mask_rx_stamp(hdr) === mask_rx_stamp(peer_word(node, round, frag, 0)),
                   $sformatf("%0s: page (round %0d, node %0d, frag %0d) payload beat 0 differs outside ts_rx", ctx, round, node, frag));
-            check(hdr[SSR_PROBE_OFF_TS_RX*8 +: 48] != 48'd0,
-                  $sformatf("%0s: page (round %0d, node %0d, frag %0d) has no ts_rx", ctx, round, node, frag));
+            check(hdr[SSR_PROBE_OFF_TS_RX*8+7] && hdr[SSR_PROBE_OFF_TS_MAC_RX*8+7]
+                  && ts_ns(hdr, SSR_PROBE_OFF_TS_MAC_RX) <= ts_ns(hdr, SSR_PROBE_OFF_TS_RX),
+                  $sformatf("%0s: page (round %0d, node %0d, frag %0d) has no ts_mac_rx <= ts_rx", ctx, round, node, frag));
             probe_rx_pages = probe_rx_pages + 1;
         end
         for (b = probe_on ? 1 : 0; b < FRAG_BEATS; b = b + 1)
@@ -2398,7 +2422,7 @@ begin
     csr_read(REG_TYPE, rd);
     check(rd == 32'h53535201, $sformatf("TYPE %08h, expected 53535201", rd));
     csr_read(REG_VERSION, rd);
-    check(rd == 32'h00000300, $sformatf("VERSION %08h, expected 00000300", rd));
+    check(rd == 32'h00000400, $sformatf("VERSION %08h, expected 00000400", rd));
 
     csr_write(REG_SCRATCH, 32'hA5A5_1234);
     csr_read(REG_SCRATCH, rd);
@@ -2431,8 +2455,11 @@ begin
     check(rd[7:0] == 8'd32 && rd[15:8] == 8'd8 && rd[23:16] == 8'd250 && rd[31:24] == 8'd100,
           $sformatf("BUILD %08h: settle 32 ns, eval settle 8 cycles, 250 MHz, 100G", rd));
     csr_read(REG_LIMITS, rd);
-    check(rd[7:0] == PAY_SLOT_COUNT[7:0] && rd[15:8] == REGION_PAGES[7:0] && rd[23:16] == SLOT_COUNT[7:0],
-          $sformatf("LIMITS %08h: %0d staging slots, %0d pages a region, %0d proposal slots", rd, PAY_SLOT_COUNT, REGION_PAGES, SLOT_COUNT));
+    check(rd[15:0] == PAY_SLOT_COUNT[15:0] && rd[23:16] == SLOT_COUNT[7:0] && rd[31:24] == 8'd128,
+          $sformatf("LIMITS %08h: %0d staging slots, %0d proposal slots, 128 fragments a round at most", rd, PAY_SLOT_COUNT, SLOT_COUNT));
+    csr_read(24'h02C, rd);
+    check(rd[7:0] == 8'd18 && rd[15:8] == 8'd12,
+          $sformatf("LIMITS2 %08h: region shift up to 18, payload ring up to 2^12 rounds", rd));
 
     // While the core is disabled the block takes writes: give this node the
     // source MAC ssrd would, and the identity it already has (both read back
@@ -3775,9 +3802,10 @@ begin
 
     // The probe is a configuration bit like the rest of the 0x040 block:
     // written with the core disabled, then a fresh run. With it set, our
-    // fragments leave with ts_arrive / ts_tx in payload bytes 32..43 and the
-    // rest of the beat untouched (the port monitor checks every one), and a
-    // peer's page has ts_rx at 44..49 with the rest untouched (check_page).
+    // fragments leave with ts_db, ts_issue, ts_arrive, ts_tx in payload bytes
+    // 32..47 and the rest of the beat untouched (the port monitor checks every
+    // one), and a peer's page has ts_mac_rx and ts_rx at 48..55 with the rest
+    // untouched (check_page).
     // Everything else about the run is the same as H3's.
     csr_write(REG_CORE_CONTROL, 32'd0);
     csr_write(REG_CFG_PROBE, 32'd1);
@@ -3816,6 +3844,33 @@ begin
             check_page(rec_round, t_node, t_frag, "K1");
     check(probe_rx_pages == (NODE_COUNT-1) * peer_frags,
           $sformatf("%0d peer pages were checked stamped, expected %0d", probe_rx_pages, (NODE_COUNT-1) * peer_frags));
+
+    // The record's four stamps (docs/rev104.md 4): all written; the latest
+    // peer fragment was counted before the next boundary (prop's margin) and
+    // its page landed after it was counted; the latest witness came before
+    // the control deadline (ctrl_prop's margin) and before the decision.
+    begin : k1_record_stamps
+        reg [63:0] bnd;
+        bnd = ((rec_round + 64'd1) * ROUND_LENGTH_NS) % 64'd1_000_000_000;   // boundary(R+1), ns in its second
+        check(rec_decide[31] && rec_landed[31] && rec_last_frag[31] && rec_last_ctrl[31],
+              $sformatf("record stamps written: decide %08h landed %08h last_frag %08h last_ctrl %08h",
+                        rec_decide, rec_landed, rec_last_frag, rec_last_ctrl));
+        check(rec_last_frag[29:0] < bnd && rec_last_frag[29:0] <= rec_landed[29:0],
+              $sformatf("last_frag %0d before boundary(R+1) %0d and not after landed %0d",
+                        rec_last_frag[29:0], bnd, rec_landed[29:0]));
+        check(rec_last_ctrl[29:0] > bnd && rec_last_ctrl[29:0] < bnd + CTRL_PERIOD_NS
+              && rec_last_ctrl[29:0] <= rec_decide[29:0],
+              $sformatf("last_ctrl %0d inside R+1's control period [%0d, %0d) and not after decide %0d",
+                        rec_last_ctrl[29:0], bnd, bnd + CTRL_PERIOD_NS, rec_decide[29:0]));
+        $display("        round %0d: last fragment %0d ns before the boundary, last witness %0d ns before the deadline",
+                 rec_round, bnd - rec_last_frag[29:0], bnd + CTRL_PERIOD_NS - rec_last_ctrl[29:0]);
+    end
+
+    // CFG_PAY_GEOMETRY moves every page's address: it takes no write while
+    // delivery is on.
+    csr_read(24'h074, rd);
+    csr_write(24'h074, 32'h0000_0B0B);
+    csr_expect(24'h074, rd, "CFG_PAY_GEOMETRY ignores a write while delivery is on");
 
     // The per-peer probe registers (0x550 + 16k) read back BY PEER: a ladder
     // ToD for every peer that sent a control frame, none for ourselves. The

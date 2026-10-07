@@ -25,7 +25,7 @@
  *   buffer has a free slot, and fewer than MAX_INFLIGHT reads are out. The
  *   address is a shift, as on the commit path:
  *
- *       dma_addr = ring_base + ((fetch mod 2^DEPTH_LOG2) << 12)
+ *       dma_addr = ring_base + ((fetch mod 2^DEPTH_LOG2) << 11)
  *
  *   consumer is what the host needs for flow control - an entry below it may
  *   be overwritten - and it goes back to the host two ways: this block's
@@ -76,9 +76,13 @@ module ssr_proposal_dma_reader #
     parameter RAM_ADDR_WIDTH = 17,
     parameter RAM_SEL_PROP = 0,
     parameter DMA_TAG_PROP = 0,
-    parameter PROPOSAL_SLOT_BYTES = 4096,
+    parameter PROPOSAL_SLOT_BYTES = 2048,
     parameter PROPOSAL_SLOT_COUNT = 8,
     parameter MAX_INFLIGHT = 4,
+    // Doorbells remembered for ts_db: as many as the deepest proposal ring
+    // (one doorbell per entry is the bench's pattern, and under load the
+    // reader is up to a ring behind - exactly when the stamp matters).
+    parameter DB_FIFO_DEPTH = 256,
     // derived; do not override
     parameter SLOT_PTR_WIDTH = PROPOSAL_SLOT_COUNT > 1 ? $clog2(PROPOSAL_SLOT_COUNT) : 1
 )
@@ -94,6 +98,9 @@ module ssr_proposal_dma_reader #
     input  wire [DMA_ADDR_WIDTH-1:0]                i_ring_base,
     input  wire [4:0]                               i_depth_log2,
     input  wire [31:0]                              i_producer,
+
+    // The PHC, {sec[15:0], ns[31:0]}: ts_db and ts_issue (docs/rev104.md 4.3).
+    input  wire [47:0]                              i_ptp_tod,
 
     // What the host can see (ssr_csr)
     output wire                                     o_idle,        // no read in flight
@@ -123,6 +130,8 @@ module ssr_proposal_dma_reader #
     input  wire [SLOT_PTR_WIDTH-1:0]                i_resv_slot,
     input  wire [RAM_ADDR_WIDTH-1:0]                i_resv_addr,
     output wire                                     o_resv,
+    output wire [31:0]                              o_resv_db_ts,     // with o_resv: the entry's doorbell
+    output wire [31:0]                              o_resv_issue_ts,  // and now
     output wire                                     o_done,
     output wire [SLOT_PTR_WIDTH-1:0]                o_done_slot,
     input  wire                                     i_commit,
@@ -173,14 +182,44 @@ wire [31:0] ring_pos  = fetch_reg & ring_mask;
 wire [DMA_ADDR_WIDTH-1:0] entry_addr =
     i_ring_base + ({{(DMA_ADDR_WIDTH-32){1'b0}}, ring_pos} << ENTRY_SHIFT);
 
+// ---------------------------------------------------------------- doorbells
+// ts_db: when the doorbell that made an entry pending reached the NIC. Every
+// change of the producer is a doorbell; it goes into a FIFO with the time.
+// Entry e was made pending by the FIRST doorbell whose producer passed it, so
+// when e is issued, the doorbells at or below it (they covered only earlier
+// entries) are popped first, one a cycle - issuing waits for that cycle, which
+// costs nothing at a few million entries a second - and the head is e's. It
+// stays for the later entries it covered too. An empty FIFO (only after a
+// flush, or if the host overran the ring) leaves ts_db unwritten.
+localparam integer DB_W = $clog2(DB_FIFO_DEPTH);
+reg [31:0]   db_prod [0:DB_FIFO_DEPTH-1];
+reg [29:0]   db_ns   [0:DB_FIFO_DEPTH-1];
+reg [DB_W:0] db_wr_reg = {(DB_W+1){1'b0}};
+reg [DB_W:0] db_rd_reg = {(DB_W+1){1'b0}};
+reg [31:0]   producer_q_reg = 32'd0;
+
+wire        db_empty = (db_wr_reg == db_rd_reg);
+wire        db_full  = (db_wr_reg - db_rd_reg) == DB_FIFO_DEPTH[DB_W:0];
+wire [31:0] db_head_prod = db_prod[db_rd_reg[DB_W-1:0]];
+wire [29:0] db_head_ns   = db_ns[db_rd_reg[DB_W-1:0]];
+// the head covers only entries before fetch: (head - fetch) <= 0, modulo 2^32
+wire        db_stale = !db_empty && ($signed(db_head_prod - fetch_reg) <= 0);
+wire        db_push  = (i_producer != producer_q_reg) && !db_full;
+
 wire out_free = !desc_valid_reg || m_axis_dma_read_desc_ready;
 wire issue = i_enable && !error_reg && !flush_req_reg && !clear_req_reg
           && (fetch_reg != i_producer)
           && i_resv_ready
           && (inflight_reg < MAX_INFLIGHT[IF_W-1:0])
-          && out_free;
+          && out_free
+          && !db_stale;
 
-assign o_resv = issue;
+assign o_resv          = issue;
+// An idle reader issues on the very cycle the doorbell arrives, before the
+// FIFO has it: then the doorbell arriving now is the entry's.
+assign o_resv_db_ts    = !db_empty ? {2'b10, db_head_ns}
+                       : db_push   ? {2'b10, i_ptp_tod[29:0]} : 32'd0;
+assign o_resv_issue_ts = {2'b10, i_ptp_tod[29:0]};
 
 // ---------------------------------------------------------------- completion
 wire cpl_ours = s_axis_dma_read_desc_status_valid
@@ -202,6 +241,26 @@ assign o_flush  = exec_flush;
 assign o_hold   = flush_req_reg;
 assign o_rewind = exec_clear;
 assign o_consumer = consumer_reg;
+
+// the doorbell FIFO (above), after the flush it follows
+always @(posedge clk) begin
+    producer_q_reg <= i_producer;
+    if (db_push) begin
+        db_prod[db_wr_reg[DB_W-1:0]] <= i_producer;
+        db_ns[db_wr_reg[DB_W-1:0]]   <= i_ptp_tod[29:0];
+        db_wr_reg <= db_wr_reg + 1'b1;
+    end
+    if (db_stale)
+        db_rd_reg <= db_rd_reg + 1'b1;
+    // a flush jumps fetch to the producer: every doorbell so far is spent
+    if (exec_flush)
+        db_rd_reg <= db_wr_reg + (db_push ? 1'b1 : 1'b0);
+    if (rst) begin
+        db_wr_reg      <= {(DB_W+1){1'b0}};
+        db_rd_reg      <= {(DB_W+1){1'b0}};
+        producer_q_reg <= 32'd0;
+    end
+end
 
 // ---------------------------------------------------------------- sequential
 always @(posedge clk) begin

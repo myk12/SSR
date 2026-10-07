@@ -16,24 +16,28 @@
  *
  *   0x000  identity and build geometry
  *     0x000 TYPE            RO 0x53535201 ("SSR" + 1), the Corundum rb type
- *     0x004 VERSION         RO 0x00000300 (this map)
+ *     0x004 VERSION         RO 0x00000400 (this map; 0x400 since rev104, docs/rev104.md)
  *     0x008 NEXT_PTR        RO 0: no further register blocks
  *     0x00C SCRATCH         RW nothing reads it; a bus sanity check
  *     0x010 NODE            RO CFG_NODE as configured (the driver's identity read)
  *     0x014 ROUND_NS        RO CFG_ROUND_NS as configured
- *     0x018 GEOMETRY        RO [7:0] node count as configured, [15:8] region shift,
- *                              [23:16] payload ring depth log2, [31:24] verdict ring depth log2
- *     0x01C PAGE_BYTES      RO 4096: a proposal entry, a frame and a host page
+ *     0x018 GEOMETRY        RO [7:0] node count, [15:8] region shift, [23:16] payload ring
+ *                              depth log2 - all three as configured - [31:24] verdict ring
+ *                              depth log2 (a build constant)
+ *     0x01C PAGE_BYTES      RO 2048: a proposal entry, a frame and a host page
  *     0x020 FAULT           RO sticky since reset, one bit per event that a
  *                              correct design never produces (see FAULT BITS)
  *     0x024 BUILD           RO what the control plane needs to derive the round
  *                              (below): [7:0] the tracker's settle, ns; [15:8] the
  *                              evaluation settle, cycles; [23:16] core clock, MHz;
  *                              [31:24] line rate, Gbit/s
- *     0x028 LIMITS          RO what the control plane must stay within: [7:0]
+ *     0x028 LIMITS          RO what the control plane must stay within: [15:0]
  *                              receive staging slots (a round's (N-1) x fragments
- *                              must fit), [15:8] pages per region (the ceiling on
- *                              CFG_FRAGS_PER_ROUND), [23:16] proposal buffer slots
+ *                              must fit), [23:16] proposal buffer slots, [31:24]
+ *                              the most fragments a round may have (pages in the
+ *                              largest region)
+ *     0x02C LIMITS2         RO [7:0] the largest region shift, [15:8] the deepest
+ *                              payload ring (log2 rounds) CFG_PAY_GEOMETRY may name
  *
  *   0x040  the cluster and the round, written by the control plane (ssrd)
  *          before the first activation. The FPGA derives nothing: every
@@ -53,14 +57,21 @@
  *     0x05C CFG_CTRL_DEADLINE_NS RW peers' control frames must arrive before this;
  *                              round R is decided here in round R+1
  *     0x060 CFG_PAY_CUTOFF_NS RW no fragment may start at or after this
- *     0x064 CFG_PACE_GAP    RW [15:0] cycles between our fragments (the rate cap)
+ *     0x064 CFG_PACE_PERIOD RW [15:0] cycles from one fragment's start to the next one's
+ *                              (the rate cap; a gap after the last beat until rev104)
  *     0x068 CFG_PAY_GAP     RW [15:0] cycles between our control frame and our
  *                              first fragment (the skew gap)
  *     0x06C CFG_FRAGS_PER_ROUND RW [7:0] most fragments a node sends in a round;
- *                              at most 2^(region shift - 12), the pages a region holds
+ *                              at most 2^(region shift - 11), the pages a region holds
  *     0x070 CFG_PROBE       RW bit 0: stamp the latency probe into every fragment's
  *                              first payload beat (ssr_packet.vh, THE LATENCY PROBE).
  *                              0 at reset: an application's bytes are its own
+ *     0x074 CFG_PAY_GEOMETRY RW [4:0] region shift (log2 bytes of one (round, node)
+ *                              region, 11..LIMITS2[7:0]), [12:8] payload ring depth
+ *                              (log2 rounds, 0..LIMITS2[15:8]). ssrd sizes both for
+ *                              the round (docs/rev104.md 2). Writable only while the
+ *                              core AND payload delivery are disabled: they move
+ *                              every page's address.
  *
  *   0x100  consensus (ssr_core)
  *     0x100 CORE_CONTROL    RW bit 0 enable (a level); W bit 1 activate, bit 2 reboot (one-shot)
@@ -176,7 +187,7 @@ module ssr_csr #
     parameter integer P_TX_START_NS        = 332,
     parameter integer P_CTRL_DEADLINE_NS   = 646,
     parameter integer P_PAY_CUTOFF_NS      = 3341,
-    parameter integer P_PACE_GAP_CYCLES    = 82,
+    parameter integer P_PACE_PERIOD_CYCLES = 85,
     parameter integer P_PAY_GAP_CYCLES     = 32,
     parameter integer P_FRAGS_PER_ROUND    = 5,
     // The BUILD register: constants of this bitstream that ssrd's derivation needs.
@@ -185,12 +196,16 @@ module ssr_csr #
     parameter integer P_CLK_MHZ            = 250,
     parameter integer P_LINE_RATE_GBPS     = 100,
     // The LIMITS register.
-    parameter integer P_PAY_SLOT_COUNT     = 128,
-    parameter integer P_PROP_SLOT_COUNT    = 16,
+    parameter integer P_PAY_SLOT_COUNT     = 256,
+    parameter integer P_PROP_SLOT_COUNT    = 32,
+    parameter integer P_PAGE_SHIFT         = 11,
+    parameter integer P_REGION_SHIFT_MAX   = 18,
+    parameter integer P_HOST_DEPTH_LOG2_MAX = 12,
+    parameter integer P_VERDICT_DEPTH_LOG2 = 12,
+    // CFG_PAY_GEOMETRY's reset value
     parameter integer P_REGION_SHIFT       = 18,
     parameter integer P_HOST_DEPTH_LOG2    = 6,
-    parameter integer P_VERDICT_DEPTH_LOG2 = 8,
-    parameter integer P_PAGE_BYTES         = 4096
+    parameter integer P_PAGE_BYTES         = 2048
 )
 (
     input  wire                         clk,
@@ -220,7 +235,9 @@ module ssr_csr #
     output reg  [31:0]                  o_cfg_tx_start_ns = P_TX_START_NS,
     output reg  [31:0]                  o_cfg_ctrl_deadline_ns = P_CTRL_DEADLINE_NS,
     output reg  [31:0]                  o_cfg_pay_cutoff_ns = P_PAY_CUTOFF_NS,
-    output reg  [15:0]                  o_cfg_pace_gap = P_PACE_GAP_CYCLES,
+    output reg  [15:0]                  o_cfg_pace_period = P_PACE_PERIOD_CYCLES,
+    output reg  [4:0]                   o_cfg_region_shift = P_REGION_SHIFT,
+    output reg  [4:0]                   o_cfg_pay_depth_log2 = P_HOST_DEPTH_LOG2,
     output reg  [15:0]                  o_cfg_pay_gap = P_PAY_GAP_CYCLES,
     output reg  [7:0]                   o_cfg_frags_per_round = P_FRAGS_PER_ROUND,
     output reg                          o_cfg_probe = 1'b0,
@@ -327,8 +344,8 @@ module ssr_csr #
 );
 
 localparam [31:0] RB_TYPE    = 32'h53535201;
-localparam integer REGION_PAGES = 1 << (P_REGION_SHIFT - 12);
-localparam [31:0] RB_VERSION = 32'h00000300;   // 0x300: the 0x040 configuration block
+localparam integer MAX_FRAGS  = 1 << (P_REGION_SHIFT_MAX - P_PAGE_SHIFT);
+localparam [31:0] RB_VERSION = 32'h00000400;   // 0x400: 2 KiB pages, run-time ring geometry, rev104
 
 initial begin
     if (REG_DATA_WIDTH != 32 || REG_STRB_WIDTH != 4 || REG_ADDR_WIDTH < 12) begin
@@ -392,10 +409,14 @@ always @(posedge clk) begin
             12'h058: if (!o_core_enable) o_cfg_tx_start_ns     <= d;
             12'h05C: if (!o_core_enable) o_cfg_ctrl_deadline_ns <= d;
             12'h060: if (!o_core_enable) o_cfg_pay_cutoff_ns   <= d;
-            12'h064: if (!o_core_enable) o_cfg_pace_gap        <= d[15:0];
+            12'h064: if (!o_core_enable) o_cfg_pace_period     <= d[15:0];
             12'h068: if (!o_core_enable) o_cfg_pay_gap         <= d[15:0];
             12'h06C: if (!o_core_enable) o_cfg_frags_per_round <= d[7:0];
             12'h070: if (!o_core_enable) o_cfg_probe           <= d[0];
+            12'h074: if (!o_core_enable && !o_pay_enable) begin
+                o_cfg_region_shift   <= d[4:0];
+                o_cfg_pay_depth_log2 <= d[12:8];
+            end
 
             // A configuration may be rewritten until it is armed, never after.
             12'h108: if (!o_activate_pending) o_cfg_run_id                 <= d;
@@ -423,7 +444,7 @@ always @(posedge clk) begin
             12'h314: o_verdict_base[63:32] <= d;
 
             // read-only registers take the write and ignore it
-            12'h000, 12'h004, 12'h008, 12'h010, 12'h014, 12'h018, 12'h01C, 12'h020, 12'h024, 12'h028,
+            12'h000, 12'h004, 12'h008, 12'h010, 12'h014, 12'h018, 12'h01C, 12'h020, 12'h024, 12'h028, 12'h02C,
             12'h104, 12'h118, 12'h11C, 12'h120, 12'h124, 12'h128,
             12'h204, 12'h208, 12'h21C, 12'h220, 12'h224,
             12'h304, 12'h318, 12'h31C: ;
@@ -442,14 +463,14 @@ always @(posedge clk) begin
             12'h00C: reg_rd_data <= scratch_reg;
             12'h010: reg_rd_data <= {16'd0, o_cfg_node_count, o_cfg_node_id};
             12'h014: reg_rd_data <= o_cfg_round_ns;
-            12'h018: reg_rd_data <= {P_VERDICT_DEPTH_LOG2[7:0], P_HOST_DEPTH_LOG2[7:0],
-                                     P_REGION_SHIFT[7:0], o_cfg_node_count};
+            12'h018: reg_rd_data <= {P_VERDICT_DEPTH_LOG2[7:0], 3'd0, o_cfg_pay_depth_log2,
+                                     3'd0, o_cfg_region_shift, o_cfg_node_count};
             12'h01C: reg_rd_data <= P_PAGE_BYTES;
             12'h020: reg_rd_data <= {24'd0, fault_reg};
             12'h024: reg_rd_data <= {P_LINE_RATE_GBPS[7:0], P_CLK_MHZ[7:0],
                                      P_EVAL_SETTLE_CYCLES[7:0], P_SETTLE_NS[7:0]};
-            12'h028: reg_rd_data <= {8'd0, P_PROP_SLOT_COUNT[7:0],
-                                     REGION_PAGES[7:0], P_PAY_SLOT_COUNT[7:0]};
+            12'h028: reg_rd_data <= {MAX_FRAGS[7:0], P_PROP_SLOT_COUNT[7:0], P_PAY_SLOT_COUNT[15:0]};
+            12'h02C: reg_rd_data <= {16'd0, P_HOST_DEPTH_LOG2_MAX[7:0], P_REGION_SHIFT_MAX[7:0]};
 
             12'h040: reg_rd_data <= {16'd0, o_cfg_node_count, o_cfg_node_id};
             12'h044: reg_rd_data <= {28'd0, o_cfg_quorum};
@@ -460,10 +481,11 @@ always @(posedge clk) begin
             12'h058: reg_rd_data <= o_cfg_tx_start_ns;
             12'h05C: reg_rd_data <= o_cfg_ctrl_deadline_ns;
             12'h060: reg_rd_data <= o_cfg_pay_cutoff_ns;
-            12'h064: reg_rd_data <= {16'd0, o_cfg_pace_gap};
+            12'h064: reg_rd_data <= {16'd0, o_cfg_pace_period};
             12'h068: reg_rd_data <= {16'd0, o_cfg_pay_gap};
             12'h06C: reg_rd_data <= {24'd0, o_cfg_frags_per_round};
             12'h070: reg_rd_data <= {31'd0, o_cfg_probe};
+            12'h074: reg_rd_data <= {19'd0, o_cfg_pay_depth_log2, 3'd0, o_cfg_region_shift};
 
             12'h100: reg_rd_data <= {31'd0, o_core_enable};
             12'h104: reg_rd_data <= {27'd0, i_config_excludes_self, o_activate_pending,
@@ -589,7 +611,9 @@ always @(posedge clk) begin
         o_cfg_tx_start_ns     <= P_TX_START_NS;
         o_cfg_ctrl_deadline_ns <= P_CTRL_DEADLINE_NS;
         o_cfg_pay_cutoff_ns   <= P_PAY_CUTOFF_NS;
-        o_cfg_pace_gap        <= P_PACE_GAP_CYCLES;
+        o_cfg_pace_period     <= P_PACE_PERIOD_CYCLES;
+        o_cfg_region_shift    <= P_REGION_SHIFT;
+        o_cfg_pay_depth_log2  <= P_HOST_DEPTH_LOG2;
         o_cfg_pay_gap         <= P_PAY_GAP_CYCLES;
         o_cfg_frags_per_round <= P_FRAGS_PER_ROUND;
         o_cfg_probe           <= 1'b0;

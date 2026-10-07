@@ -335,7 +335,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .o_cfg_node_id(cfg_node_id_w), .o_cfg_node_count(cfg_node_count_w), .o_cfg_quorum(cfg_quorum_w),
         .o_cfg_src_mac(cfg_mac_w), .o_cfg_round_ns(cfg_round_ns_w), .o_cfg_rounds_per_sec(cfg_rps_w),
         .o_cfg_tx_start_ns(cfg_tx_start_w), .o_cfg_ctrl_deadline_ns(cfg_deadline_w),
-        .o_cfg_pay_cutoff_ns(cfg_cutoff_w), .o_cfg_pace_gap(cfg_pace_w), .o_cfg_pay_gap(cfg_paygap_w),
+        .o_cfg_pay_cutoff_ns(cfg_cutoff_w), .o_cfg_pace_period(cfg_pace_w), .o_cfg_pay_gap(cfg_paygap_w),
         .o_cfg_frags_per_round(cfg_frags_w),
         .o_core_enable(csr_enable), .o_core_reboot(csr_reboot),
         .o_activate_pending(csr_pending), .i_activate_taken(activate_taken),
@@ -424,7 +424,7 @@ integer check_count = 0;
 task check(input condition, input string message);
 begin
     check_count = check_count + 1;
-    if (!condition) begin
+    if (condition !== 1'b1) begin
         $display("[%0t] ERROR: %0s", $realtime, message);
         error_count = error_count + 1;
     end

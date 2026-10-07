@@ -37,6 +37,14 @@
 #define DRV_NAME "mqnic_app_ssr"
 #define SSR_MAX_DEVICES 16
 
+/* The proposal ring is allocated at its largest once (256 x 2 KiB) and
+ * CONFIGURE sets how much of it is in use: two rounds' fragments plus the
+ * NIC's slots at the 32 us round (docs/rev104.md 2.3). */
+#define SSR_PROP_DEPTH_LOG2_MAX 8
+/* MiB of contiguous memory for the payload ring, allocated at probe and cut
+ * by every CONFIGURE (ssr_main.c's module parameter). */
+extern unsigned int ssr_pay_ring_mib;
+
 /*
  * LIFETIME. The auxiliary device can be removed under an open /dev/ssrN at
  * any time: mqnic-fw -b (a hot reload of the bitstream) removes and re-probes
@@ -89,17 +97,27 @@ struct mqnic_app_ssr {
 	int minor;
 	struct cdev *cdev;          /* cdev_alloc(): freed by its own kobject, after the last close */
 	struct device *cdev_dev;
-	struct mutex prop_lock;     /* write(): one producer */
+	/* The writer's fields and the reader's / poller's fields on cache lines of
+	 * their own: side by side, the spinning poller (poll_us = 0) kept pulling
+	 * the line write() takes the lock in and updates producer on, and write()
+	 * cost 0.56 us instead of 0.47 (p50), enough to saturate the single writer
+	 * at 70 % of 8000/16 instead of 80 % (2026-10-07). */
+	struct mutex prop_lock ____cacheline_aligned_in_smp;     /* write(): one producer */
 	u32 producer;               /* our copy of PROP_PRODUCER */
 	u32 consumer_seen;          /* PROP_CONSUMER when we last read it: the room check uses
 	                             * this and reads the register only when it says full */
 	bool producer_stale;        /* the proposal ring was mmap()ed: a zero-copy process may
 	                             * have rung the doorbell, re-read PROP_PRODUCER once */
 	u32 tx_mode;                /* SSR_TX_MODE_*: SSR_IOC_SET_TX_MODE, LAZY after probe */
-	struct mutex read_lock;     /* read(): one cursor */
+	struct mutex read_lock ____cacheline_aligned_in_smp;     /* read(): one cursor */
 	u64 next_seq;               /* the record read() waits for */
 	u64 woken_seq;              /* the last seq the poller woke readers for */
 	wait_queue_head_t wq;
+	/* The poller runs only while someone waits on wq (read(), poll()/epoll)
+	 * or was about to within POLLER_LINGER of poll_kick; otherwise it sleeps
+	 * here (ssr_datapath.c, the poller). */
+	wait_queue_head_t poller_wq ____cacheline_aligned_in_smp;
+	unsigned long poll_kick;    /* jiffies: the last read()/poll() that may wait */
 	struct task_struct *poller;
 };
 

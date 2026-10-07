@@ -110,15 +110,15 @@ module ssr_dataplane #
     parameter RAM_PIPELINE = 2,
 
     // One proposal slot is one FRAME is one PAGE: 64 bytes of header (beat 0,
-    // left for ssr_tx_engine) and 4032 of the host's payload from offset 64. Must
+    // left for ssr_tx_engine) and 1984 of the host's payload from offset 64. Must
     // equal ssr_packet.vh's SSR_FRAME_BYTES; ssr_tx_engine and ssr_rx_engine check the
     // payload half of it at elaboration.
-    parameter RAM_BUFF_SLOT_BYTES = 4096, // size of a proposal slot in bytes
-    // 8 slots x 4096 B = 32 KiB, inside the 128 KiB RAM address space and
-    // above the fragments a round sends (5 by default) so the host can stage
-    // the next round while this one drains. ssr_tx_engine sends whatever the
-    // buffer holds, paced, until the cutoff; what is left goes next round.
-    parameter RAM_BUFF_SLOT_COUNT = 16,
+    parameter RAM_BUFF_SLOT_BYTES = 2048, // size of a proposal slot in bytes
+    // 32 slots x 2048 B = 64 KiB, inside the 128 KiB RAM address space: the
+    // NIC holds two rounds' fragments at 8 us (16 a round) so the host can
+    // stage the next round while this one drains. ssr_tx_engine sends whatever
+    // the buffer holds, paced, until the cutoff; what is left goes next round.
+    parameter RAM_BUFF_SLOT_COUNT = 32,
 
     // Ethernet interface configuration (interface)
     parameter AXIS_IF_DATA_WIDTH = 512,
@@ -149,8 +149,8 @@ module ssr_dataplane #
     parameter P_SLOT_DURATION_NS = 4000,
     parameter P_TX_START_NS = 332,          // prop 250 + guard 50 + settle 32
     parameter P_CTRL_DEADLINE_NS = 646,     // 2*prop + (N-1)*t_ctrl + 2*guard + settle
-    parameter P_PAY_CUTOFF_NS = 3341,       // round - frame 327 - prop - guard - settle
-    parameter P_PACE_GAP_CYCLES = 82,       // frame time * (N-2), in cycles
+    parameter P_PAY_CUTOFF_NS = 3502,       // round - frame 166 - prop - guard - settle
+    parameter P_PACE_PERIOD_CYCLES = 85,    // (N-1) x 165.76 ns x 1.02, start to start, in cycles
     parameter P_PAY_GAP_CYCLES = 32,        // 2*guard + t_ctrl, in cycles
     parameter P_FRAGS_PER_ROUND = 5,
     // ---- build constants, published in BUILD (0x024) for ssrd's derivation ----
@@ -164,27 +164,31 @@ module ssr_dataplane #
     // ---- speculative delivery ----
     // Slots in the receive staging RAM, one frame each: the whole of a
     // round's arrivals from every peer, (N-1) x frags_per_round, while PCIe
-    // drains them. 128 x 4 KiB = 512 KiB, the whole 2^19 RAM address space
-    // (config.tcl RAM_ADDR_WIDTH); 16 slots held 8 frags at N = 3, 128 hold
-    // the 64 a region can take (SSR_MAX_FRAGS) at N = 3, 2026-10-03.
-    parameter P_PAY_SLOT_COUNT      = 128,
+    // drains them. 256 x 2 KiB = 512 KiB, the whole 2^19 RAM address space
+    // (config.tcl RAM_ADDR_WIDTH): (N-1) x 86 = 172 at the 32 us round, N = 3.
+    parameter P_PAY_SLOT_COUNT      = 256,
     // Rounds ssr_presence_tracker holds, and the modulus of the DMA fence. At
     // least 2 - round R is decided at round R+1's control deadline - and a
     // power of two; 4 leaves slack for a verdict held back by a slow PCIe.
     parameter P_ROUND_DEPTH         = 4,
     // DMA write descriptors in flight at once (the tag pool).
     parameter P_DMA_TAG_COUNT       = 16,
-    // log2 of the host payload ring, in rounds. 64 rounds is 0.5 ms at 8 us
-    // and 2 ms at 32 us; with 256 KiB regions the ring is 64 x 3 x 256 KiB =
-    // 48 MiB of contiguous host memory (256 rounds would be 192 MiB).
+    // The host payload ring's geometry is set at run time (CFG_PAY_GEOMETRY,
+    // docs/rev104.md 2): ssrd sizes a region for the round's fragments and
+    // fits as many rounds as the driver's ring holds. These are the largest
+    // it may name - 128 pages a region, 4096 rounds - and the reset value
+    // (64 pages, 64 rounds: rev103's fixed layout in 2 KiB pages).
+    parameter P_REGION_SHIFT_MAX    = 18,
+    parameter P_HOST_DEPTH_LOG2_MAX = 12,
+    parameter P_REGION_SHIFT        = 17,
     parameter P_HOST_DEPTH_LOG2     = 6,
-    // log2 of the host verdict ring, in records.
-    parameter P_VERDICT_DEPTH_LOG2  = 8,
-    // Proposal DMA reads outstanding at once. A 4 KiB read from host memory
-    // measured 3.7 us doorbell to data (the payload probe, 2026-09-28); a
-    // 32 us round wants 44 entries, 1.4 per us, so eight in flight. At most
-    // RAM_BUFF_SLOT_COUNT.
-    parameter P_PROP_MAX_INFLIGHT   = 8
+    // log2 of the host verdict ring, in records: 4096 x 64 B = 256 KiB, 32 ms
+    // at 8 us, longer than the payload ring at every round length.
+    parameter P_VERDICT_DEPTH_LOG2  = 12,
+    // Proposal DMA reads outstanding at once. A read measured ~2.5 us doorbell
+    // to data; a 32 us round sends 86 fragments, 2.7 per us, so sixteen in
+    // flight. At most RAM_BUFF_SLOT_COUNT.
+    parameter P_PROP_MAX_INFLIGHT   = 16
 )
 (
     input  wire                                     clk,
@@ -385,14 +389,11 @@ localparam integer SYS_CLK_MHZ           = P_SYS_CLOCK_FREQ_HZ / 1_000_000;
 
 // ---------------------------------------------------------------- host layout
 // A node's region in the host payload ring holds one round's fragments, a
-// page each, in a power of two so the address is a shift: 256 KiB, 64 pages,
-// which is SSR_MAX_FRAGS, the format's ceiling. That is the ceiling on
-// CFG_FRAGS_PER_ROUND (ssrd checks it against LIMITS); 8 pages (2^15) was
-// enough for the 4 us round and ran out when the round length became the
-// throughput dial (bench/EVALUATION.md E5). ssr_rx_engine refuses a frag_idx
-// at or past the configured count, so no frame can be addressed outside its
-// region.
-localparam integer P_REGION_SHIFT = 18;
+// page each, in a power of two so the address is a shift. Its size is ssrd's
+// (CFG_PAY_GEOMETRY), up to P_REGION_SHIFT_MAX: 256 KiB, 128 pages, which is
+// SSR_MAX_FRAGS. ssr_rx_engine refuses a frag_idx at or past the configured
+// count and ssrd refuses a count past the region, so no frame can be
+// addressed outside its region.
 
 initial begin
     // The staging RAM is one ram_sel's address space.
@@ -683,6 +684,7 @@ wire [31:0] core_ptp_tod_ns  = ptp_tod_q[47:16];
 wire [47:0] probe_tod    = {ptp_tod_q[63:48], ptp_tod_q[47:16]};
 wire [31:0] probe_rel_ns = ptp_rel_q[47:16];
 wire [47:0] tx_ctrl_tod, buf_tx_tod;
+wire [31:0] buf_tx_db, buf_tx_issue;            // the slot's ts_db and ts_issue, stamps
 wire        probe_rx_valid, ssr_cpl_pulse;
 wire [7:0]  probe_rx_node;
 wire [47:0] probe_rx_tod;
@@ -700,6 +702,7 @@ wire [7:0]  core_rx_sound_set;
 wire        core_commit_valid;
 wire [63:0] core_commit_round_id;
 wire [7:0]  core_commit_set;
+wire [31:0] core_commit_last_ctrl;
 // Nothing upstream reports PTP lock yet; see the note above.
 wire        core_ptp_time_valid = 1'b1;
 // For the registers.
@@ -760,6 +763,7 @@ ssr_core core_inst (
     .o_commit_valid(core_commit_valid),
     .o_commit_round_id(core_commit_round_id),
     .o_commit_set(core_commit_set),
+    .o_commit_last_ctrl_ts(core_commit_last_ctrl),
 
     .o_halt(system_halt),
     .o_time_fault(),
@@ -790,6 +794,7 @@ wire                            proposal_resv_ready;
 wire [PROP_SLOT_PTR_W-1:0]      proposal_resv_slot;
 wire [RAM_ADDR_WIDTH-1:0]       proposal_resv_addr;
 wire                            proposal_resv;
+wire [31:0]                     proposal_resv_db, proposal_resv_issue;
 wire                            proposal_done;
 wire [PROP_SLOT_PTR_W-1:0]      proposal_done_slot;
 wire                            proposal_commit;
@@ -847,7 +852,7 @@ ssr_tx_engine #(
     .i_cfg_src_mac(cfg_src_mac),
     .i_cfg_frags_per_round(cfg_frags_per_round),
     .i_cfg_pay_gap(cfg_pay_gap),
-    .i_cfg_pace_gap(cfg_pace_gap),
+    .i_cfg_pace_period(cfg_pace_period),
     .i_cfg_probe(cfg_probe),
     .i_ptp_tod(probe_tod),
     .o_tx_ctrl_tod(tx_ctrl_tod),
@@ -864,6 +869,8 @@ ssr_tx_engine #(
     .i_buf_tx_last(proposal_buf_tx_last),
     .i_buf_tx_len(proposal_buf_tx_len),
     .i_buf_tx_tod(buf_tx_tod),
+    .i_buf_tx_db(buf_tx_db),
+    .i_buf_tx_issue(buf_tx_issue),
 
     .m_axis_tdata(ssr_tx_tdata),
     .m_axis_tkeep(ssr_tx_tkeep),
@@ -973,6 +980,7 @@ proposal_dma_reader_inst (
     .i_ring_base(csr_prop_base),
     .i_depth_log2(csr_prop_depth_log2),
     .i_producer(csr_prop_producer),
+    .i_ptp_tod(probe_tod),
 
     .o_idle(prop_idle),
     .o_error(prop_error),
@@ -1002,6 +1010,8 @@ proposal_dma_reader_inst (
     .i_resv_slot(proposal_resv_slot),
     .i_resv_addr(proposal_resv_addr),
     .o_resv(proposal_resv),
+    .o_resv_db_ts(proposal_resv_db),
+    .o_resv_issue_ts(proposal_resv_issue),
     .o_done(proposal_done),
     .o_done_slot(proposal_done_slot),
     .i_commit(proposal_commit),
@@ -1050,6 +1060,8 @@ proposal_buffer_inst (
     .o_resv_slot(proposal_resv_slot),
     .o_resv_addr(proposal_resv_addr),
     .i_resv(proposal_resv),
+    .i_resv_db_ts(proposal_resv_db),
+    .i_resv_issue_ts(proposal_resv_issue),
     .i_done(proposal_done),
     .i_done_slot(proposal_done_slot),
     .o_commit(proposal_commit),
@@ -1067,6 +1079,8 @@ proposal_buffer_inst (
     .o_buf_tx_len(proposal_buf_tx_len),
     .i_ptp_tod(probe_tod),
     .o_buf_tx_tod(buf_tx_tod),
+    .o_buf_tx_db(buf_tx_db),
+    .o_buf_tx_issue(buf_tx_issue),
     .o_buf_slot_count()                  // nothing plans a round any more
 );
 
@@ -1251,8 +1265,9 @@ ssr_payload_dma_writer #(
     .RAM_SEL_WIDTH(RAM_SEL_WIDTH),
     .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH),
     .P_RAM_SEL(RAM_SEL_PAYLOAD),
-    .P_REGION_SHIFT(P_REGION_SHIFT),
-    .P_HOST_DEPTH_LOG2(P_HOST_DEPTH_LOG2),
+    .P_PAGE_SHIFT($clog2(RAM_BUFF_SLOT_BYTES)),
+    .P_REGION_SHIFT_MAX(P_REGION_SHIFT_MAX),
+    .P_HOST_DEPTH_LOG2_MAX(P_HOST_DEPTH_LOG2_MAX),
     .TAG_COUNT(P_DMA_TAG_COUNT),
     .TAG_BASE(DMA_TAG_PAY_BASE),
     .UNIT_COUNT(P_ROUND_DEPTH),
@@ -1264,6 +1279,9 @@ ssr_payload_dma_writer #(
     .i_enable(csr_pay_enable),
     .i_ring_base(csr_payload_base),
     .i_cfg_node_count(cfg_node_count),
+    .i_cfg_region_shift(cfg_region_shift),
+    .i_cfg_depth_log2(cfg_pay_depth_log2),
+    .i_ptp_tod(probe_tod),
 
     .i_head_valid(stage_head_valid),
     .i_head_addr(stage_head_addr),
@@ -1281,6 +1299,8 @@ ssr_payload_dma_writer #(
     .o_err_round_id(pay_err_round_id),
     .o_err_node(pay_err_node),
     .o_unit_idle(pay_unit_idle),
+    .i_q_round(verdict_q_round_id),
+    .o_q_landed_ts(verdict_q_landed),
 
     .m_axis_dma_write_desc_dma_addr(m_axis_data_dma_write_desc_dma_addr),
     .m_axis_dma_write_desc_ram_sel(m_axis_data_dma_write_desc_ram_sel),
@@ -1304,6 +1324,7 @@ ssr_payload_dma_writer #(
 
 // ---------------------------------------------------------------- presence
 wire [63:0]  verdict_q_round_id;
+wire [31:0]  verdict_q_last_frag, verdict_q_landed;
 wire         verdict_q_hit;
 wire [7:0]   verdict_q_present;
 wire [127:0] verdict_q_frag_count;
@@ -1342,6 +1363,8 @@ ssr_presence_tracker #(
     .o_qb_hit(verdict_q_hit),
     .o_qb_present(verdict_q_present),
     .o_qb_frag_count(verdict_q_frag_count),
+    .o_qb_last_frag_ts(verdict_q_last_frag),
+    .i_ptp_tod(probe_tod),
 
     .o_late_count(pres_late_count),
     .o_err_count(pres_err_count),
@@ -1378,6 +1401,7 @@ ssr_verdict_dma_writer #(
     .i_commit_valid(core_commit_valid),
     .i_commit_round_id(core_commit_round_id),
     .i_commit_set(core_commit_set),
+    .i_commit_last_ctrl_ts(core_commit_last_ctrl),
     .i_run_id(core_tx_run_id),
     .i_prop_consumer(proposal_consumer),
 
@@ -1387,6 +1411,8 @@ ssr_verdict_dma_writer #(
     .i_q_hit(verdict_q_hit),
     .i_q_present(verdict_q_present),
     .i_q_frag_count(verdict_q_frag_count),
+    .i_q_last_frag_ts(verdict_q_last_frag),
+    .i_q_landed_ts(verdict_q_landed),
 
     .m_axis_dma_write_desc_dma_addr(m_axis_ctrl_dma_write_desc_dma_addr),
     .m_axis_dma_write_desc_ram_sel(m_axis_ctrl_dma_write_desc_ram_sel),
@@ -1487,7 +1513,8 @@ wire        cfg_probe;
 wire [3:0]  cfg_quorum;
 wire [47:0] cfg_src_mac;
 wire [31:0] cfg_round_ns, cfg_rounds_per_sec, cfg_tx_start_ns, cfg_ctrl_deadline_ns, cfg_pay_cutoff_ns;
-wire [15:0] cfg_pace_gap, cfg_pay_gap;
+wire [15:0] cfg_pace_period, cfg_pay_gap;
+wire [4:0]  cfg_region_shift, cfg_pay_depth_log2;
 wire [31:0] csr_cfg_run_id;
 wire [7:0]  csr_cfg_membership;
 wire [63:0] csr_cfg_effective_round;
@@ -1547,7 +1574,7 @@ ssr_csr #(
     .P_TX_START_NS(P_TX_START_NS),
     .P_CTRL_DEADLINE_NS(P_CTRL_DEADLINE_NS),
     .P_PAY_CUTOFF_NS(P_PAY_CUTOFF_NS),
-    .P_PACE_GAP_CYCLES(P_PACE_GAP_CYCLES),
+    .P_PACE_PERIOD_CYCLES(P_PACE_PERIOD_CYCLES),
     .P_PAY_GAP_CYCLES(P_PAY_GAP_CYCLES),
     .P_FRAGS_PER_ROUND(P_FRAGS_PER_ROUND),
     .P_SETTLE_NS(P_PRESENT_SETTLE_NS),
@@ -1555,6 +1582,9 @@ ssr_csr #(
     .P_LINE_RATE_GBPS(P_LINE_RATE_GBPS),
     .P_PAY_SLOT_COUNT(P_PAY_SLOT_COUNT),
     .P_PROP_SLOT_COUNT(RAM_BUFF_SLOT_COUNT),
+    .P_PAGE_SHIFT($clog2(RAM_BUFF_SLOT_BYTES)),
+    .P_REGION_SHIFT_MAX(P_REGION_SHIFT_MAX),
+    .P_HOST_DEPTH_LOG2_MAX(P_HOST_DEPTH_LOG2_MAX),
     .P_REGION_SHIFT(P_REGION_SHIFT),
     .P_HOST_DEPTH_LOG2(P_HOST_DEPTH_LOG2),
     .P_VERDICT_DEPTH_LOG2(P_VERDICT_DEPTH_LOG2),
@@ -1586,7 +1616,9 @@ ssr_csr #(
     .o_cfg_tx_start_ns(cfg_tx_start_ns),
     .o_cfg_ctrl_deadline_ns(cfg_ctrl_deadline_ns),
     .o_cfg_pay_cutoff_ns(cfg_pay_cutoff_ns),
-    .o_cfg_pace_gap(cfg_pace_gap),
+    .o_cfg_pace_period(cfg_pace_period),
+    .o_cfg_region_shift(cfg_region_shift),
+    .o_cfg_pay_depth_log2(cfg_pay_depth_log2),
     .o_cfg_pay_gap(cfg_pay_gap),
     .o_cfg_frags_per_round(cfg_frags_per_round),
     .o_cfg_probe(cfg_probe),

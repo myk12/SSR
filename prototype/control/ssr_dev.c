@@ -196,7 +196,7 @@ int ssr_dev_map(struct ssr_dev *d)
 		goto fail;
 	d->regs = p;
 
-	d->zc_producer = reg_rd(d, SSR_REG_PROP_PRODUCER);
+	d->zc_producer = d->zc_rung = reg_rd(d, SSR_REG_PROP_PRODUCER);
 	d->zc_consumer = reg_rd(d, SSR_REG_PROP_CONSUMER);
 	return ssr_zc_reset_cursor(d);
 fail: {
@@ -239,6 +239,24 @@ uint32_t ssr_zc_room(struct ssr_dev *d)
 
 int ssr_zc_propose(struct ssr_dev *d, const void *piece, size_t len)
 {
+	int ret = ssr_zc_post(d, piece, len);
+
+	if (ret > 0)
+		ssr_zc_doorbell(d);
+	return ret;
+}
+
+void ssr_zc_doorbell(struct ssr_dev *d)
+{
+	if (d->zc_rung == d->zc_producer)
+		return;
+	ssr_mmio_wmb();                         /* the entries are in memory before the doorbell */
+	reg_wr(d, SSR_REG_PROP_PRODUCER, d->zc_producer);
+	d->zc_rung = d->zc_producer;
+}
+
+int ssr_zc_post(struct ssr_dev *d, const void *piece, size_t len)
+{
 	uint32_t depth = 1u << d->info.prop_depth_log2;
 	uint8_t *entry;
 
@@ -264,9 +282,7 @@ int ssr_zc_propose(struct ssr_dev *d, const void *piece, size_t len)
 	if (len < SSR_PROPOSAL_PIECE_BYTES)
 		memset(entry + SSR_PROPOSAL_PAYLOAD_OFF + len, 0, SSR_PROPOSAL_PIECE_BYTES - len);
 	ssr_wmb();
-	ssr_mmio_wmb();                         /* the entry is in memory before the doorbell */
 	d->zc_producer++;
-	reg_wr(d, SSR_REG_PROP_PRODUCER, d->zc_producer);
 	return (int)len;
 }
 

@@ -25,9 +25,13 @@
 
 #include "ssr_drv.h"
 
-static unsigned int prop_depth_log2 = 6;	/* 64 x 4 KiB: the NIC holds 16 and reads 8 at a time */
-module_param(prop_depth_log2, uint, 0444);
-MODULE_PARM_DESC(prop_depth_log2, "proposal ring depth, log2 (1..8)");
+/* The payload ring, allocated once at probe: ssrd cuts it for the round length
+ * (region size x rounds x N within it), so every round length keeps the same
+ * memory and a span of 2 ms or more (docs/rev104.md 2). 48 MiB fits N = 3 at
+ * every rung of the ladder; E9's N = 6 wants more (a reload, not a CONFIGURE). */
+unsigned int ssr_pay_ring_mib = 48;
+module_param_named(pay_ring_mib, ssr_pay_ring_mib, uint, 0444);
+MODULE_PARM_DESC(pay_ring_mib, "payload ring, MiB of contiguous memory");
 
 /* ---------------------------------------------- the bitstream, as found */
 
@@ -62,6 +66,7 @@ int ssr_read_identity(struct mqnic_app_ssr *ssr)
 	u32 geom = ssr_readl(ssr, SSR_REG_GEOMETRY);
 	u32 build = ssr_readl(ssr, SSR_REG_BUILD);
 	u32 lim = ssr_readl(ssr, SSR_REG_LIMITS);
+	u32 lim2 = ssr_readl(ssr, SSR_REG_LIMITS2);
 
 	inf->node_id = SSR_NODE_ID(node);
 	inf->node_count = SSR_NODE_COUNT(node);
@@ -70,14 +75,18 @@ int ssr_read_identity(struct mqnic_app_ssr *ssr)
 	inf->region_shift = SSR_GEOM_REGION_SHIFT(geom);
 	inf->pay_depth_log2 = SSR_GEOM_PAY_DEPTH_LOG2(geom);
 	inf->ver_depth_log2 = SSR_GEOM_VER_DEPTH_LOG2(geom);
-	inf->prop_depth_log2 = clamp(prop_depth_log2, 1u, 8u);
+	if (!inf->prop_depth_log2)          /* probe: 64 entries until ssrd configures */
+		inf->prop_depth_log2 = 6;
+	inf->prop_depth_log2_max = SSR_PROP_DEPTH_LOG2_MAX;
+	inf->region_shift_max = SSR_LIMITS2_REGION_SHIFT_MAX(lim2);
+	inf->pay_depth_log2_max = SSR_LIMITS2_PAY_DEPTH_MAX(lim2);
 	inf->regs_bytes = PAGE_SIZE;
 	inf->settle_ns = SSR_BUILD_SETTLE_NS(build);
 	inf->eval_settle_cycles = SSR_BUILD_EVAL_SETTLE_CYC(build);
 	inf->clk_mhz = SSR_BUILD_CLK_MHZ(build);
 	inf->line_rate_gbps = SSR_BUILD_LINE_RATE_GBPS(build);
 	inf->stage_slots = SSR_LIMITS_STAGE_SLOTS(lim);
-	inf->region_pages = SSR_LIMITS_REGION_PAGES(lim);
+	inf->region_pages = SSR_LIMITS_MAX_FRAGS(lim);
 	inf->prop_slots = SSR_LIMITS_PROP_SLOTS(lim);
 
 	if (inf->page_bytes != SSR_PROPOSAL_ENTRY_BYTES || inf->node_count == 0 ||
