@@ -1,103 +1,76 @@
-# ==============================================================================
-# 1. Build & Simulation Artifacts (Current Workflow)
-# ==============================================================================
-prototype/fpga/build/
-prototype/fpga/build2/
-prototype/fpga/build3/
-prototype/fpga/build4/
-prototype/fpga/*.vcd
+# Everything generated stays out of git: builds, simulations, measurements, papers.
+# The measurements live outside the repository ($SSR_RESULTS, default ~/ssr-results;
+# bench/scripts/runs.py); the bitstreams that went on a board are kept in
+# fpga/build/rev/ (and each baseline's build*/rev/), which is ignored with its build.
 
-# Icarus Verilog generated files
-*.out
-*.vvp
-a.out
+# ---------------------------------------------------------------- builds
+# Vivado: fpga/build*, baselines/*/fpga/build*, scarHW's temporary fpga_s* trees
+build*/
+fpga_s*/
+# host software: kernel/bin/<kernel release>, control/bin, bench/bin, baselines' bin/
+bin/
+*.o
+*.so
+*.a
 
-# ModelSim / QuestaSim generated files
-*.wlf
-*.vcd
-*.lxt
-*.lxt2
-*.fsdb
-*.wdb
-
-# Simulation logs
-*.log
-
-# ==============================================================================
-# 2. Xilinx Vivado (Future Proofing)
-# ==============================================================================
-# Vivado generated logs
-vivado*.log
-vivado*.jou
-vivado*.str
-hs_err_*.log
-
-# Vivado project files and directories
+# ---------------------------------------------------------------- Vivado
+*.bit
+*.bin
+*.dcp
+*.xsa
+*.jou
+*.str
 .Xil/
-xsim.dir/
 *.cache/
 *.hw/
 *.ip_user_files/
 *.runs/
 *.sim/
+hs_err_*.log
 
-# SDK generated files
-*.sdk/
-*.xsa
+# ---------------------------------------------------------------- simulation
+sim_build*/
+results.xml
+*.out
+*.vvp
+*.vcd
+*.fst
+*.lxt
+*.lxt2
+*.ghw
+*.wlf
+*.fsdb
+*.wdb
+*.log
+iverilog_dump.v
+cocotb_iverilog_dump.v
+# wave-viewer state (Surfer, GTKWave)
+*.ron
+*.gtkw
+fpga/tb/ssr_dataplane/ssr_dataplane.\*
 
-# Bitstream and programming files
-*.dcp
-*.bit
-*.bin
+# ---------------------------------------------------------------- documents
+# the design records stay private (not on GitHub); the baselines' papers and every
+# figure are not ours to version
+docs/
+design.md
+bench/EVALUATION.md
+bench/POSITIONING.md
+CLAUDE.md
+*.pdf
 
-# ==============================================================================
-# 3. Editors & OS System Files
-# ==============================================================================
-# macOS
-.DS_Store
-.AppleDouble
-.LSOverride
-
-# VS Code
-.vscode/
-.venv/
+# ---------------------------------------------------------------- Python, editors
 __pycache__/
 *.pyc
-
-# JetBrains (IntelliJ, CLion, etc.)
+.pytest_cache/
+.venv/
+.tox/
+.slang/
+.vscode/
 .idea/
+.claude/
 *.iml
-
-# Vim / Emacs swap files
 *~
 *.swp
 *.swo
-
-# ==============================================================================
-# 4. C/C++ Host Software (Driver side)
-# ==============================================================================
-# Object files
-*.o
-*.obj
-
-# Dynamic Libraries
-*.so
-*.dylib
-*.dll
-
-# ==============================================================================
-# 5. CMAKE Build System
-# ==============================================================================
-
-.slang
-.venv
-.vscode
-.tox
-prototype/fpga/tb/ssr_dataplane/build/
-prototype/control/build/
-prototype/bench/build/
-prototype/bench/results/
-prototype/control/bin/
-prototype/swssr/bin/
-
-
+.DS_Store

@@ -1,0 +1,584 @@
+diff --git a/bench/Rules.mk b/bench/Rules.mk
+index 5832d6f..e407edd 100644
+--- a/bench/Rules.mk
++++ b/bench/Rules.mk
+@@ -1,7 +1,7 @@
+ d := $(dir $(lastword $(MAKEFILE_LIST)))
+ 
+ SRCS += $(addprefix $(d), \
+-	client.cc benchmark.cc replica.cc)
++	client.cc benchmark.cc replica.cc openloop.cc)
+ 
+ OBJS-benchmark := $(o)benchmark.o \
+                   $(LIB-message) $(LIB-latency)
+@@ -10,4 +10,7 @@ $(d)client: $(o)client.o $(OBJS-spec-client) $(OBJS-vr-client) $(OBJS-fastpaxos-
+ 
+ $(d)replica: $(o)replica.o $(OBJS-spec-replica) $(OBJS-vr-replica) $(OBJS-fastpaxos-replica) $(OBJS-unreplicated-replica) $(OBJS-nopaxos-replica) $(LIB-udptransport)
+ 
+-BINS += $(d)client $(d)replica
++# open-loop Poisson load (SSR E1 baseline): its own threads, no benchmark lib
++$(d)openloop: $(o)openloop.o $(OBJS-nopaxos-client) $(LIB-udptransport)
++
++BINS += $(d)client $(d)replica $(d)openloop
+diff --git a/bench/openloop.cc b/bench/openloop.cc
+new file mode 100644
+index 0000000..2d9222a
+--- /dev/null
++++ b/bench/openloop.cc
+@@ -0,0 +1,251 @@
++// -*- mode: c++; c-file-style: "k&r"; c-basic-offset: 4 -*-
++/*
++ * openloop.cc - open-loop Poisson load on NOPaxos, measured like SSR's
++ * ssr-bench (the baseline of SSR's E1, ~/SSR/bench/EVALUATION.md).
++ *
++ *   openloop -c conf -m nopaxos -r RATE -s SECONDS [-T threads] [-C cpu,cpu,...]
++ *            [-P clients-per-thread] [-b request-bytes] [-N node]
++ *
++ * bench/client is closed loop: each client object waits for its reply before
++ * the next request, so a loaded system slows the offered load down and its
++ * queueing never shows (coordinated omission). Here requests ARRIVE on a
++ * Poisson schedule (RATE per second over the process, spread over T threads),
++ * whatever the system does; an arrival takes an idle client object from the
++ * thread's pool (-P; NOPaxos allows one outstanding request per client), or
++ * waits in the thread's queue for one. Latency runs from the scheduled arrival
++ * to the reply, so the queue's wait counts, as it does in ssr-bench.
++ *
++ * Every thread has its own UDPTransport and drives it itself (Poll(): drain
++ * the sockets, run due timers) between arrivals; with NOPAXOS_BUSY_POLL=1 the
++ * sockets busy-poll the NIC. A request is -b bytes (default 64: one 64-B
++ * command, the granularity SSR's throughput is counted in).
++ *
++ * Output: one `SUMMARY key=value ...` line with ssr-bench's keys
++ * (bench/scripts/runs.py reads them): proposed = requests offered, rejected =
++ * arrivals dropped because a thread's queue was full (1M), committed,
++ * offered_rps, committed_rps, lost = requests still outstanding 2 s after the
++ * end, sched_lag_max_us = how late the generator saw an arrival (a generator
++ * behind its schedule measures itself), lat_* in us. Keys that have no
++ * meaning here (records, torn, seen_late, ...) are 0.
++ */
++
++#include "lib/configuration.h"
++#include "lib/message.h"
++#include "lib/udptransport.h"
++#include "nopaxos/client.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <deque>
++#include <map>
++#include <mutex>
++#include <fstream>
++#include <random>
++#include <thread>
++#include <vector>
++#include <pthread.h>
++#include <sched.h>
++#include <time.h>
++#include <unistd.h>
++
++static uint64_t
++NowNs()
++{
++    timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++// latency histogram: 100 ns bins to 400 ms, then one overflow count
++static const uint64_t BIN_NS = 100;
++static const size_t BINS = 4000000;
++
++struct ThreadStats {
++    std::vector<uint32_t> hist;
++    uint64_t offered = 0, rejected = 0, committed = 0, outstanding = 0, overflow = 0;
++    uint64_t sumNs = 0, minNs = UINT64_MAX, maxNs = 0;
++    uint64_t lagMaxNs = 0, late = 0;
++    std::vector<uint32_t> slowAt;   // arrival of every request over 1 ms, ms after t0: when the stalls are
++};
++
++static void
++RunThread(const specpaxos::Configuration *config, double rate, uint64_t t0, uint64_t t1,
++          int cpu, int pool, size_t reqBytes, unsigned seed, ThreadStats *st)
++{
++    if (cpu >= 0) {
++        cpu_set_t set;
++        CPU_ZERO(&set);
++        CPU_SET(cpu, &set);
++        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
++    }
++    st->hist.assign(BINS, 0);
++
++    // One thread at a time: every UDPTransport runs libevent's global thread
++    // setup (evthread_use_pthreads), and two at once is a fatal libevent error
++    // (a client aborted so on gpu-02, 2026-10-07).
++    static std::mutex setupLock;
++    std::unique_lock<std::mutex> setup(setupLock);
++    UDPTransport transport(0, 0, 0);
++    std::vector<specpaxos::Client *> idle;
++    for (int i = 0; i < pool; i++) {
++        idle.push_back(new specpaxos::nopaxos::NOPaxosClient(*config, &transport));
++    }
++    setup.unlock();
++    const int poolSize = (int)idle.size();
++    const std::string request(reqBytes, 'x');
++    std::deque<uint64_t> queue;
++    const size_t QMAX = 1000000;
++
++    std::mt19937_64 rng(seed);
++    std::uniform_real_distribution<double> uni(0.0, 1.0);
++    const double meanNs = 1e9 / rate;
++    uint64_t next = t0;
++
++    const uint64_t start = t0;
++    while (NowNs() < t0) {
++        transport.Poll();
++    }
++    for (;;) {
++        uint64_t now = NowNs();
++        // the schedule: every arrival due by now enters the queue
++        while (next <= now && next < t1) {
++            uint64_t lag = now - next;
++            if (lag > st->lagMaxNs) st->lagMaxNs = lag;
++            if (lag > 20000) st->late++;
++            st->offered++;
++            if (queue.size() >= QMAX) {
++                st->rejected++;
++            } else {
++                queue.push_back(next);
++            }
++            next += (uint64_t)(-std::log(1.0 - uni(rng)) * meanNs);
++        }
++        // waiting arrivals to idle client objects
++        while (!queue.empty() && !idle.empty()) {
++            specpaxos::Client *c = idle.back();
++            idle.pop_back();
++            uint64_t arrived = queue.front();
++            queue.pop_front();
++            c->Invoke(request, [st, c, arrived, start, &idle](const std::string &, const std::string &) {
++                uint64_t l = NowNs() - arrived;
++                if (l > 1000000) st->slowAt.push_back((uint32_t)((arrived - start) / 1000000));
++                size_t b = l / BIN_NS;
++                if (b < BINS) st->hist[b]++; else st->overflow++;
++                st->sumNs += l;
++                if (l < st->minNs) st->minNs = l;
++                if (l > st->maxNs) st->maxNs = l;
++                st->committed++;
++                idle.push_back(c);
++            });
++        }
++        transport.Poll();
++        if (now >= t1 && queue.empty() && (int)idle.size() == poolSize) {
++            break;
++        }
++        if (now >= t1 + 2000000000ULL) {   // give up on what has not come back in 2 s
++            st->outstanding = poolSize - idle.size() + queue.size();
++            break;
++        }
++    }
++}
++
++static void
++Usage(const char *p)
++{
++    fprintf(stderr, "usage: %s -c conf -m nopaxos -r RATE -s SECONDS [-T threads] [-C cpu,...] "
++            "[-P clients-per-thread] [-b request-bytes] [-N node]\n", p);
++    exit(1);
++}
++
++int
++main(int argc, char **argv)
++{
++    const char *confPath = NULL;
++    double rate = 0, seconds = 0;
++    int threads = 1, pool = 64, node = 0;
++    size_t reqBytes = 64;
++    std::vector<int> cpus;
++    int opt;
++    while ((opt = getopt(argc, argv, "c:m:r:s:T:C:P:b:N:")) != -1) {
++        switch (opt) {
++        case 'c': confPath = optarg; break;
++        case 'm': if (std::string(optarg) != "nopaxos") Usage(argv[0]); break;
++        case 'r': rate = atof(optarg); break;
++        case 's': seconds = atof(optarg); break;
++        case 'T': threads = atoi(optarg); break;
++        case 'P': pool = atoi(optarg); break;
++        case 'b': reqBytes = atoi(optarg); break;
++        case 'N': node = atoi(optarg); break;
++        case 'C': {
++            std::string s(optarg);
++            size_t pos = 0;
++            while (pos < s.size()) {
++                size_t e = s.find(',', pos);
++                cpus.push_back(atoi(s.substr(pos, e - pos).c_str()));
++                if (e == std::string::npos) break;
++                pos = e + 1;
++            }
++            break;
++        }
++        default: Usage(argv[0]);
++        }
++    }
++    if (!confPath || rate <= 0 || seconds <= 0 || threads < 1) Usage(argv[0]);
++    std::ifstream cs(confPath);
++    if (cs.fail()) Usage(argv[0]);
++    specpaxos::Configuration config(cs);
++
++    // a common start 200 ms ahead: the threads set up, then begin together
++    uint64_t t0 = NowNs() + 200000000ULL;
++    uint64_t t1 = t0 + (uint64_t)(seconds * 1e9);
++    std::vector<ThreadStats> stats(threads);
++    std::vector<std::thread> ts;
++    for (int i = 0; i < threads; i++) {
++        int cpu = i < (int)cpus.size() ? cpus[i] : -1;
++        ts.emplace_back(RunThread, &config, rate / threads, t0, t1, cpu, pool, reqBytes,
++                        (unsigned)(t0 ^ (i * 0x9E3779B9u) ^ getpid()), &stats[i]);
++    }
++    for (auto &t : ts) t.join();
++
++    ThreadStats all;
++    all.hist.assign(BINS, 0);
++    for (auto &s : stats) {
++        for (size_t b = 0; b < BINS; b++) all.hist[b] += s.hist[b];
++        all.offered += s.offered; all.rejected += s.rejected; all.committed += s.committed;
++        all.outstanding += s.outstanding; all.overflow += s.overflow; all.sumNs += s.sumNs;
++        all.minNs = std::min(all.minNs, s.minNs); all.maxNs = std::max(all.maxNs, s.maxNs);
++        all.lagMaxNs = std::max(all.lagMaxNs, s.lagMaxNs); all.late += s.late;
++    }
++    // the stalls: requests over 1 ms, by the millisecond they arrived in
++    {
++        std::map<uint32_t, uint32_t> at;
++        for (auto &s : stats) for (uint32_t ms : s.slowAt) at[ms]++;
++        std::string line;
++        int shown = 0;
++        for (auto &kv : at) {
++            if (shown++ == 40) { line += " ..."; break; }
++            line += " " + std::to_string(kv.first) + "ms:" + std::to_string(kv.second);
++        }
++        fprintf(stderr, "SLOW (>1 ms) by arrival ms:%s\n", line.c_str());
++    }
++    auto pct = [&](double q) -> double {     // us, from the histogram
++        uint64_t target = (uint64_t)std::ceil(q * all.committed), seen = 0;
++        for (size_t b = 0; b < BINS; b++) {
++            seen += all.hist[b];
++            if (seen >= target && target > 0) return (b + 0.5) * BIN_NS / 1e3;
++        }
++        return all.maxNs / 1e3;
++    };
++    double sec = seconds;
++    printf("SUMMARY node=%d mode=nopaxos arrivals=poisson interval_ns=%.0f seconds=%.3f proposed=%lu rejected=%lu "
++           "committed=%lu offered_rps=%.1f committed_rps=%.1f records=0 lost=%lu own_unmatched=0 own_synced=1 torn=0 "
++           "seen_late=0 sched_late=%lu sched_stalls=0 sched_lag_max_us=%.1f sched_lag_max_at_s=0 peers=0 "
++           "lat_min=%.2f lat_p50=%.2f lat_p90=%.2f lat_p99=%.2f lat_p999=%.2f lat_max=%.2f lat_mean=%.2f\n",
++           node, 1e9 / rate, sec, all.offered, all.rejected, all.committed, all.offered / sec, all.committed / sec,
++           all.outstanding, all.late, all.lagMaxNs / 1e3,
++           all.committed ? all.minNs / 1e3 : 0.0, pct(0.5), pct(0.9), pct(0.99), pct(0.999), all.maxNs / 1e3,
++           all.committed ? all.sumNs / 1e3 / all.committed : 0.0);
++    fflush(stdout);
++    _exit(0);   // the transports' libevent state is not torn down
++}
+diff --git a/lib/udptransport.cc b/lib/udptransport.cc
+index 7eb62c1..fd17084 100644
+--- a/lib/udptransport.cc
++++ b/lib/udptransport.cc
+@@ -49,6 +49,20 @@
+ #include <netdb.h>
+ #include <signal.h>
+ #include <endian.h>
++#include <stdlib.h>
++
++// Busy polling (see udptransport.h). Older libc headers lack the newer options.
++#ifndef SO_BUSY_POLL
++#define SO_BUSY_POLL 46
++#endif
++#ifndef SO_PREFER_BUSY_POLL
++#define SO_PREFER_BUSY_POLL 69
++#endif
++#ifndef SO_BUSY_POLL_BUDGET
++#define SO_BUSY_POLL_BUDGET 70
++#endif
++static const int RX_BATCH = 32;          // datagrams per recvmmsg
++static const int RX_SLOT = 9216;         // one datagram (MAX_UDP_MESSAGE_SIZE and headers)
+ 
+ const size_t MAX_UDP_MESSAGE_SIZE = 9000; // XXX
+ const int SOCKET_BUF_SIZE = 10485760;
+@@ -210,6 +224,13 @@ UDPTransport::UDPTransport(double dropRate, double reorderRate,
+     gettimeofday(&tv, NULL);
+     randomEngine.seed(tv.tv_usec);
+     reorderBuffer.valid = false;
++    const char *bp = getenv("NOPAXOS_BUSY_POLL");
++    busyPoll = bp && atoi(bp) != 0;
++    running = false;
++    rxBufs.resize((size_t)RX_BATCH * RX_SLOT);
++    if (busyPoll) {
++        Notice("Busy polling: sockets drained by recvmmsg, SO_BUSY_POLL on");
++    }
+     if (dropRate > 0) {
+         Warning("Dropping packets with probability %g", dropRate);
+     }
+@@ -285,11 +306,17 @@ UDPTransport::ListenOnMulticastPort(const specpaxos::Configuration
+ 
+     // Increase buffer size
+     n = SOCKET_BUF_SIZE;
+-    if (setsockopt(fd, SOL_SOCKET,
++    // FORCE (root): plain SO_RCVBUF is capped by net.core.rmem_max (~208 KiB
++    // by default, a machine-wide setting we leave alone); with it the
++    // replicas' sockets overflowed in bursts, the drops became gaps and a view
++    // change stalled the cluster (2026-10-07). Fall back without root.
++    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, (char *)&n, sizeof(n)) < 0 &&
++        setsockopt(fd, SOL_SOCKET,
+                    SO_RCVBUF, (char *)&n, sizeof(n)) < 0) {
+         PWarning("Failed to set SO_RCVBUF on socket");
+     }
+-    if (setsockopt(fd, SOL_SOCKET,
++    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, (char *)&n, sizeof(n)) < 0 &&
++        setsockopt(fd, SOL_SOCKET,
+                    SO_SNDBUF, (char *)&n, sizeof(n)) < 0) {
+         PWarning("Failed to set SO_SNDBUF on socket");
+     }
+@@ -300,12 +327,7 @@ UDPTransport::ListenOnMulticastPort(const specpaxos::Configuration
+                canonicalConfig->multicast()->host,
+                canonicalConfig->multicast()->port);
+ 
+-    // Set up a libevent callback
+-    event *ev = event_new(libeventBase, fd,
+-                          EV_READ | EV_PERSIST,
+-                          SocketCallback, (void *)this);
+-    event_add(ev, NULL);
+-    listenerEvents.push_back(ev);
++    PrepareSocket(fd);
+ 
+     // Record the fd
+     multicastFds[canonicalConfig] = fd;
+@@ -356,11 +378,17 @@ UDPTransport::Register(TransportReceiver *receiver,
+ 
+     // Increase buffer size
+     n = SOCKET_BUF_SIZE;
+-    if (setsockopt(fd, SOL_SOCKET,
++    // FORCE (root): plain SO_RCVBUF is capped by net.core.rmem_max (~208 KiB
++    // by default, a machine-wide setting we leave alone); with it the
++    // replicas' sockets overflowed in bursts, the drops became gaps and a view
++    // change stalled the cluster (2026-10-07). Fall back without root.
++    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, (char *)&n, sizeof(n)) < 0 &&
++        setsockopt(fd, SOL_SOCKET,
+                    SO_RCVBUF, (char *)&n, sizeof(n)) < 0) {
+         PWarning("Failed to set SO_RCVBUF on socket");
+     }
+-    if (setsockopt(fd, SOL_SOCKET,
++    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, (char *)&n, sizeof(n)) < 0 &&
++        setsockopt(fd, SOL_SOCKET,
+                    SO_SNDBUF, (char *)&n, sizeof(n)) < 0) {
+         PWarning("Failed to set SO_SNDBUF on socket");
+     }
+@@ -376,11 +404,7 @@ UDPTransport::Register(TransportReceiver *receiver,
+         BindToPort(fd, "", "any");
+     }
+ 
+-    // Set up a libevent callback
+-    event *ev = event_new(libeventBase, fd, EV_READ | EV_PERSIST,
+-                          SocketCallback, (void *)this);
+-    event_add(ev, NULL);
+-    listenerEvents.push_back(ev);
++    PrepareSocket(fd);
+ 
+     // Tell the receiver its address
+     socklen_t sinsize = sizeof(sin);
+@@ -577,15 +601,92 @@ UDPTransport::OrderedMulticast(TransportReceiver *src,
+ void
+ UDPTransport::Run()
+ {
+-    event_base_dispatch(libeventBase);
++    if (!busyPoll) {
++        event_base_dispatch(libeventBase);
++        return;
++    }
++    running = true;
++    while (running) {
++        Poll();
++    }
+ }
+ 
+ void
+ UDPTransport::Stop()
+ {
++    running = false;
+     event_base_loopbreak(libeventBase);
+ }
+ 
++// A socket is either in libevent (sleep in epoll until it is readable) or, when
++// busy polling, in pollFds (drained on every Poll()) with the kernel asked to
++// poll the NIC queue on each receive instead of waiting for its interrupt.
++void
++UDPTransport::PrepareSocket(int fd)
++{
++    if (!busyPoll) {
++        event *ev = event_new(libeventBase, fd, EV_READ | EV_PERSIST,
++                              SocketCallback, (void *)this);
++        event_add(ev, NULL);
++        listenerEvents.push_back(ev);
++        return;
++    }
++    const char *us = getenv("NOPAXOS_BUSY_POLL_US");
++    int n = us ? atoi(us) : 50;
++    if (setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &n, sizeof(n)) < 0) {
++        PWarning("Failed to set SO_BUSY_POLL");
++    }
++    n = 1;
++    if (setsockopt(fd, SOL_SOCKET, SO_PREFER_BUSY_POLL, &n, sizeof(n)) < 0) {
++        PWarning("Failed to set SO_PREFER_BUSY_POLL");
++    }
++    n = 64;
++    if (setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &n, sizeof(n)) < 0) {
++        PWarning("Failed to set SO_BUSY_POLL_BUDGET");
++    }
++    pollFds.push_back(fd);
++}
++
++// Everything the socket holds, RX_BATCH datagrams per system call.
++void
++UDPTransport::Drain(int fd)
++{
++    mmsghdr msgs[RX_BATCH];
++    iovec iov[RX_BATCH];
++    sockaddr_in senders[RX_BATCH];
++    for (int round = 0; round < 8; round++) {   // bounded: timers must not starve
++        for (int i = 0; i < RX_BATCH; i++) {
++            iov[i].iov_base = &rxBufs[(size_t)i * RX_SLOT];
++            iov[i].iov_len = RX_SLOT;
++            memset(&msgs[i].msg_hdr, 0, sizeof(msgs[i].msg_hdr));
++            msgs[i].msg_hdr.msg_iov = &iov[i];
++            msgs[i].msg_hdr.msg_iovlen = 1;
++            msgs[i].msg_hdr.msg_name = &senders[i];
++            msgs[i].msg_hdr.msg_namelen = sizeof(senders[i]);
++        }
++        int n = recvmmsg(fd, msgs, RX_BATCH, MSG_DONTWAIT, NULL);
++        if (n <= 0) {
++            return;
++        }
++        for (int i = 0; i < n; i++) {
++            ProcessPacket(fd, senders[i], msgs[i].msg_hdr.msg_namelen,
++                          (char *)iov[i].iov_base, msgs[i].msg_len);
++        }
++        if (n < RX_BATCH) {
++            return;
++        }
++    }
++}
++
++void
++UDPTransport::Poll()
++{
++    for (size_t i = 0; i < pollFds.size(); i++) {
++        Drain(pollFds[i]);
++    }
++    event_base_loop(libeventBase, EVLOOP_NONBLOCK);
++}
++
+ static void
+ DecodePacket(const char *buf, size_t sz,
+              string &type, string &msg, void **meta_data)
+@@ -626,6 +727,7 @@ void
+ UDPTransport::OnReadable(int fd)
+ {
+     const int BUFSIZE = 65536;
++    int drained = 0;
+ 
+     do {
+         ssize_t sz;
+@@ -640,11 +742,14 @@ UDPTransport::OnReadable(int fd)
+                 break;
+             } else {
+                 PWarning("Failed to receive message from socket");
++                break;
+             }
+         }
+ 
+         ProcessPacket(fd, sender, senderSize, buf, sz);
+-    } while (0);
++        // Everything that is there, not one datagram per epoll wake-up (the
++        // original loop ran once: a wake-up per packet). Bounded so timers run.
++    } while (++drained < 64);
+ }
+ 
+ void
+diff --git a/lib/udptransport.h b/lib/udptransport.h
+index 98d70f7..6084edf 100644
+--- a/lib/udptransport.h
++++ b/lib/udptransport.h
+@@ -78,6 +78,11 @@ public:
+                                   const Message &m) override;
+     void Run() override;
+     void Stop() override;
++    // One pass of the busy-poll loop: drain every socket (recvmmsg, no
++    // waiting), then run whatever libevent has due (timers, signals). For a
++    // caller that drives its own loop (bench/openloop).
++    void Poll();
++    bool BusyPolling() const { return busyPoll; }
+     int Timer(uint64_t ms, timer_callback_t cb) override;
+     bool CancelTimer(int id) override;
+     void CancelAllTimers() override;
+@@ -106,6 +111,18 @@ private:
+     int dscp;
+ 
+     event_base *libeventBase;
++    // Busy polling (env NOPAXOS_BUSY_POLL=1; SSR E1 baseline, 2026-10-07):
++    // the sockets are not in libevent; Run() spins on Poll() instead of
++    // sleeping in epoll, and each socket asks the kernel to busy-poll the NIC
++    // queue itself (SO_BUSY_POLL / SO_PREFER_BUSY_POLL), so no interrupt and
++    // no wake-up stand between a packet and its processing. The protocol is
++    // untouched.
++    bool busyPoll;
++    bool running;
++    std::vector<int> pollFds;
++    std::vector<char> rxBufs;
++    void PrepareSocket(int fd);
++    void Drain(int fd);
+     std::vector<event *> listenerEvents;
+     std::vector<event *> signalEvents;
+     std::map<int, TransportReceiver*> receivers; // fd -> receiver
+diff --git a/nopaxos/client.cc b/nopaxos/client.cc
+index 3c60390..f035a3a 100644
+--- a/nopaxos/client.cc
++++ b/nopaxos/client.cc
+@@ -134,8 +134,11 @@ NOPaxosClient::ReceiveMessage(const TransportAddress &remote,
+                               const string &data,
+                               void *meta_data)
+ {
+-    static proto::ReplyMessage reply;
+-    static proto::UnloggedReplyMessage unloggedReply;
++    // thread_local: openloop runs a transport and its clients per thread; a
++    // static shared by all of them was parsed into by two threads at once
++    // (PANIC msg.has_reply(), 2026-10-07)
++    static thread_local proto::ReplyMessage reply;
++    static thread_local proto::UnloggedReplyMessage unloggedReply;
+ 
+     if (type == reply.GetTypeName()) {
+         reply.ParseFromString(data);
+diff --git a/nopaxos/replica.h b/nopaxos/replica.h
+index 5a529ed..eeb8b7a 100644
+--- a/nopaxos/replica.h
++++ b/nopaxos/replica.h
+@@ -32,6 +32,8 @@
+ #ifndef _NOPAXOS_REPLICA_H_
+ #define _NOPAXOS_REPLICA_H_
+ 
++#include <cstdlib>
++
+ #include "lib/configuration.h"
+ #include "common/log.h"
+ #include "common/replica.h"
+@@ -124,7 +126,13 @@ private:
+     Timeout *startViewTimeout;
+     const int START_VIEW_TIMEOUT = 100;
+     Timeout *syncTimeout;
+-    const int SYNC_TIMEOUT = 1000;
++    // The sync interval (ms), env NOPAXOS_SYNC_MS, the original 1000 by
++    // default. Followers execute the ops of a whole interval at its sync point:
++    // at 20-60k ops/s a 1 s interval stalled every replica's loop 3-7 ms once a
++    // second, and every request waiting then (SSR E1 baseline, 2026-10-07). A
++    // shorter interval spreads the same work into short pauses; the protocol is
++    // unchanged.
++    const int SYNC_TIMEOUT = [] { const char *e = getenv("NOPAXOS_SYNC_MS"); return e ? atoi(e) : 1000; }();
+     Timeout *leaderSyncHeardTimeout;
+     const int LEADER_SYNC_HEARD_TIMEOUT = 2000;
+ 

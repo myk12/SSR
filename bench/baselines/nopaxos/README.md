@@ -1,0 +1,68 @@
+# NOPaxos
+
+The NOPaxos baseline of SSR's comparison (E1): the
+original UW NOPaxos (`bench/build/nopaxos/NOPaxos` after `fetch.sh`, kernel UDP + libevent), its ordered
+multicast sequenced by the Tofino (ncs-fabric `software/switch/tofino/p4src/nopaxos_tofino.p4`),
+on the same switch and Corundum cards as SSR, measured open loop like SSR.
+
+Host dependencies (Debian/Ubuntu, apt): `./setenv_nopaxos.sh`.
+`cluster.conf` is the cluster; `sequencer.conf` is for the end-host
+sequencer, unused with the Tofino sequencer.
+
+## Setup (2026-10-07)
+
+- **Replicas**: fpga5 / fpga7 / fpga8 (inet-p4lab-14 / gpu-01 / gpu-02), the p1 port
+  of each, one pinned core each. **Clients**: one `bench/openloop` per replica host on
+  the same card's p2 port (in the p1 namespace the group address must be local for
+  the replica to bind it, and a client there would deliver its requests to itself).
+- **Switch**: program `nopaxos_tofino`, then
+  `python3 -m ops.tofino_setup --p4-prog nopaxos_tofino --mode ports,nopaxos_flat`
+  (ncs-fabric `software/switch/tofino/bfrt/experiments/apply_nopaxos_flat.py`, topo.yaml's `nopaxos` section): every
+  server port in one leaf (one switch hop, as SSR's frames), a multicast group of the
+  replicas' ports, one sequencer entry per client port, and the sequence register
+  cleared. `replicas.sh start` runs that mode itself before every start: the
+  program writes a fixed session id, so replicas restarted against a register that
+  kept counting see only gaps and commit nothing.
+- **Hosts**: group address 177.0.0.255/32 on each replica's p1, a static neighbour for
+  it on each client's p2; every replica NIC delivers into ONE receive queue (RSS
+  indirection all to queue 0, set by `replicas.sh start`): with 32-48 queues the three
+  clients' requests were spread over cores, reached the replicas out of sequence and
+  all three crashed at once. The GPU servers lack two libraries of the binaries
+  (`bench/build/nopaxos/compat-lib`, copies from -14, used through LD_LIBRARY_PATH); root cannot read
+  the NFS tree, so the binaries run from /var/tmp/$USER/nopaxos.
+
+## What was changed in NOPaxos (the protocol is not)
+
+| change | file | why |
+|---|---|---|
+| busy polling: sockets drained by `recvmmsg`, `SO_BUSY_POLL` + `SO_PREFER_BUSY_POLL`, `Run()` spins on `Poll()` (env `NOPAXOS_BUSY_POLL=1`, replicas only) | lib/udptransport.{h,cc} | no interrupt and no wake-up between a packet and its processing: one-request latency 71-77 -> 32-37 us |
+| epoll mode drains a socket per wake-up (was one datagram per epoll round) | lib/udptransport.cc | fewer wake-ups |
+| `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` for the 10 MB buffers | lib/udptransport.cc | `SO_RCVBUF` is capped by rmem_max (~208 KiB); bursts overflowed it, drops became gaps, a view change stalled the cluster |
+| sync interval from env `NOPAXOS_SYNC_MS` (default the original 1000; we run 10) | nopaxos/replica.h | followers execute a whole interval's ops at its sync point: a 1 s interval stalled every replica 3-7 ms once a second (p99.9 3.6 ms at 60k req/s -> ~0.1 ms) |
+| the client's reply parse buffers `thread_local` | nopaxos/client.cc | a function-static shared by threads (openloop runs one transport per thread) |
+| `bench/openloop`: open-loop Poisson clients, a pool of client objects per thread, latency from the scheduled arrival, ssr-bench's SUMMARY line | bench/openloop.cc, bench/Rules.mk | bench/client is closed loop (coordinated omission) and single-threaded |
+
+## Running
+
+    replicas.sh start|stop|status       # BUSY=1 SYNC_MS=10 by default
+    openloop_point.sh RATE_PER_HOST SECONDS OUTDIR
+    sweep.sh CAPACITY_TOTAL [SECONDS] [LOAD% ...]
+
+`BYTES=1344 TAG=nopaxos_batch sweep.sh 125000 20` runs SSR's E1 ladder (10..90, 99, 110 % of 125k requests/s over
+the three clients, 21 x 64-B commands a request: 1344 B, the most a 1500-B MTU takes
+unfragmented, the datagram is 1454 B) and writes `~/ssr-results/e1_comparison/<stamp>_nopaxos_batch/`
+(SSR's sweep.tsv columns), so `e1_plot.py --system SSR=ssr --system NOPaxos=nopaxos_batch
+--xlog --log` draws both. Without BYTES a request is one 64-B command (capacity 160k).
+
+## Results
+
+- Capacity ~150-170k requests/s (64-B requests) over the three clients: 150k holds
+  (p50 72 / p99 240 us), 180k queues without bound. The replica's time is the kernel's
+  UDP path (system calls, NAPI, skbs, copies); a replica is single-threaded by design.
+- E1 run 2026-10-07 21:41 (`e1_comparison/20261007_214134_nopaxos`): p50 33-38 us at
+  10 %, 73-90 us at 90 %; p99.9 0.1 ms -> 6.4 ms and max 0.9 -> 8.2 ms from 10 to 90 %;
+  at 99 / 110 % latency queues to 0.6 / 2.8 s.
+- Batched, the E1 series (2026-10-07 21:59, `e1_comparison/20261007_215953_nopaxos_batch`):
+  21 commands a request, capacity 125k requests/s = 2.6 Mops/s; p50 37 us at 10 %, 74 us
+  at 90 %, 93 us at 99 %; worst-node p99.9 0.16 -> 12 ms and max 2.7 -> 14 ms from 10 to 90 %.
+  ~70x below SSR's command rate.
