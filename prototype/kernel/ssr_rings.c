@@ -242,7 +242,7 @@ void ssr_rings_free(struct mqnic_app_ssr *ssr)
 void ssr_rings_hw_setup(struct mqnic_app_ssr *ssr)
 {
 	mutex_lock(&ssr->lock);
-	ssr_writel(ssr, SSR_REG_CORE_CONTROL, 0);
+	ssr_core_stop(ssr);
 	ssr_writel(ssr, SSR_REG_DLV_CONTROL, 0);
 	ssr_writel(ssr, SSR_REG_PROP_CONTROL, 0);
 
@@ -270,7 +270,7 @@ void ssr_rings_hw_setup(struct mqnic_app_ssr *ssr)
 void ssr_rings_hw_teardown(struct mqnic_app_ssr *ssr)
 {
 	mutex_lock(&ssr->lock);
-	ssr_writel(ssr, SSR_REG_CORE_CONTROL, 0);
+	ssr_core_stop(ssr);
 	ssr_writel(ssr, SSR_REG_PROP_CONTROL, 0);
 	ssr_writel(ssr, SSR_REG_DLV_CONTROL, 0);
 	mutex_unlock(&ssr->lock);

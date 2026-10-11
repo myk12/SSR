@@ -30,8 +30,9 @@ module ssr_core (
     input wire                              clk,
     input wire                              rst,
     // ---- the control plane (ssr_csr) -----------------------------------
-    // i_enable is a level: low stops the clock work and the protocol. Reboot
-    // forgets the halt and the installed run. An activation is requested by
+    // i_enable is a level: low stops the clock work and the protocol - at the
+    // next round boundary if the node is running (see THE STOP below), at once
+    // otherwise. Reboot stops at once and forgets the halt and the installed run. An activation is requested by
     // holding i_activate_pending; the core takes it at the first round start at
     // or past i_cfg_effective_round and says so on o_activate_taken. ssr_csr
     // keeps the i_cfg_* values still while the request is pending.
@@ -52,6 +53,15 @@ module ssr_core (
     input wire [31:0]                       i_cfg_tx_start_ns,      // control frame out
     input wire [31:0]                       i_cfg_ctrl_deadline_ns, // control frames in by; evaluate
     input wire [31:0]                       i_cfg_pay_cutoff_ns,    // no fragment starts after
+
+    // ---- the host watchdog (ssr_csr 0x12C, 0x130) ------------------------
+    // Rounds without a kick after which a running node leaves at the next
+    // boundary, as if its enable had been cleared (0 = off). The control plane
+    // kicks; a node whose control plane is gone fences itself, and its peers
+    // see a clean leave (docs/count_ack.md section 12).
+    input wire [23:0]                       i_cfg_watchdog_rounds,
+    input wire                              i_watchdog_kick,
+    output wire                             o_watchdog_fired,      // sticky until a reboot or an activation
 
     // PTP timestamp interface
     input wire [47:0]                       i_ptp_tod_sec,
@@ -104,6 +114,12 @@ module ssr_core (
     output wire [31:0]                      o_rx_run_id,     // the run frames must claim
     output wire [7:0]                       o_rx_sound_set,  // whose control frames are still believed
 
+    // ---- our ack vector about the previous round (ssr_presence_tracker) -------
+    // Read only to freeze it into the halt record: the control plane's recovery
+    // needs the halting node's row for the round it halted on, and the tracker
+    // forgets it four rounds later (verify/README.md, the recovery rule).
+    input wire [63:0]                       i_self_ack,
+
     // ---- trusted peers, from ssr_rx_engine ---------------------------------
     // One pulse per peer control frame that cleared every rung, the last of
     // which is "its ack vector equals ours". That makes the peer a WITNESS for
@@ -121,11 +137,33 @@ module ssr_core (
     output reg                              o_commit_valid,
     output reg [63:0]                       o_commit_round_id,
     output reg [7:0]                        o_commit_set,
+    // The sound set the evaluation compared under - the one in force before
+    // this decision. What was committed of node k is our count for it if k is
+    // in this set and nothing otherwise: a node outside it was dropped earlier,
+    // its fragments were left out of every comparison and are left out of the
+    // commit too (ssr_verdict_dma_writer masks the record's counts with it).
+    output reg [7:0]                        o_commit_used_set,
     // last_ctrl_ts for the verdict record: when the latest control frame that
     // made a witness for the committed round was taken (4-byte stamp,
     // ssr_packet.vh), 0 if only we were. Its margin to the control deadline is
     // the margin ctrl_prop leaves (docs/rev104.md 4.4).
     output reg [31:0]                       o_commit_last_ctrl_ts = 32'd0,
+
+    // ---- the core's other state changes, for the verdict ring -------------
+    // One pulse per event, never on the cycle of a commit: a halt (an
+    // evaluation's or a time fault's), a leave (the stop or the watchdog at a
+    // boundary, or an activation that excludes us) and a join (an activation
+    // taking effect). The host - application and control plane alike - reads
+    // them in the same ordered stream as the commits (ssr_verdict.vh, KIND).
+    output reg                              o_event_valid = 1'b0,
+    output reg [1:0]                        o_event_kind = 2'd0,      // SSRV_KIND_HALT / _LEAVE / _JOIN
+    output reg [7:0]                        o_event_reason = 8'd0,    // HALT_* or SSRV_LEAVE_*
+    output reg [63:0]                       o_event_round_id = 64'd0,
+    output reg [31:0]                       o_event_run_id = 32'd0,
+    output reg [7:0]                        o_event_set = 8'd0,       // halt: set produced; leave: set in force; join: membership
+    output reg [7:0]                        o_event_witness = 8'd0,   // halt: who agreed with us
+    output reg [7:0]                        o_event_used_set = 8'd0,  // halt: the set compared under
+    output reg [63:0]                       o_event_row = 64'd0,      // halt: our ack vector
 
     output wire                             o_halt,
     output wire                             o_time_fault,
@@ -141,6 +179,14 @@ module ssr_core (
     output wire [7:0]                       o_halt_membership,
     output wire [7:0]                       o_halt_sound_set,
     output wire [7:0]                       o_halt_prev_sound_set,
+    // Our ack vector at the halt: about HALT_ROUND for an evaluation's halt
+    // (reasons 1-5), about the round before HALT_ROUND for a time fault (6),
+    // which halts in the middle of the open round.
+    output wire [63:0]                      o_halt_self_ack,
+    // In S_RUN: on the wire. Stays high after i_enable falls until the round
+    // boundary that ends the run; ssr_csr keeps the configuration still until
+    // it drops.
+    output wire                             o_running,
     output wire [63:0]                      o_round_count,
     output wire [63:0]                      o_commit_count,
     output wire [31:0]                      o_halt_count,
@@ -191,7 +237,13 @@ reg [7:0]   halt_witness_reg         = 8'd0;
 reg [7:0]   halt_membership_reg      = 8'd0;
 reg [7:0]   halt_sound_set_reg       = 8'd0;
 reg [7:0]   halt_previous_sound_set_reg  = 8'd0;
+reg [63:0]  halt_self_ack_reg        = 64'd0;
 reg [63:0]  commit_count_reg         = 64'd0;
+// the host watchdog: rounds since the last kick while running
+reg [23:0]  wd_count_reg             = 24'd0;
+reg         wd_fired_reg             = 1'b0;
+// a time fault's halt event, sent the cycle after (it may land on a commit's)
+reg         tf_event_pending_reg     = 1'b0;
 reg [31:0]  halt_count_reg           = 32'd0;
 // Set when an activation was consumed but the named config did not include this
 // node. Without it that path is silent and looks identical to "never activated".
@@ -207,6 +259,8 @@ assign o_halt_witness         = halt_witness_reg;
 assign o_halt_membership      = halt_membership_reg;
 assign o_halt_sound_set       = halt_sound_set_reg;
 assign o_halt_prev_sound_set  = halt_previous_sound_set_reg;
+assign o_halt_self_ack        = halt_self_ack_reg;
+assign o_watchdog_fired       = wd_fired_reg;
 assign o_round_count          = round_count;
 assign o_commit_count         = commit_count_reg;
 assign o_halt_count           = halt_count_reg;
@@ -244,7 +298,19 @@ reg [31:0]      time_fault_count_reg = 32'd0;
 reg             time_fault_previous_reg = 1'b0;
 reg [63:0]      round_count_reg = 64'd0;
 
-wire timing_running = i_enable && i_ptp_time_valid;
+// THE STOP. Software clearing i_enable while the node is running ends the run
+// at the next round boundary, not on the spot: the round in progress keeps its
+// control frame, its payload up to the cutoff and its evaluation, and from the
+// boundary on the node is silent. Every fragment it started was therefore
+// whole at every peer, and the peers see a node whose control frame of the next
+// round never comes: they agree on its counts, commit its last round and drop
+// it at that evaluation - a clean leave, never a half round (the control plane
+// fences a node this way). Until the boundary the clock must keep running, so
+// the enable the timing sees is held high while the run lasts. Reboot is the
+// immediate stop.
+wire state_running;                         // state_reg == S_RUN, below
+wire core_enable    = i_enable || (state_running && !i_reboot);
+wire timing_running = core_enable && i_ptp_time_valid;
 
 // second counter: normal increment vs jump
 wire second_changed     = second_valid_reg && (i_ptp_tod_sec != previous_second_reg);
@@ -501,7 +567,26 @@ assign o_ctrl_end_pulse     = ctrl_end_pulse_reg && protocol_active;
 // its header. Naming it a window would invite someone to put a time bound back
 // into it, which is exactly what the rate cap made unnecessary.
 assign o_rx_pay_enable      = protocol_active;
-assign o_tx_pay_open        = tx_pay_open_active && protocol_active;
+// THE ROUND BEFORE A RECONFIGURATION CARRIES NO PAYLOAD. An activation at
+// round E resets the pipeline, so round E-1 is never evaluated: whatever was
+// sent in it would never be committed - proposals taken from the ring and
+// lost. With an activation pending for E, the payload window stays shut from
+// round E-1 on; the proposals wait in the ring and go out in E, under the new
+// run (docs/count_ack.md section 12). Registered: a 64-bit compare does not
+// belong on the tx engine's path, and a cycle's delay at a boundary is inside
+// the dead time before the first fragment anyway.
+// The value for the round about to open is computed a round ahead and taken on
+// the edge that opens it, so the window is shut from that round's first cycle.
+reg reconfig_quiet_reg = 1'b0;
+reg reconfig_quiet_next_reg = 1'b0;     // the same, for the round after this one
+always @(posedge clk) begin
+    reconfig_quiet_next_reg <= i_activate_pending && (round_id_reg + 64'd2 >= i_cfg_effective_round);
+    if (round_boundary_hit || second_advanced)          // round_id_reg moves on this edge
+        reconfig_quiet_reg <= reconfig_quiet_next_reg;
+    else
+        reconfig_quiet_reg <= i_activate_pending && (round_id_reg + 64'd1 >= i_cfg_effective_round);
+end
+assign o_tx_pay_open        = tx_pay_open_active && protocol_active && !reconfig_quiet_reg;
 assign o_time_fault         = time_fault;
 assign o_time_fault_count   = time_fault_count_reg;
 
@@ -558,6 +643,16 @@ localparam [3:0] HALT_NO_SOUND_SET      = 4'd3;
 localparam [3:0] HALT_SELF_EXCLUDED     = 4'd4;
 localparam [3:0] HALT_SOUND_SET_GREW    = 4'd5;
 localparam [3:0] HALT_TIME_FAULT        = 4'd6;
+
+// event kinds and leave reasons: ssr_verdict.vh's SSRV_KIND_* / SSRV_LEAVE_*
+localparam [1:0] EV_HALT  = 2'd1;
+localparam [1:0] EV_LEAVE = 2'd2;
+localparam [1:0] EV_JOIN  = 2'd3;
+localparam [7:0] LEAVE_STOP     = 8'd1;     // software cleared the enable
+localparam [7:0] LEAVE_WATCHDOG = 8'd2;     // no kick for i_cfg_watchdog_rounds
+localparam [7:0] LEAVE_EXCLUDED = 8'd3;     // an activation named a membership without us
+
+wire wd_expired = (i_cfg_watchdog_rounds != 24'd0) && (wd_count_reg >= i_cfg_watchdog_rounds);
 
 localparam [1:0] S_IDLE          = 2'd0;   // disabled, or waiting for the timing to arm
 localparam [1:0] S_WAIT_ACTIVATE = 2'd1;   // armed, waiting for round_id >= effective round
@@ -682,7 +777,7 @@ wire timing_lost = time_fault || !i_ptp_time_valid;
 // NOT !timing_running: that also covers !i_ptp_time_valid, which is a fault and
 // must reach S_HALT instead. Folding the two together would turn every PTP
 // unlock into a silent, auto-recovering restart.
-wire protocol_stop = i_reboot || !i_enable;
+wire protocol_stop = i_reboot || !core_enable;
 
 // ---------------------------------------------------------------- receive
 // Node.receive's rule - sender inside the current sound set, matching run,
@@ -706,6 +801,7 @@ reg        previous_stage_last_any_reg = 1'b0;
 
 always @(posedge clk) begin
     o_commit_valid <= 1'b0;
+    o_event_valid  <= 1'b0;
 
     // ---- a trusted peer -------------------------------------------------
     // A round-N control frame carries the sender's vector about round N-1, so
@@ -723,7 +819,25 @@ always @(posedge clk) begin
     // the boundary cycle is ambiguous about which round it belongs to, so the
     // shift overwrites it and the packet is dropped. RX is gated to the receive
     // window anyway, which is GUARD_TIME_NS clear of both edges.
-    if (round_start_pulse_reg) begin
+    if (round_start_pulse_reg && (state_reg == S_RUN) && (!i_enable || wd_expired)) begin
+        // THE STOP takes effect here (see SECTION 2): this boundary ends the
+        // run. Nothing of the round now opening goes out, and nothing gathered
+        // so far is evaluated any more. The watchdog stops the same way.
+        state_reg                <= S_IDLE;
+        current_stage_valid_reg  <= 1'b0;
+        previous_stage_valid_reg <= 1'b0;
+        if (i_enable) wd_fired_reg <= 1'b1;
+        o_event_valid    <= 1'b1;
+        o_event_kind     <= EV_LEAVE;
+        o_event_reason   <= i_enable ? LEAVE_WATCHDOG : LEAVE_STOP;
+        o_event_round_id <= round_id_reg;            // the first round it is silent in
+        o_event_run_id   <= current_run_id_reg;
+        o_event_set      <= current_sound_set_reg;
+        o_event_witness  <= 8'd0;
+        o_event_used_set <= current_sound_set_reg;
+        o_event_row      <= 64'd0;
+    end
+    else if (round_start_pulse_reg) begin
         // Activation is checked ahead of the state machine so there is exactly
         // one install site, reachable from both S_WAIT_ACTIVATE (cold start) and
         // S_RUN (live reconfiguration). It takes priority over the boundary
@@ -745,7 +859,18 @@ always @(posedge clk) begin
             o_tx_run_id    <= i_cfg_run_id;
 
             config_excludes_self_reg <= 1'b0;
+            wd_fired_reg <= 1'b0;
             state_reg <= S_RUN;
+
+            o_event_valid    <= 1'b1;
+            o_event_kind     <= EV_JOIN;
+            o_event_reason   <= 8'd0;
+            o_event_round_id <= round_id_reg;        // E: the first round of the new run
+            o_event_run_id   <= i_cfg_run_id;
+            o_event_set      <= i_cfg_membership[7:0] & MEMBER_MASK;
+            o_event_witness  <= 8'd0;
+            o_event_used_set <= i_cfg_membership[7:0] & MEMBER_MASK;
+            o_event_row      <= 64'd0;
         end
         else if (activation_due) begin
             // Named config excludes this node: swallow the request and go quiet
@@ -753,6 +878,16 @@ always @(posedge clk) begin
             // this is distinguishable from "never activated".
             config_excludes_self_reg <= 1'b1;
             state_reg <= S_IDLE;
+
+            o_event_valid    <= 1'b1;
+            o_event_kind     <= EV_LEAVE;
+            o_event_reason   <= LEAVE_EXCLUDED;
+            o_event_round_id <= round_id_reg;
+            o_event_run_id   <= current_run_id_reg;
+            o_event_set      <= i_cfg_membership[7:0] & MEMBER_MASK;
+            o_event_witness  <= 8'd0;
+            o_event_used_set <= current_sound_set_reg;
+            o_event_row      <= 64'd0;
         end
         else begin
         case (state_reg)
@@ -812,6 +947,17 @@ always @(posedge clk) begin
             halt_membership_reg     <= installed_membership_reg;
             halt_sound_set_reg      <= eval_sound_set;
             halt_previous_sound_set_reg <= current_sound_set_reg;
+            halt_self_ack_reg       <= i_self_ack;
+
+            o_event_valid    <= 1'b1;
+            o_event_kind     <= EV_HALT;
+            o_event_reason   <= {4'd0, eval_halt_reason};
+            o_event_round_id <= previous_stage_round_id_reg;
+            o_event_run_id   <= current_run_id_reg;
+            o_event_set      <= eval_sound_set;
+            o_event_witness  <= previous_stage_witness_reg;
+            o_event_used_set <= current_sound_set_reg;
+            o_event_row      <= i_self_ack;
         end else if (eval_commits) begin
             // The sound set derived here is in force from this cycle: a
             // peer that just left it has the rest of its fragments for the
@@ -823,6 +969,7 @@ always @(posedge clk) begin
             o_commit_valid    <= 1'b1;
             o_commit_round_id <= previous_stage_round_id_reg;
             o_commit_set      <= eval_sound_set;
+            o_commit_used_set <= current_sound_set_reg;
             o_commit_last_ctrl_ts <= previous_stage_last_any_reg ? {2'b10, previous_stage_last_ns_reg} : 32'd0;
         end
     end
@@ -839,7 +986,29 @@ always @(posedge clk) begin
         halt_membership_reg     <= installed_membership_reg;
         halt_sound_set_reg      <= current_sound_set_reg;
         halt_previous_sound_set_reg <= current_sound_set_reg;
+        halt_self_ack_reg       <= i_self_ack;
+        tf_event_pending_reg    <= 1'b1;
     end
+    // ... and its event one cycle later, from the record just frozen: this
+    // cycle may already carry an evaluation's commit.
+    if (tf_event_pending_reg) begin
+        tf_event_pending_reg <= 1'b0;
+        o_event_valid    <= 1'b1;
+        o_event_kind     <= EV_HALT;
+        o_event_reason   <= {4'd0, HALT_TIME_FAULT};
+        o_event_round_id <= halt_round_id_reg;
+        o_event_run_id   <= current_run_id_reg;
+        o_event_set      <= halt_sound_set_reg;
+        o_event_witness  <= 8'd0;
+        o_event_used_set <= halt_previous_sound_set_reg;
+        o_event_row      <= halt_self_ack_reg;
+    end
+
+    // ---- the watchdog: rounds without a kick while running -------------
+    if (i_watchdog_kick || (round_start_pulse_reg && activation_fires))
+        wd_count_reg <= 24'd0;
+    else if (round_start_pulse_reg && (state_reg == S_RUN) && !wd_expired)
+        wd_count_reg <= wd_count_reg + 24'd1;
 
     // Reboot is the control plane's way of saying "forget everything"; ssr_csr
     // drops the activation request with it.
@@ -851,6 +1020,7 @@ always @(posedge clk) begin
     end
 
     if (i_reboot) begin
+        wd_fired_reg           <= 1'b0;
         halt_reason_reg        <= HALT_NONE;
         config_excludes_self_reg <= 1'b0;
         current_run_id_reg     <= 32'd0;
@@ -865,6 +1035,11 @@ always @(posedge clk) begin
         o_commit_valid         <= 1'b0;
         o_commit_round_id      <= 64'd0;
         o_commit_set           <= 8'd0;
+        o_commit_used_set      <= 8'd0;
+        o_event_valid          <= 1'b0;
+        tf_event_pending_reg   <= 1'b0;
+        wd_count_reg           <= 24'd0;
+        wd_fired_reg           <= 1'b0;
         current_run_id_reg     <= 32'd0;
         current_sound_set_reg  <= 8'd0;
         installed_membership_reg <= 8'd0;
@@ -879,6 +1054,7 @@ always @(posedge clk) begin
         halt_membership_reg     <= 8'd0;
         halt_sound_set_reg      <= 8'd0;
         halt_previous_sound_set_reg <= 8'd0;
+        halt_self_ack_reg       <= 64'd0;
         commit_count_reg        <= 64'd0;
         halt_count_reg          <= 32'd0;
         config_excludes_self_reg <= 1'b0;
@@ -889,6 +1065,8 @@ assign o_rx_accepted   = rx_accept;
 assign o_rx_run_id     = current_run_id_reg;
 assign o_rx_sound_set  = current_sound_set_reg;
 assign protocol_active = (state_reg == S_RUN);
+assign state_running   = (state_reg == S_RUN);
+assign o_running       = state_running;
 assign o_halt          = (state_reg == S_HALT);
 
 // ================================================================
@@ -900,11 +1078,11 @@ assign o_halt          = (state_reg == S_HALT);
 // and cleared only by a reboot.
 //
 // The record carries the witness mask (HALT_WITNESS): which peers agreed with
-// us in the round that failed, ourselves included. It does not say what the
-// others disagreed about - their vectors never reach this module. The halting
-// node's own vector for that round is still in ssr_presence_tracker for a few
-// rounds; add a latch of the disagreeing vectors in ssr_rx_engine only if the
-// repair path turns out to need them.
+// us in the round that failed, ourselves included, and our own vector for that
+// round with the sound set it was compared under (HALT_SELF_ACK, HALT_SOUND_SET
+// [15:8]): the row the control plane's recovery rule reads from every halted
+// node (verify/README.md). It does not say what the others disagreed about -
+// their vectors never reach this module.
 
 endmodule
 

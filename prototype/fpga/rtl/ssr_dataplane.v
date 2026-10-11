@@ -702,6 +702,7 @@ wire [7:0]  core_rx_sound_set;
 wire        core_commit_valid;
 wire [63:0] core_commit_round_id;
 wire [7:0]  core_commit_set;
+wire [7:0]  core_commit_used_set;
 wire [31:0] core_commit_last_ctrl;
 // Nothing upstream reports PTP lock yet; see the note above.
 wire        core_ptp_time_valid = 1'b1;
@@ -712,6 +713,15 @@ wire [3:0]  core_halt_reason;
 wire [63:0] core_halt_round_id, core_round_count, core_commit_count;
 wire [7:0]  core_halt_witness, core_halt_membership, core_halt_sound_set, core_halt_prev_sound_set;
 wire [31:0] core_halt_count, core_time_fault_count;
+wire [63:0] core_halt_self_ack;
+wire        core_running;
+wire [23:0] csr_watchdog_rounds;
+wire        csr_watchdog_kick, core_watchdog_fired;
+wire        core_event_valid;
+wire [1:0]  core_event_kind;
+wire [7:0]  core_event_reason, core_event_set, core_event_witness, core_event_used_set;
+wire [63:0] core_event_round_id, core_event_row;
+wire [31:0] core_event_run_id;
 
 ssr_core core_inst (
     .clk(clk),
@@ -756,6 +766,8 @@ ssr_core core_inst (
     .o_rx_run_id(core_rx_run_id),
     .o_rx_sound_set(core_rx_sound_set),
 
+    .i_self_ack(pres_prev_ack),
+
     .i_rx_valid(rx_valid),
     .i_rx_node_id(rx_node_id),
     .o_rx_accepted(core_rx_accepted),
@@ -763,7 +775,20 @@ ssr_core core_inst (
     .o_commit_valid(core_commit_valid),
     .o_commit_round_id(core_commit_round_id),
     .o_commit_set(core_commit_set),
+    .o_commit_used_set(core_commit_used_set),
     .o_commit_last_ctrl_ts(core_commit_last_ctrl),
+    .o_event_valid(core_event_valid),
+    .o_event_kind(core_event_kind),
+    .o_event_reason(core_event_reason),
+    .o_event_round_id(core_event_round_id),
+    .o_event_run_id(core_event_run_id),
+    .o_event_set(core_event_set),
+    .o_event_witness(core_event_witness),
+    .o_event_used_set(core_event_used_set),
+    .o_event_row(core_event_row),
+    .i_cfg_watchdog_rounds(csr_watchdog_rounds),
+    .i_watchdog_kick(csr_watchdog_kick),
+    .o_watchdog_fired(core_watchdog_fired),
 
     .o_halt(system_halt),
     .o_time_fault(),
@@ -777,6 +802,8 @@ ssr_core core_inst (
     .o_halt_membership(core_halt_membership),
     .o_halt_sound_set(core_halt_sound_set),
     .o_halt_prev_sound_set(core_halt_prev_sound_set),
+    .o_halt_self_ack(core_halt_self_ack),
+    .o_running(core_running),
     .o_round_count(core_round_count),
     .o_commit_count(core_commit_count),
     .o_halt_count(core_halt_count),
@@ -862,6 +889,7 @@ ssr_tx_engine #(
     .i_tx_run_id(core_tx_run_id),
     .i_tx_pay_open(core_tx_pay_open),
     .i_tx_ack(pres_prev_ack),
+    .i_tx_sound_set(core_rx_sound_set),
 
     .i_buf_rd_data(proposal_buf_rd_data),
     .i_buf_rd_valid(proposal_buf_rd_valid),
@@ -1401,7 +1429,17 @@ ssr_verdict_dma_writer #(
     .i_commit_valid(core_commit_valid),
     .i_commit_round_id(core_commit_round_id),
     .i_commit_set(core_commit_set),
+    .i_commit_used_set(core_commit_used_set),
     .i_commit_last_ctrl_ts(core_commit_last_ctrl),
+    .i_event_valid(core_event_valid),
+    .i_event_kind(core_event_kind),
+    .i_event_reason(core_event_reason),
+    .i_event_round_id(core_event_round_id),
+    .i_event_run_id(core_event_run_id),
+    .i_event_set(core_event_set),
+    .i_event_witness(core_event_witness),
+    .i_event_used_set(core_event_used_set),
+    .i_event_row(core_event_row),
     .i_run_id(core_tx_run_id),
     .i_prop_consumer(proposal_consumer),
 
@@ -1644,6 +1682,11 @@ ssr_csr #(
     .i_halt_membership(core_halt_membership),
     .i_halt_sound_set(core_halt_sound_set),
     .i_halt_prev_sound_set(core_halt_prev_sound_set),
+    .i_halt_self_ack(core_halt_self_ack),
+    .i_core_running(core_running),
+    .o_cfg_watchdog_rounds(csr_watchdog_rounds),
+    .o_watchdog_kick(csr_watchdog_kick),
+    .i_watchdog_fired(core_watchdog_fired),
     .i_round_count(core_round_count),
     .i_commit_count(core_commit_count),
     .i_halt_count(core_halt_count),

@@ -427,7 +427,9 @@ Neither is built. Today the exposure is bounded by host MTU and only matters whe
 host traffic shares the SSR port. (2026-09-25: the host will not use SSR's
 interface in the first deployment, so this stays open.)
 
-**Open: the ack comparison does not mask the sound set.** `ssr_rx_engine`
+**Resolved by section 11 (2026-10-08): the ack comparison now masks the
+sound set, made safe by carrying the sound set in the frame.** The original
+note follows. **Open: the ack comparison does not mask the sound set.** `ssr_rx_engine`
 accepts a control frame only if its whole 64-bit ack equals ours, byte for
 byte, including the bytes of nodes no longer in the sound set. In the round a
 node is dropped, its fragments that arrive before the deadline are still
@@ -467,3 +469,136 @@ the clock skew. With the hop at 2.5 µs against a skew of tens of ns the fabric
 absorbs the skew by itself; the guard stays in the deadline, where a slow peer's
 frame still needs it, and in `pay_gap` and the cutoff, which are relative.
 `tx_start = settle` (32 ns); `derive_round` requires `prop > 2·guard`.
+
+## 11. The sound set in the control frame, and the stop at a round boundary
+
+**Status:** implemented 2026-10-08 (RTL, Icarus, cocotb mirrors, driver; register
+map 0x500). Decided by the author after the exhaustive check in
+`verify/recovery_check.py` (`verify/README.md`).
+
+**The rule.** The control frame of round R+1 carries, at byte 15 (the old row,
+reserved since section 6), the sender's sound set in force when it sent it, the
+one its evaluation of R-1 left. A peer is a witness for R iff its frame clears
+the existing rungs and
+
+```text
+S_k == S_self   and   ack_k masked by S_self == ack_self masked by S_self
+```
+
+where "masked by S" keeps the bytes of the members of S and zeroes the rest.
+What is committed of node k is our count if k is in S (the set the evaluation
+compared under, `ssr_core.o_commit_used_set`) and 0 otherwise; the verdict
+record's `frag_count` is masked the same way (`ssr_verdict_dma_writer`).
+
+**Why the mask.** Section 10's open item: in the round a node is dropped, its
+fragments that land before the evaluation that drops it are still counted (the
+sound rung closes at the evaluation, mid-round), and two survivors may count a
+different number of them. Their vectors then differ in that node's byte, each
+finds no witness, and both halt for nothing. `tb_ssr_dataplane` H5 builds it: a
+fragment of the departing node lands at one survivor before its deadline and at
+the other after its evaluation. With the whole vector compared the DUT halts
+(the bench's negative control); with the mask it commits the round with 0 for
+the departed node.
+
+**Why the sound set must travel with it.** Masking alone (each node masks by its
+own set) breaks agreement: if A still believes C while B has dropped it, A and B
+can each find the other a witness over its own mask and commit different counts
+for C. `verify/recovery_check.py --variant V1` finds it in two rounds (node 2's
+control frames lost to both peers; they drop it, it keeps them; in the next
+round they commit (1,1,0), it commits (1,1,1)). Requiring the sets to be equal
+makes the mask one and the same at every committer of a round: two committers
+share a witness m, m sent one (vector, set), so both committers' sets equal m's
+and both vectors equal m's vector masked by it.
+
+**What else it buys.** Without the set in the frame, a node the others have
+dropped keeps believing them and keeps committing while its row happens to
+match theirs (it stops only when it proposes) - the "ghost". That is safe for
+agreement but breaks the control plane's recovery rule: the ghost can commit a
+round with a witness that had already dropped it, crash, and leave no surviving
+row that names the commit (`--variant V0`). With the set compared, a dropped
+node finds no witness in the next round and halts: exclusion is fail-stop on
+both sides.
+
+**What it costs.** One byte in the control frame, an 8-bit compare and a 64-bit
+AND in the ladder's last rung, a queued 8-bit set per verdict. More conservative
+halts in one corner: if A's control frame reaches B but not C and A then dies,
+B and C hold different sets and halt, where the old rule let them go on.
+
+**The stop at a round boundary.** Clearing `CORE_CONTROL.enable` while the core
+runs no longer stops it on the spot: the round in progress keeps its control
+frame, its payload up to the cutoff and its evaluation, and the run ends at the
+next round boundary (`ssr_core`, THE STOP). Every fragment the node started was
+then whole at every peer, its next control frame never comes, and the peers
+agree on its counts, commit its last round and drop it at that evaluation - a
+clean leave, never a half round. It is how the control plane fences a node.
+`CORE_STATUS` bit 5 (running) stays set until the boundary; the 0x040 block
+refuses writes until it drops; the driver's `SSR_IOC_DISABLE` and every internal
+stop (`ssr_core_stop`: CONFIGURE, ring setup and teardown) wait for it. Reboot
+stays the immediate stop.
+
+**The halt record keeps our row.** `HALT_SELF_ACK` (0x158/0x15C) freezes our ack
+vector at the halt; with `HALT_SOUND_SET[15:8]`, the set it was compared under,
+it is the row the control plane's recovery reads from a halted node
+(`verify/README.md`, the recovery rule). The tracker forgets it four rounds
+later, so it is latched at the evaluation (for a time fault, mid-round: about
+the round before HALT_ROUND).
+
+**Benches.** `tb_ssr_rx_engine` L21 (a sender with another sound set is no
+witness however its ack reads: the V1 step) and L22 (a dropped node's byte does
+not count, a member's does); `tb_ssr_tx_engine` R1 (byte 15 on the control frame,
+zero on fragments); `tb_ssr_verdict_dma_writer` V11 (the record masks with the set
+queued with the decision); `tb_ssr_core_protocol` Tests 10-12 (the stop finishes
+its round and leaves without halting, the configuration stays locked until it
+has, the halt record's row) and a monitor that every commit reports the set in
+force; `tb_ssr_dataplane` H5 and K1 (the stop-then-configure contract). Each new
+check was run against the RTL with its feature removed and fails there.
+
+## 12. What the dataplane gives the control plane's recovery
+
+**Status:** implemented 2026-10-08 (RTL, Icarus, cocotb mirrors, driver, library,
+ssrd). The control plane's side is `control/recovery.md`.
+
+**Events in the record stream.** The verdict ring carries, besides the commits,
+the core's other state changes as records of their own kind (`ssr_verdict.vh`
+byte 60), in round order with the commits, through the same queue: a HALT (the
+evaluation's or a time fault's; the halt record's reason, round, witnesses, the
+set produced and the set compared under, and our row in `frag_count`), a LEAVE
+(the run ended at a boundary: the enable was cleared, the watchdog fired, or an
+activation named a membership without us; the round is the first silent one) and
+a JOIN (an activation took effect: its round E, the new run, the membership). An
+event has no pages and waits for no fence; the core never sends one on a
+commit's cycle (a time fault's halt goes out the cycle after). So the
+application and ssrd learn of a failure in the stream they poll anyway, ~1 us
+after the evaluation, in memory, without a register read or an interrupt: "up
+to round R−1 committed, then halted on R with row X".
+
+**The round before a reconfiguration carries no payload.** An activation at E
+resets the pipeline, so round E−1 is never evaluated (`tb_ssr_core_protocol`'s
+continuity monitor: the first commit of a new run is two rounds after the last
+of the old). Whatever was sent in E−1 - proposals taken from the ring - would
+never be committed. With an activation pending for E, `o_tx_pay_open` stays low
+from E−1's first cycle (computed a round ahead and taken on the edge that opens
+the round); the proposals wait in the ring and go out in E. The cost is one empty
+round per reconfiguration. The driver refuses an activation less than 3 rounds
+ahead (`-ETIME`): it must be pending before E−1 opens.
+
+**The watchdog.** `CORE_WATCHDOG` (0x12C) is a number of rounds; a running core
+that sees no `CORE_KICK` (0x130) write for that long leaves at the next boundary
+exactly as if its enable had been cleared, sends a LEAVE with reason 2 and sets
+`CORE_STATUS` bit 6. ssrd kicks a quarter of the timeout. It is what makes the
+split architecture's one specific failure - the host (or its control plane) dead
+while the NIC runs on, a member nobody can steer - into a clean leave the peers
+handle in a round. Counted in rounds: no clock assumption, and nothing on the
+ToD paths that limited timing before.
+
+**Benches.** `tb_ssr_core_protocol` Test 13 (the halt, the stop, the join and
+the excluded node's leave, each as its event), 14 (one node unkicked: it leaves,
+reason 2, STATUS bit 6, the others go on; kicked nodes stay) and 15 (the payload
+window open two rounds before E, shut through all of E−1 from its first cycle,
+open in E), and a check that no event comes on a commit's cycle;
+`tb_ssr_verdict_dma_writer` V12 (a halt record field by field, past a shut fence)
+and V13 (an event keeps its place behind a fenced commit); `tb_ssr_dataplane` H2
+and H3 (the HALT and JOIN records match the registers); cocotb
+`run_test_ssr_halt_recover` (the HALT record ends the stream before the reboot,
+a JOIN starts the new run). Each was run with its feature removed and fails
+there.

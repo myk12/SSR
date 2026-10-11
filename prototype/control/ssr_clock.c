@@ -18,6 +18,8 @@ uint32_t ssr_clock_seq;
 char ssr_clock_path[64];
 double ssr_clock_rms_ns;
 int ssr_clock_raw_ioctl = 1;        /* cleared at the first EINVAL: a pre-6.12 kernel */
+uint64_t ssr_clock_dropped;
+void (*ssr_clock_hook)(uint64_t m, uint64_t p, int64_t w);
 static int clk_fd = -1;
 
 /* One (raw, phc) pair. Since 6.12 PTP_SYS_OFFSET_EXTENDED takes a clock id
@@ -78,6 +80,7 @@ static int clk_sample(uint64_t *m_out, uint64_t *p_out, int64_t *width_out)
 /* Least squares over the window, in offsets (phc - raw) so the numbers stay
  * small: offset = d0 + c (raw - m_c). Publishes the model. */
 #define CLK_WIN 50                  /* 50 x 2 ms = 100 ms */
+#define CLK_MAX_WINDOW_NS 5000
 static uint64_t clk_m[CLK_WIN], clk_p[CLK_WIN];
 static int clk_n, clk_head;
 
@@ -116,8 +119,16 @@ static void clk_take(void)
 	uint64_t m, p;
 	int64_t w;
 
-	if (!clk_sample(&m, &p, &w))
+	/* A read whose bracket is wider than CLK_MAX_WINDOW_NS says little about
+	 * when the PHC was latched: one of 85 us (a PCIe read stalled behind the
+	 * host's own DMA, selfint at 40 %) entered the fit, moved the mapped clock
+	 * by 42 us and made it step back. A good read takes 0.5 us. */
+	if (!clk_sample(&m, &p, &w) || w > CLK_MAX_WINDOW_NS) {
+		ssr_clock_dropped++;
 		return;
+	}
+	if (ssr_clock_hook)
+		ssr_clock_hook(m, p, w);
 	clk_m[clk_head] = m;
 	clk_p[clk_head] = p;
 	clk_head = (clk_head + 1) % CLK_WIN;

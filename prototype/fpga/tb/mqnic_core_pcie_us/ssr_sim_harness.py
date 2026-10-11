@@ -76,6 +76,7 @@ class SSRSimHarness:
                  round_start_pulse: Any,
                  round_id: Any,
                  run_id: Any,
+                 sound_set: Any,
                  cluster_config: ClusterConfig,
                  tx_offset_ns: int = TX_START_NS,
                  frame_gap_ns: int = 0) -> None:
@@ -85,6 +86,10 @@ class SSRSimHarness:
         self._round_start_pulse = round_start_pulse
         self._round_id = round_id
         self._run_id = run_id
+        # The RTL node's sound set in force: what a healthy peer believes too
+        # (both drop whoever failed the same evaluation), so its control frames
+        # carry it (docs/count_ack.md section 11).
+        self._sound_set = sound_set
         self._tx_offset_ns = tx_offset_ns
         self._frame_gap_ns = frame_gap_ns
 
@@ -147,7 +152,7 @@ class SSRSimHarness:
                 ack.append(log.get(k, (0, 0))[1])
         return ack
 
-    def build_round(self, round_id: int, run_id: int) -> list[bytes]:
+    def build_round(self, round_id: int, run_id: int, sound_set: int) -> list[bytes]:
         """Every peer's control frame first - they all go inside the control
         deadline - then every peer's fragments."""
         cfg = self._cfg
@@ -162,7 +167,7 @@ class SSRSimHarness:
             rid = run_id if self.peer_run_id[node] is None else self.peer_run_id[node]
             ctrl.append(ssr_packet.encode_ctrl_frame(
                 dst_mac=dst, src_mac=src, node_id=node, run_id=rid, round_id=round_id,
-                ack=self.ack_for(node, round_id - 1)))
+                ack=self.ack_for(node, round_id - 1), sound_set=sound_set))
             pieces = ssr_packet.fragment(self.peer_payload[node])
             send = len(pieces) if self.peer_short[node] is None else self.peer_short[node]
             log[node] = (len(pieces), send)
@@ -199,7 +204,7 @@ class SSRSimHarness:
             await ReadOnly()
             round_id = int(self._round_id.value)
             run_id = int(self._run_id.value)
-            frames = self.build_round(round_id, run_id)
+            frames = self.build_round(round_id, run_id, int(self._sound_set.value))
             self.rounds_sent += 1
             await self._batches.put(frames)
 

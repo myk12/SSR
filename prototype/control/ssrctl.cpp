@@ -20,8 +20,19 @@
  *                                   round. Round ids are PTP time / round
  *                                   length on every node, so one number is
  *                                   the same instant everywhere; the hosts'
- *                                   own clocks never enter into it.
- *   stop                            Stop everywhere
+ *                                   own clocks never enter into it. Start
+ *                                   names the run this session prepared last,
+ *                                   else the highest run the nodes report
+ *                                   (ssrd takes only the run it promised), and
+ *                                   is a new log: no decisions, and the nodes
+ *                                   forget their kept halt records.
+ *   stop                            automatic recovery off everywhere, then Stop
+ *                                   everywhere (each node leaves at a round boundary)
+ *   auto on|off                     the coordinators' automatic rejoin / restart
+ *                                   (control/recovery.md); on after a start
+ *   leave N                         Hold node N (keep it out) and Stop it: a clean
+ *                                   leave, the others go on without it
+ *   rejoin N                        release node N; the coordinator brings it back
  *   quit
  *
  * THE HOP LATENCIES. Every node's dataplane keeps, as ToDs on the shared PHC,
@@ -124,8 +135,31 @@ void print(const std::vector<Node> &nodes, const std::vector<Reply> &replies)
                (unsigned long long)s.cur_round(), (unsigned long long)s.commit_count(),
                s.halt_count(), s.fault(), (unsigned long long)s.seq());
         if (s.core_status() & SSR_CORE_STATUS_HALTED)
-            printf("    HALTED: reason %u round %llu witness 0x%02x\n", s.halt_reason(),
-                   (unsigned long long)s.halt_round(), s.halt_witness());
+            printf("    HALTED: reason %u round %llu witness 0x%02x, row %016llx compared under 0x%02x\n", s.halt_reason(),
+                   (unsigned long long)s.halt_round(), s.halt_witness(), (unsigned long long)s.halt_self_ack(),
+                   (s.halt_sound_set() >> 8) & 0xff);
+        static const char *kind[] = { "-", "HALT", "LEAVE", "JOIN" };
+        printf("    last commit %llu (run 0x%x); last event %s reason %u round %llu run 0x%x;%s%s%s%s\n",
+               (unsigned long long)s.last_commit_round(), s.last_commit_run(),
+               s.last_event_kind() < 4 ? kind[s.last_event_kind()] : "?", s.last_event_reason(),
+               (unsigned long long)s.last_event_round(), s.last_event_run(),
+               (s.core_status() & SSR_CORE_STATUS_RUNNING) ? " running" : "",
+               (s.core_status() & SSR_CORE_STATUS_WATCHDOG) ? " watchdog-fenced" : "",
+               s.held() ? " held" : "", s.auto_recover() ? " auto" : "");
+        if (!s.ssr_link_up())
+            printf("    SSR LINK DOWN (not brought back until it is up)\n");
+        if (s.kept_halt() || s.accepted_run() || s.no_state() || s.uninformed_round()) {
+            printf("    restart state:");
+            if (s.uninformed_round())
+                printf(" stopped without a record: uninformed about round %llu;", (unsigned long long)s.uninformed_round());
+            if (s.kept_halt())
+                printf(" halt record round %llu row %016llx under 0x%02x;", (unsigned long long)s.kept_halt_round(),
+                       (unsigned long long)s.kept_halt_row(), s.kept_halt_used_set());
+            if (s.accepted_run())
+                printf(" %d decisions of run 0x%x through %llu%s;", s.accepted_size(), s.accepted_run(),
+                       (unsigned long long)s.accepted_through(), s.accepted_applied() ? "" : " (not final yet)");
+            printf("%s\n", s.no_state() ? " NO STATE FILE (sits out decisions)" : "");
+        }
         if (s.ptp_ok())
             printf("    ptp: offset %lld ns, gm %s%s\n", (long long)s.ptp_offset_ns(), s.ptp_gm().c_str(),
                    s.ptp_gm_present() ? "" : " (self)");
@@ -234,6 +268,7 @@ int main(int argc, char **argv)
     /* Run ids must never repeat within a cluster; the clock is the cheapest
      * source of a fresh one across ssrctl restarts. */
     uint32_t next_run_id = (uint32_t)time(nullptr);
+    uint32_t prepared_run = 0;     /* Start names it */
     const std::chrono::milliseconds rpc_timeout(5000);
 
     printf("ssrctl: %zu nodes; commands: status, prepare [run_id] [membership], start [rounds_ahead], stop, quit\n",
@@ -260,6 +295,7 @@ int main(int argc, char **argv)
             ssr::RunConfig cfg;
             cfg.set_run_id(a.empty() ? next_run_id++ : (uint32_t)strtoul(a.c_str(), nullptr, 0));
             cfg.set_membership(b.empty() ? everyone : (uint32_t)strtoul(b.c_str(), nullptr, 0));
+            prepared_run = cfg.run_id();
             printf("prepare: run 0x%x membership 0x%02x\n", cfg.run_id(), cfg.membership());
             print(nodes, fan_out(nodes, rpc_timeout, [&cfg](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
                 return s.Prepare(&c, cfg, o);
@@ -289,8 +325,17 @@ int main(int argc, char **argv)
                 printf("clocks not synced; not starting (ptp_max_offset_ns = 0 in ssr.cfg starts anyway)\n");
                 continue;
             }
+            /* the run prepared here, or (a fresh ssrctl, as ssrtb runs it)
+             * the one the nodes promised last */
+            uint32_t run = 0;
+            for (const Reply &r : now)
+                if (r.rpc.ok()) run = std::max(run, r.st.highest_run());
+            if (prepared_run) run = prepared_run;
             ssr::StartRequest req;
             req.set_effective_round(ref->st.cur_round() + ahead);
+            req.set_run_id(run);
+            req.set_through(req.effective_round() - 1);
+            req.set_fresh(true);
             printf("start: round %llu (node %u is at %llu, +%llu)\n", (unsigned long long)req.effective_round(),
                    ref->id, (unsigned long long)ref->st.cur_round(), (unsigned long long)ahead);
             /* ssrd waits until that round arrives, so the RPC may too. */
@@ -299,11 +344,46 @@ int main(int argc, char **argv)
                 return s.Start(&c, req, o);
             }));
         } else if (cmd == "stop") {
+            /* the coordinators first, or they would start the cluster again */
+            ssr::Flag off;
+            fan_out(nodes, rpc_timeout, [&off](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+                return s.SetAuto(&c, off, o);
+            });
             print(nodes, fan_out(nodes, rpc_timeout, [](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
                 return s.Stop(&c, ssr::Empty(), o);
             }));
+        } else if (cmd == "auto") {
+            std::string a;
+            in >> a;
+            ssr::Flag f;
+            f.set_on(a == "on");
+            print(nodes, fan_out(nodes, rpc_timeout, [&f](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+                return s.SetAuto(&c, f, o);
+            }));
+        } else if (cmd == "leave" || cmd == "rejoin") {
+            uint32_t n = nodes.size();
+            in >> n;
+            if (n >= nodes.size()) {
+                printf("%s N: N is a node id below %zu\n", cmd.c_str(), nodes.size());
+                continue;
+            }
+            std::vector<Node> one;
+            one.push_back({nodes[n].id, nodes[n].addr, std::move(nodes[n].stub)});
+            ssr::Flag f;
+            f.set_on(cmd == "leave");
+            fan_out(one, rpc_timeout, [&f](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+                return s.Hold(&c, f, o);
+            });
+            if (cmd == "leave")
+                fan_out(one, rpc_timeout, [](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+                    return s.Stop(&c, ssr::Empty(), o);
+                });
+            nodes[n].stub = std::move(one[0].stub);
+            print(nodes, fan_out(nodes, rpc_timeout, [](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+                return s.GetStatus(&c, ssr::Empty(), o);
+            }));
         } else {
-            printf("commands: status, prepare [run_id] [membership], start [rounds_ahead], stop, quit\n");
+            printf("commands: status, prepare [run_id] [membership], start [rounds_ahead], stop, auto on|off, leave N, rejoin N, quit\n");
         }
     }
     return 0;

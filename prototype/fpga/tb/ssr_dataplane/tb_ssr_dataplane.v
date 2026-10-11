@@ -337,6 +337,8 @@ localparam [47:0] BCAST_MAC = 48'hFF_FF_FF_FF_FF_FF;
 localparam [31:0] RUN_ID_A = 32'h0000_0077;
 localparam [31:0] RUN_ID_B = 32'h0000_0078;   // the run after the reboot in H3
 localparam [31:0] RUN_ID_C = 32'h0000_0079;   // the run with the latency probe on (K1)
+localparam [31:0] RUN_ID_D = 32'h0000_007A;   // the drop-round run (H5)
+localparam [31:0] RUN_ID_E = 32'h0000_007B;   // the healthy run H5 leaves behind
 
 `include "ssr_packet.vh"
 `include "ssr_verdict.vh"
@@ -403,6 +405,8 @@ localparam [47:0] CFG_SRC_MAC          = {8'h02, 8'h53, 8'h53, 8'h52, 8'h00, NOD
 // ---- consensus (ssr_core) ----
 localparam [23:0] REG_CORE_CONTROL     = 24'h100;
 localparam [23:0] REG_CORE_STATUS      = 24'h104;
+localparam [23:0] REG_HALT_ROUND_LO    = 24'h144;
+localparam [23:0] REG_HALT_SELF_ACK_LO = 24'h158;
 localparam [23:0] REG_CFG_RUN_ID       = 24'h108;
 localparam [23:0] REG_CFG_MEMBERSHIP   = 24'h10C;
 localparam [23:0] REG_CFG_EFF_ROUND_LO = 24'h110;
@@ -617,6 +621,24 @@ task csr_expect(input [23:0] a, input [31:0] want, input string name);
 begin
     csr_read(a, got);
     check(got == want, $sformatf("%0s reads %0d, expected %0d", name, got, want));
+end
+endtask
+
+// After clearing CORE_CONTROL.enable: the run ends at the next round boundary
+// (ssr_core THE STOP); wait for CORE_STATUS.running to drop, as software
+// does before touching the 0x040 block. Bounded: two rounds is plenty.
+task core_wait_stopped;
+    reg [31:0] st;
+    integer guard;
+begin
+    guard = 0;
+    csr_read(REG_CORE_STATUS, st);
+    while (st[5] && guard < 2 * ROUND_CYCLES) begin
+        repeat (16) @(posedge clk);
+        guard = guard + 16;
+        csr_read(REG_CORE_STATUS, st);
+    end
+    check(!st[5], "CORE_STATUS.running must drop within a round of the enable clearing");
 end
 endtask
 
@@ -1409,8 +1431,11 @@ always @(posedge clk) begin
                 check(rd32(SSR_OFF_RUN_ID) == dut.core_tx_run_id, "run_id must match the core");
                 check(seen[SSR_OFF_RESERVED*8 +: (SSR_OFF_PAYLOAD-SSR_OFF_RESERVED)*8] == 0,
                       "header padding must be zero");
-                check(seen[15*8 +: 8] == 8'd0 && seen[34*8 +: 16] == 16'd0,
-                      "the retired row and frag_count bytes must be zero");
+                check(seen[34*8 +: 16] == 16'd0, "the retired frag_count bytes must be zero");
+                // Byte 15: a control frame carries our sound set in force (the
+                // one peers must hold to trust it), a fragment carries zero.
+                check(seen[SSR_OFF_SOUND_SET*8 +: 8] == (frame_is_ctrl ? dut.core_rx_sound_set : 8'd0),
+                      "byte 15 must be our sound set on a control frame and zero on a fragment");
 
                 if (frame_is_ctrl) begin
                     ssr_ctrl_frames = ssr_ctrl_frames + 1;
@@ -1561,6 +1586,7 @@ task send_rx_frame(input [15:0] ethertype,
                    input [7:0]  node,
                    input [7:0]  kind,
                    input [63:0] ack,
+                   input [7:0]  sound,
                    input [31:0] run,
                    input [63:0] round,
                    input [15:0] declared_len,
@@ -1585,6 +1611,7 @@ begin
     hdr[SSR_OFF_KIND     *8 +:  8] = kind;
     hdr[SSR_OFF_FRAG_IDX *8 +: 16] = {frag_idx[7:0], frag_idx[15:8]};
     hdr[SSR_OFF_ACK      *8 +: 64] = ack;     // eight single bytes, node k at +k
+    hdr[SSR_OFF_SOUND_SET*8 +:  8] = sound;   // the sender's sound set (control frames)
 
     hdr_keep = keep_full ? {AXIS_KEEP_WIDTH{1'b1}}
                          : {{(AXIS_KEEP_WIDTH-32){1'b0}}, {32{1'b1}}};
@@ -1627,11 +1654,14 @@ begin
 end
 endtask
 
-// A peer's control frame: one beat, carrying its ack vector.
+// A peer's control frame: one beat, carrying its ack vector and its sound
+// set. A healthy peer believes the sound set we believe (both drop whoever
+// failed the same evaluation); peer_sound_xor makes one that does not.
 task send_peer_ctrl(input integer node, input [63:0] round, input [31:0] run,
                     input [63:0] ack);
 begin
-    send_rx_frame(SSR_ETHERTYPE_TB, node[7:0], SSR_KIND_CTRL, ack, run, round,
+    send_rx_frame(SSR_ETHERTYPE_TB, node[7:0], SSR_KIND_CTRL, ack,
+                  dut.core_rx_sound_set ^ peer_sound_xor[node], run, round,
                   16'd0, 16'd0, 0, 1'b1, 1'b0);
 end
 endtask
@@ -1640,7 +1670,7 @@ endtask
 task send_peer_frag(input integer node, input [63:0] round, input [31:0] run,
                     input integer frag);
 begin
-    send_rx_frame(SSR_ETHERTYPE_TB, node[7:0], SSR_KIND_PAYLOAD, 64'd0, run, round,
+    send_rx_frame(SSR_ETHERTYPE_TB, node[7:0], SSR_KIND_PAYLOAD, 64'd0, 8'd0, run, round,
                   FRAG_BYTES[15:0], frag[15:0], FRAG_BEATS, 1'b1, 1'b0);
 end
 endtask
@@ -1652,8 +1682,9 @@ reg [7:0] peer_zero_mask = 8'd0;          // ... of those, which send no fragmen
 reg [7:0] peer_short_mask= 8'd0;          // ... of those, which deliver one fewer than they believe they sent
 integer   peer_frags     = 2;             // fragments per peer per round
 reg [63:0] peer_ack_xor [0:7];            // flipped into a peer's ack: a peer that disagrees
+reg [7:0]  peer_sound_xor [0:7];          // flipped into a peer's sound set: a peer that believes another
 integer   pr_i;
-initial for (pr_i = 0; pr_i < 8; pr_i = pr_i + 1) peer_ack_xor[pr_i] = 64'd0;
+initial for (pr_i = 0; pr_i < 8; pr_i = pr_i + 1) begin peer_ack_xor[pr_i] = 64'd0; peer_sound_xor[pr_i] = 8'd0; end
 
 // ---- the peers' view of each round (docs/count_ack.md) ----
 //   peer_deliv  fragments a peer actually put on the wire: what every other
@@ -1683,10 +1714,16 @@ endfunction
 
 // Whether we will find peer j's ack about round r different from ours - the
 // ack rung's verdict, predicted, for the receive counter model (SECTION 17).
+// The ack is compared only over our sound set's members, and only between
+// equal sound sets (docs/count_ack.md section 11).
 function peer_disagrees(input integer j, input [63:0] r);
+    integer k;
+    reg [63:0] mask;
 begin
-    peer_disagrees = (peer_ack_xor[j] != 64'd0)
-                  || (peer_claim[j*16 + r % 16] != peer_deliv[j*16 + r % 16]);
+    for (k = 0; k < 8; k = k + 1) mask[k*8 +: 8] = {8{dut.core_rx_sound_set[k]}};
+    peer_disagrees = (peer_sound_xor[j] != 8'd0)
+                  || ((peer_ack_xor[j] & mask) != 64'd0)
+                  || (dut.core_rx_sound_set[j] && (peer_claim[j*16 + r % 16] != peer_deliv[j*16 + r % 16]));
 end
 endfunction
 
@@ -1702,6 +1739,7 @@ reg [63:0] peer_round_sent;
 // ---- the injection slot ----
 reg         inj_req      = 1'b0;
 reg         inj_late     = 1'b0;      // send after the control deadline
+integer     inj_late_extra = 0;       // ... and this many cycles more (past the evaluation, H5)
 reg         inj_edge     = 1'b0;      // send so the header beat is taken on the LAST cycle inside the deadline
 reg         inj_early    = 1'b0;      // send right after the peers' control frames, well inside the deadline
 integer     inj_hdr_offset_ns = -1;   // where in the round the last injected header beat was taken
@@ -1710,6 +1748,7 @@ reg [7:0]   inj_node      = PEER_A[7:0];
 reg [7:0]   inj_kind      = SSR_KIND_PAYLOAD;
 reg [63:0]  inj_ack       = 64'd0;
 reg         inj_ack_model = 1'b0;     // carry the sending peer's model ack, XOR inj_ack
+reg [7:0]   inj_sound     = 8'd0;     // a control frame carries our sound set XOR this
 reg [31:0]  inj_run       = 32'd0;
 reg         inj_run_core  = 1'b1;
 reg [63:0]  inj_round     = 64'd0;
@@ -1730,6 +1769,7 @@ begin
     use_round = inj_round_core ? (dut.current_round_id + inj_round_off) : inj_round;
     send_rx_frame(inj_ethertype, inj_node, inj_kind,
                   inj_ack_model ? (model_ack(inj_node, dut.current_round_id - 64'd1) ^ inj_ack) : inj_ack,
+                  (inj_kind == SSR_KIND_CTRL) ? (dut.core_rx_sound_set ^ inj_sound) : 8'd0,
                   use_run, use_round,
                   inj_len, inj_frag_idx, inj_beats, inj_keep_full, inj_bad_user);
     inj_sent_count = inj_sent_count + 1;
@@ -1806,7 +1846,7 @@ always @(posedge clk) begin : peer_driver
         if (inj_req && inj_late) begin
             while (dut.rx_ctrl_window_from_core && dut.core_inst.state_reg == 2'd2)
                 @(posedge clk);
-            repeat (4) @(posedge clk);
+            repeat (4 + inj_late_extra) @(posedge clk);
             do_injection;
         end
     end
@@ -1815,12 +1855,14 @@ end
 task inj_defaults;
 begin
     inj_late      = 1'b0;
+    inj_late_extra = 0;
     inj_edge      = 1'b0;
     inj_early     = 1'b0;
     inj_ethertype = SSR_ETHERTYPE_TB;
     inj_node      = PEER_A[7:0];
     inj_kind      = SSR_KIND_PAYLOAD;
     inj_ack       = 64'd0;
+    inj_sound     = 8'd0;
     inj_ack_model = 1'b0;
     inj_run_core  = 1'b1;
     inj_run       = 32'd0;
@@ -2249,9 +2291,24 @@ reg [63:0] rec_round, rec_seq, rec_addr;
 reg [31:0] rec_run, rec_pcons;
 reg [31:0] rec_decide, rec_landed, rec_last_frag, rec_last_ctrl;   // the probe stamps
 reg [7:0]  rec_set, rec_pres, rec_nodes, rec_self;
+reg [7:0]  rec_kind, rec_reason, rec_used;          // ssr_verdict.vh: commit, or a halt / leave / join
 reg [15:0] rec_fc [0:7];
 integer    rec_k;
 integer    rec_scan;
+
+// The latest record of a kind among the last `back` ones; rec_* hold it.
+// rec_found says whether there was one.
+reg rec_found;
+task find_event(input [7:0] kind, input integer back);
+    integer n;
+begin
+    rec_found = 1'b0;
+    for (n = rec_next - 1; n >= 0 && n >= rec_next - back && !rec_found; n = n - 1) begin
+        decode_record(n);
+        if (rec_kind == kind) rec_found = 1'b1;
+    end
+end
+endtask
 
 task decode_last_record;
 begin
@@ -2273,6 +2330,9 @@ begin
     rec_nodes = cb8 (rec_data[s], SSRV_OFF_NODE_COUNT);
     rec_self  = cb8 (rec_data[s], SSRV_OFF_SELF_INDEX);
     rec_pcons = cb32(rec_data[s], SSRV_OFF_PROP_CONSUMER);
+    rec_kind  = cb8 (rec_data[s], SSRV_OFF_KIND);
+    rec_reason= cb8 (rec_data[s], SSRV_OFF_REASON);
+    rec_used  = cb8 (rec_data[s], SSRV_OFF_USED_SET);
     for (rec_k = 0; rec_k < 8; rec_k = rec_k + 1)
         rec_fc[rec_k] = cb16(rec_data[s], SSRV_OFF_FRAG_COUNTS + 2*rec_k);
     rec_decide    = cb32(rec_data[s], SSRV_OFF_DECIDE_TS);
@@ -2348,11 +2408,16 @@ localparam integer RUNG_ACK       = 8;   // ACK_DISAGREE: a control frame whose 
 
 integer exp_rung [0:8];
 integer rung_i;
+// Peer frames the sound rung dropped although the peers sent them in good
+// faith: H5's departing peer, whose fragments past the evaluation that dropped
+// it are refused. Where the evaluation falls among them depends on the arrival
+// pattern, so H5 measures it and adds it here.
+integer peer_sound_dropped = 0;
 
 task rx_verify(input string ctx);
 begin
     csr_expect(REG_RX_FRAMES,     peer_frames_sent + inj_parsed,   $sformatf("%0s: RX_FRAME_COUNT", ctx));
-    csr_expect(REG_RX_ACCEPT,    peer_frames_sent - peer_ctrl_disagree + inj_accepted,
+    csr_expect(REG_RX_ACCEPT,    peer_frames_sent - peer_ctrl_disagree - peer_sound_dropped + inj_accepted,
                $sformatf("%0s: RX_ACCEPT_COUNT", ctx));
     csr_expect(REG_RX_ACK_DISAGREE, exp_rung[RUNG_ACK] + peer_ctrl_disagree,
                $sformatf("%0s: RX_ACK_DISAGREE", ctx));
@@ -2422,7 +2487,7 @@ begin
     csr_read(REG_TYPE, rd);
     check(rd == 32'h53535201, $sformatf("TYPE %08h, expected 53535201", rd));
     csr_read(REG_VERSION, rd);
-    check(rd == 32'h00000400, $sformatf("VERSION %08h, expected 00000400", rd));
+    check(rd == 32'h00000500, $sformatf("VERSION %08h, expected 00000500", rd));
 
     csr_write(REG_SCRATCH, 32'hA5A5_1234);
     csr_read(REG_SCRATCH, rd);
@@ -3741,6 +3806,21 @@ begin
     $display("        HALT_REASON = %0d", rd);
     csr_expect(REG_HALT_COUNT, 32'd1, "HALT_COUNT");
 
+    // The halt reaches the host in the verdict ring, behind the last commit,
+    // with what the HALT_* registers say (docs/count_ack.md section 12).
+    wait_rounds(1);
+    find_event(SSRV_KIND_HALT, 8);
+    check(rec_found, "a halt must leave a HALT record in the verdict ring");
+    if (rec_found) begin
+        check({24'd0, rec_reason} == rd, $sformatf("HALT record reason %0d, HALT_REASON %0d", rec_reason, rd));
+        csr_read(REG_HALT_ROUND_LO, rd0);
+        check(rec_round[31:0] == rd0, $sformatf("HALT record round %0d, HALT_ROUND %0d", rec_round, rd0));
+        csr_read(REG_HALT_SELF_ACK_LO, rd1);
+        check(rec_fc[0] == {8'd0, rd1[7:0]} && rec_fc[1] == {8'd0, rd1[15:8]} && rec_fc[2] == {8'd0, rd1[23:16]},
+              $sformatf("HALT record row %0d/%0d/%0d, HALT_SELF_ACK %08h", rec_fc[0], rec_fc[1], rec_fc[2], rd1));
+        check(rec_run == core_run_id, "HALT record: the run it halted in");
+    end
+
     // A halted node admits no payload - that is the window rung, reached the
     // other way round from a running node.
     inj_defaults;
@@ -3779,6 +3859,10 @@ begin
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "the node should be running again after the reboot");
     csr_expect(REG_CUR_RUN_ID, RUN_ID_B, "CURRENT_RUN_ID after the reboot");
+    find_event(SSRV_KIND_JOIN, 16);
+    check(rec_found && rec_run == RUN_ID_B && rec_set == 8'h07,
+          $sformatf("the activation must leave a JOIN record of run %08h, membership 07 (found %0d: run %08h set %02h)",
+                    RUN_ID_B, rec_found, rec_run, rec_set));
     csr_read(REG_CUR_SOUND_SET, rd);
     check(rd[NODE_COUNT-1:0] == 3'b111,
           $sformatf("CURRENT_SOUND_SET %02h; a reboot should believe everyone again", rd[7:0]));
@@ -3796,6 +3880,102 @@ begin
 end
 endtask
 
+// A fresh run with every peer back: what H3 does after its reboot.
+task fresh_run(input [31:0] run_id);
+begin
+    csr_write(REG_CORE_CONTROL, CORE_CTRL_REBOOT);
+    wait_rounds(2);
+    peer_mask       = ~SELF_BIT;
+    peer_zero_mask  = 8'd0;
+    peer_short_mask = 8'd0;
+    csr_write(REG_CFG_RUN_ID,  run_id);
+    csr_write(REG_CFG_MEMBERSHIP,  32'h0000_0007);
+    csr_write(REG_CFG_EFF_ROUND_LO, 32'h0000_0100);
+    csr_write(REG_CORE_CONTROL,     CORE_CTRL_ACTIVATE);
+    wait_rounds(2);
+    round_guard = 0;
+    while (dut.core_inst.state_reg != 2'd2 && round_guard < 30) begin
+        wait_rounds(1);
+        round_guard = round_guard + 1;
+    end
+    wait_rounds(4);
+    csr_read(REG_CUR_SOUND_SET, rd);
+    check(rd[NODE_COUNT-1:0] == 3'b111, $sformatf("fresh run: CURRENT_SOUND_SET %02h", rd[7:0]));
+end
+endtask
+
+task test_H5_the_drop_round;
+    reg [63:0] short_round;
+    reg [31:0] sound_drops_before;
+begin
+    banner("H5  the round a peer is dropped in: a fragment counted by one survivor and not the other costs no witness");
+
+    // count_ack.md section 11, the case section 10 left open. Node 2 goes
+    // short in round S (as in H1): no witness for S, so S's evaluation - at
+    // S+1's control deadline - drops it, at both survivors. In S+1 it sends
+    // one fragment more that lands at node 1 just before node 1's deadline and
+    // at us just after our evaluation: node 1 counts it (node 2 is still in
+    // its sound set then), we refuse it at the sound rung. Our acks about S+1
+    // differ in node 2's byte only. With the whole vector compared that cost
+    // node 1 its witness and halted us for nothing; now node 2 is outside the
+    // sound set both of us compare under (and carry), its byte is masked, S+1
+    // commits, and its record says 0 for node 2.
+    fresh_run(RUN_ID_D);
+    csr_read(REG_RX_SOUND_DROP, sound_drops_before);
+
+    goto_midround;
+    peer_short_mask[PEER_B] = 1'b1;                     // S: one fragment short
+    @(posedge dut.round_start_pulse);
+    short_round = dut.current_round_id;
+    repeat (ROUND_CYCLES/2) @(posedge clk);
+    peer_short_mask[PEER_B] = 1'b0;                     // S+1: its fragments as usual, plus...
+    inj_defaults;
+    inj_node       = PEER_B[7:0];
+    inj_kind       = SSR_KIND_PAYLOAD;
+    inj_frag_idx   = peer_frags[15:0];                  // ... the next one, past our evaluation
+    inj_late       = 1'b1;
+    inj_late_extra = 40;                                // the evaluation is 8 cycles past the deadline
+    inj_req        = 1'b1;
+    @(posedge dut.round_start_pulse);                   // S+1
+    while (inj_req) @(posedge clk);
+    // Node 1 had it in time: its ack about S+1, sent at S+2, counts it.
+    peer_deliv[PEER_B*16 + (short_round + 64'd1) % 16] = peer_frags + 1;
+    inj_parsed = inj_parsed + 1;                        // refused at the sound rung
+    exp_rung[RUNG_SOUND] = exp_rung[RUNG_SOUND] + 1;
+    peer_mask[PEER_B] = 1'b0;                           // silent from S+2 on
+
+    wait_rounds(3);
+    csr_read(REG_CORE_STATUS, rd);
+    check(rd[0] == 1'b0, "a fragment counted by one survivor and not the other, of a node both dropped, must not halt us");
+    csr_read(REG_CUR_SOUND_SET, rd);
+    check(rd[NODE_COUNT-1:0] == (ALL_MEMBERS & ~PEER_B_BIT), $sformatf("CURRENT_SOUND_SET %02h after the drop", rd[7:0]));
+
+    wait_verdicts(rec_next + 1, 4);
+    rec_scan = (rec_next > 6) ? rec_next - 6 : 0;
+    rec_round = 0;
+    while (rec_scan < rec_next && rec_round != short_round + 64'd1) begin
+        decode_record(rec_scan);
+        rec_scan = rec_scan + 1;
+    end
+    check(rec_round == short_round + 64'd1, $sformatf("never saw the record for round %0d", short_round + 64'd1));
+    if (rec_round == short_round + 64'd1) begin
+        check(rec_set == (ALL_MEMBERS & ~PEER_B_BIT), $sformatf("S+1 commit_set %02h", rec_set));
+        check(rec_fc[PEER_B] == 16'd0,
+              $sformatf("S+1 frag_count %0d for the dropped peer: its pages are outside every comparison", rec_fc[PEER_B]));
+        check(rec_fc[PEER_A] == peer_frags[15:0], "S+1: the other peer is unaffected");
+    end
+
+    // The rest of the sound rung's refusals were node 2's own frames after the
+    // drop (S+1 fragments past the evaluation, if any): fold them in.
+    csr_read(REG_RX_SOUND_DROP, rd);
+    peer_sound_dropped   = peer_sound_dropped + (rd - sound_drops_before) - 1;
+    exp_rung[RUNG_SOUND] = exp_rung[RUNG_SOUND] + (rd - sound_drops_before) - 1;
+    rx_verify("H5");
+
+    fresh_run(RUN_ID_E);
+end
+endtask
+
 task test_K1_the_latency_probe;
 begin
     banner("K1  CFG_PROBE: the stamps ride in the first payload beat, on the wire and in the page");
@@ -3807,7 +3987,13 @@ begin
     // one), and a peer's page has ts_mac_rx and ts_rx at 48..55 with the rest
     // untouched (check_page).
     // Everything else about the run is the same as H3's.
+    // Clearing the enable ends the run at the next round boundary; the 0x040
+    // block takes writes only once STATUS.running has dropped - the contract
+    // the driver keeps too (docs/count_ack.md section 11).
     csr_write(REG_CORE_CONTROL, 32'd0);
+    csr_write(REG_CFG_PROBE, 32'd1);
+    csr_expect(REG_CFG_PROBE, 32'd0, "CFG_PROBE refused while the run lasts");
+    core_wait_stopped;
     csr_write(REG_CFG_PROBE, 32'd1);
     csr_expect(REG_CFG_PROBE, 32'd1, "CFG_PROBE");
     probe_on = 1'b1;
@@ -4100,6 +4286,7 @@ initial begin : main_sequence
     test_H1_short_peer_leaves_the_sound_set;
     test_H2_halt;
     test_H3_reboot;
+    test_H5_the_drop_round;
     test_K1_the_latency_probe;
     test_H4_host_stops_taking_delivery;
 

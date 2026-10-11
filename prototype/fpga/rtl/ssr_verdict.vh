@@ -40,7 +40,10 @@
 //                               PREFIX of node k - pages 0..frag_count[k]-1 of
 //                               k's region are decided. Zero means nothing of
 //                               k's is in this round: it was idle, or gone -
-//                               commit_set says which. (docs/count_ack.md)
+//                               commit_set says which. A node dropped before
+//                               this round reads 0 even if some of its pages
+//                               landed: they were outside every comparison.
+//                               (docs/count_ack.md sections 3 and 11)
 //       40     4  proposal_consumer  the proposal ring's consumer index when
 //                               this record was written (ssr_proposal_dma_reader):
 //                               entries below it are in the FPGA and may be
@@ -60,8 +63,33 @@
 //       56     4  last_ctrl_ts  the latest control frame of R+1 taken as a
 //                               witness for this round (ssr_core): its margin
 //                               to the control deadline is ctrl_prop's
-//   ---------------- reserved ----------------
-//       60     4  zero.
+//   ---------------- the kind ----------------
+//       60     1  kind          0 COMMIT (everything above), or one of the
+//                               core's other state changes, in the same ordered
+//                               stream (docs/count_ack.md section 12):
+//                                 1 HALT   round_id = the round whose evaluation
+//                                          failed (a time fault: the open
+//                                          round); commit_set = the sound set
+//                                          it produced; present_set = the
+//                                          witnesses; frag_count[k] = our ack
+//                                          byte for node k (our row);
+//                                          reason = HALT_REASON; used_set =
+//                                          the set it compared under
+//                                 2 LEAVE  the run ended at a boundary;
+//                                          round_id = the first round we are
+//                                          silent in; commit_set = the set in
+//                                          force; reason = 1 the enable was
+//                                          cleared, 2 the watchdog, 3 an
+//                                          activation that excludes us
+//                                 3 JOIN   an activation took effect; round_id
+//                                          = its first round E, run_id the new
+//                                          run, commit_set the membership
+//                               An event has no pages and waits for no fence.
+//       61     1  reason        see kind; 0 on a commit
+//       62     1  used_set      the sound set the decision compared under
+//                               (commit and halt): node k's pages count only
+//                               for k in it
+//       63     1  zero.
 //
 // WHERE THE PAGES ARE
 //   Node k's region for round R is at
@@ -109,8 +137,19 @@ localparam integer SSRV_OFF_DECIDE_TS    = 44;   // the probe stamps, 4 bytes ea
 localparam integer SSRV_OFF_LANDED_TS    = 48;
 localparam integer SSRV_OFF_LAST_FRAG_TS = 52;
 localparam integer SSRV_OFF_LAST_CTRL_TS = 56;
-localparam integer SSRV_OFF_RESERVED     = 60;
-localparam integer SSRV_RESERVED_BYTES   = 4;
+localparam integer SSRV_OFF_KIND         = 60;
+localparam integer SSRV_OFF_REASON       = 61;
+localparam integer SSRV_OFF_USED_SET     = 62;
+localparam integer SSRV_OFF_RESERVED     = 63;
+localparam integer SSRV_RESERVED_BYTES   = 1;
+
+localparam [7:0] SSRV_KIND_COMMIT = 8'd0;
+localparam [7:0] SSRV_KIND_HALT   = 8'd1;
+localparam [7:0] SSRV_KIND_LEAVE  = 8'd2;
+localparam [7:0] SSRV_KIND_JOIN   = 8'd3;
+localparam [7:0] SSRV_LEAVE_STOP     = 8'd1;
+localparam [7:0] SSRV_LEAVE_WATCHDOG = 8'd2;
+localparam [7:0] SSRV_LEAVE_EXCLUDED = 8'd3;
 
 localparam integer SSRV_RECORD_BYTES    = 64;   // one beat, one PCIe write
 

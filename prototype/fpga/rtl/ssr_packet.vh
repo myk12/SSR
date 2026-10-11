@@ -14,7 +14,13 @@
 //                 identified by this alone; there is no magic or version field.
 //   ---------------- consensus header ----------------
 //       14     1  node_id      sender's replica id
-//       15     1  reserved, 0  (was the 1-bit-per-node row)
+//       15     1  sound_set    CONTROL FRAME ONLY, zero on a fragment: the
+//                              sender's sound set in force when it sent the
+//                              frame (after its evaluation of the round before
+//                              the one the ack is about). A receiver trusts the
+//                              frame only if this equals its own sound set, and
+//                              compares the ack only over that set's members
+//                              (docs/count_ack.md section 11).
 //       16     4  run_id       fences configurations; a mismatch is dropped
 //       20     8  round_id     the round this frame belongs to
 //       28     2  length       THIS frame's payload bytes: 0 on a control frame,
@@ -81,6 +87,7 @@ localparam integer SSR_OFF_DST_MAC   = 0;
 localparam integer SSR_OFF_SRC_MAC   = 6;
 localparam integer SSR_OFF_ETHERTYPE = 12;
 localparam integer SSR_OFF_NODE_ID   = 14;
+localparam integer SSR_OFF_SOUND_SET = 15;   // control frame: the sender's sound set
 localparam integer SSR_OFF_RUN_ID    = 16;
 localparam integer SSR_OFF_ROUND_ID  = 20;
 localparam integer SSR_OFF_LENGTH     = 28;   // THIS frame's payload bytes, <= SSR_FRAG_BYTES

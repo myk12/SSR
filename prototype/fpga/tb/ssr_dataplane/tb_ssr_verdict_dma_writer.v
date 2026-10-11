@@ -67,6 +67,12 @@ reg          enable = 1'b1;
 reg          commit_valid = 1'b0;
 reg  [63:0]  commit_round = 64'd0;
 reg  [7:0]   commit_set = 8'd0;
+reg  [7:0]   commit_used = 8'hFF;      // the set the decision compared under: everyone, unless a test says
+reg          ev_valid = 1'b0;
+reg  [1:0]   ev_kind = 2'd0;
+reg  [7:0]   ev_reason = 8'd0, ev_set = 8'd0, ev_wit = 8'd0, ev_used = 8'd0;
+reg  [63:0]  ev_round = 64'd0, ev_row = 64'd0;
+reg  [31:0]  ev_run = 32'd0;
 reg  [31:0]  run_id = 32'h0000_0BAD;
 reg  [31:0]  prop_consumer = 32'hC0DE_0042;   // passed through to the record
 reg  [UNIT_COUNT-1:0] unit_idle = {UNIT_COUNT{1'b1}};
@@ -114,7 +120,9 @@ ssr_verdict_dma_writer #(
     .clk(clk), .rst(rst),
     .i_enable(enable), .i_ring_base(BASE),
     .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_ptp_tod(ptp_tod),
-    .i_commit_valid(commit_valid), .i_commit_round_id(commit_round), .i_commit_set(commit_set), .i_run_id(run_id), .i_prop_consumer(prop_consumer),
+    .i_commit_valid(commit_valid), .i_commit_round_id(commit_round), .i_commit_set(commit_set), .i_commit_used_set(commit_used), .i_run_id(run_id),
+    .i_event_valid(ev_valid), .i_event_kind(ev_kind), .i_event_reason(ev_reason), .i_event_round_id(ev_round),
+    .i_event_run_id(ev_run), .i_event_set(ev_set), .i_event_witness(ev_wit), .i_event_used_set(ev_used), .i_event_row(ev_row), .i_prop_consumer(prop_consumer),
     .i_commit_last_ctrl_ts(last_ctrl),
     .i_unit_idle(unit_idle),
     .o_q_round_id(q_round), .i_q_hit(q_hit), .i_q_present(q_present), .i_q_frag_count(q_frag),
@@ -208,6 +216,17 @@ begin
 end
 endtask
 
+task post_event(input [1:0] kind, input [7:0] reason, input [63:0] round, input [31:0] run,
+           input [7:0] set, input [7:0] wit, input [7:0] used, input [63:0] row);
+begin
+    @(negedge clk);
+    ev_valid = 1'b1; ev_kind = kind; ev_reason = reason; ev_round = round; ev_run = run;
+    ev_set = set; ev_wit = wit; ev_used = used; ev_row = row;
+    @(negedge clk);
+    ev_valid = 1'b0;
+end
+endtask
+
 task wait_desc(input integer expect_seen);
     integer guard;
 begin
@@ -245,6 +264,8 @@ begin
     check(got_record[SSRV_OFF_LAST_FRAG_TS*8 +: 32] == (q_hit ? be32(last_frag) : 32'd0), "record: last_frag_ts, the tracker's (0 when it misses)");
     check(got_record[SSRV_OFF_LAST_CTRL_TS*8 +: 32] == be32(last_ctrl), "record: last_ctrl_ts, the core's at the commit");
     check(got_record[SSRV_OFF_RESERVED*8 +: SSRV_RESERVED_BYTES*8] == 0, "record: reserved bytes are zero");
+    check(got_record[SSRV_OFF_KIND*8 +: 8] == SSRV_KIND_COMMIT && got_record[SSRV_OFF_REASON*8 +: 8] == 8'd0,
+          "record: a commit is kind 0, reason 0");
 end
 endtask
 
@@ -371,6 +392,65 @@ initial begin
     rd_resp_ready = 2'b11;
     @(posedge clk); #1;
     check(rd_resp_valid == 2'b00, "drained once ready");
+    complete(TAG, 4'd0);
+
+    $display("---- V11 a node outside the compared sound set reads 0, whatever the tracker counted");
+    // Node 1 was dropped before this round; two of its fragments landed
+    // anyway before the evaluation dropped it (docs/count_ack.md section 11).
+    // The decision compared under {0, 2}, so the record must say 0 for node 1
+    // - and must say it for the set queued WITH the decision, not whatever the
+    // port shows when the fence finally opens.
+    unit_idle[60 % UNIT_COUNT] = 1'b0;
+    q_present = 8'b111;
+    q_frag = {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd3, 16'd2, 16'd5};
+    commit_used = 8'b101;
+    commit(64'd60, 8'b101);
+    commit_used = 8'hFF;                       // the next decision's, already on the port
+    repeat (5) @(posedge clk);
+    @(negedge clk); unit_idle[60 % UNIT_COUNT] = 1'b1;
+    wait_desc(16);
+    fetch_record;
+    check_record(64'd60, 64'd15, 8'b101, 8'b111,
+                 {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd3, 16'd0, 16'd5});
+    complete(TAG, 4'd0);
+
+    $display("---- V12 a halt is a record of its own: kind, reason, witnesses, the set compared under, our row; no fence");
+    // Its unit's fence is shut: an event has no pages and must not wait for one.
+    unit_idle = {UNIT_COUNT{1'b0}};
+    post_event(2'd1, 8'd1, 64'd70, 32'h0000_0123, 8'b011, 8'b001, 8'b111, 64'h0000_0000_0003_0205);
+    wait_desc(17);
+    fetch_record;
+    check(got_record[SSRV_OFF_KIND*8 +: 8] == SSRV_KIND_HALT,          "halt record: kind 1");
+    check(got_record[SSRV_OFF_REASON*8 +: 8] == 8'd1,                  "halt record: the halt reason");
+    check(got_record[SSRV_OFF_ROUND_ID*8 +: 64] == be64(64'd70),       "halt record: the round that failed");
+    check(got_record[SSRV_OFF_RUN_ID*8 +: 32] == be32(32'h0000_0123),  "halt record: the run it failed in");
+    check(got_record[SSRV_OFF_COMMIT_SET*8 +: 8] == 8'b011,            "halt record: commit_set = the set the evaluation produced");
+    check(got_record[SSRV_OFF_PRESENT_SET*8 +: 8] == 8'b001,           "halt record: present_set = the witnesses");
+    check(got_record[SSRV_OFF_USED_SET*8 +: 8] == 8'b111,              "halt record: used_set = the set it compared under");
+    check(got_record[(SSRV_OFF_FRAG_COUNTS+0)*8 +: 16] == be16(16'd5) &&
+          got_record[(SSRV_OFF_FRAG_COUNTS+2)*8 +: 16] == be16(16'd2) &&
+          got_record[(SSRV_OFF_FRAG_COUNTS+4)*8 +: 16] == be16(16'd3) &&
+          got_record[(SSRV_OFF_FRAG_COUNTS+6)*8 +: 16] == 16'd0,       "halt record: frag_count[k] = our ack byte for node k");
+    check(got_record[SSRV_OFF_LANDED_TS*8 +: 32] == 0 && got_record[SSRV_OFF_LAST_CTRL_TS*8 +: 32] == 0,
+          "halt record: no page and no witness stamps");
+    complete(TAG, 4'd0);
+
+    $display("---- V13 events keep their place behind the commits already queued");
+    // A commit waits for its fence; a LEAVE queued behind it must not overtake.
+    commit(64'd71, 8'b111);
+    post_event(2'd2, 8'd1, 64'd73, 32'h0000_0123, 8'b111, 8'd0, 8'b111, 64'd0);
+    repeat (20) @(posedge clk); #1;
+    check(desc_seen == 17, "nothing goes out while the commit ahead waits for its pages");
+    @(negedge clk); unit_idle = {UNIT_COUNT{1'b1}};
+    wait_desc(18);
+    fetch_record;
+    check(got_record[SSRV_OFF_KIND*8 +: 8] == SSRV_KIND_COMMIT && got_record[SSRV_OFF_ROUND_ID*8 +: 64] == be64(64'd71),
+          "the commit goes first");
+    complete(TAG, 4'd0);
+    wait_desc(19);
+    fetch_record;
+    check(got_record[SSRV_OFF_KIND*8 +: 8] == SSRV_KIND_LEAVE && got_record[SSRV_OFF_REASON*8 +: 8] == 8'd1
+          && got_record[SSRV_OFF_ROUND_ID*8 +: 64] == be64(64'd73), "then the leave, reason 1, its first silent round");
     complete(TAG, 4'd0);
 
     $display("");

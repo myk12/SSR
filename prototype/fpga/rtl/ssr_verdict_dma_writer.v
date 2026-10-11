@@ -111,7 +111,27 @@ module ssr_verdict_dma_writer #
     input  wire                             i_commit_valid,
     input  wire [63:0]                      i_commit_round_id,
     input  wire [7:0]                       i_commit_set,
+    // The sound set the decision compared under (ssr_core o_commit_used_set):
+    // the record's frag_count[k] is the tracker's count only for k in it, 0
+    // for a node dropped before this round. Its fragments that arrived anyway
+    // were left out of every comparison (ssr_rx_engine) and so out of the
+    // commit, at every committer alike.
+    input  wire [7:0]                       i_commit_used_set,
     input  wire [31:0]                      i_commit_last_ctrl_ts,   // ssr_core's last_ctrl_ts, a stamp
+    /*
+     * From ssr_core: its other state changes (halt, leave, join), never on a
+     * commit's cycle. Queued with the commits, in order, and written as a
+     * record of their kind (ssr_verdict.vh): no pages, so no fence.
+     */
+    input  wire                             i_event_valid,
+    input  wire [1:0]                       i_event_kind,
+    input  wire [7:0]                       i_event_reason,
+    input  wire [63:0]                      i_event_round_id,
+    input  wire [31:0]                      i_event_run_id,
+    input  wire [7:0]                       i_event_set,
+    input  wire [7:0]                       i_event_witness,
+    input  wire [7:0]                       i_event_used_set,
+    input  wire [63:0]                      i_event_row,
     input  wire [31:0]                      i_run_id,
     // ssr_proposal_dma_reader's consumer index, sampled when the record is built.
     input  wire [31:0]                      i_prop_consumer,
@@ -195,23 +215,36 @@ endfunction
 // ---------------------------------------------------------------- the queue
 reg [63:0] q_round  [0:QUEUE_DEPTH-1];
 reg [7:0]  q_set    [0:QUEUE_DEPTH-1];
+reg [7:0]  q_used   [0:QUEUE_DEPTH-1];
 reg [31:0] q_run    [0:QUEUE_DEPTH-1];
 reg [47:0] q_tod    [0:QUEUE_DEPTH-1];
 reg [31:0] q_ctrl   [0:QUEUE_DEPTH-1];
+reg [1:0]  q_kind   [0:QUEUE_DEPTH-1];
+reg [7:0]  q_reason [0:QUEUE_DEPTH-1];
+reg [7:0]  q_wit    [0:QUEUE_DEPTH-1];
+reg [63:0] q_row    [0:QUEUE_DEPTH-1];
 reg [QW:0] q_wr_reg = 0, q_rd_reg = 0;      // one extra bit tells full from empty
 
 wire [QW:0] q_count = q_wr_reg - q_rd_reg;
 wire        q_empty = (q_count == 0);
 wire        q_full  = q_count[QW];
 
-wire q_push = i_commit_valid && !q_full;
-wire q_drop = i_commit_valid &&  q_full;
+// A commit and an event never come on one cycle (ssr_core's contract).
+wire in_valid = i_commit_valid || i_event_valid;
+wire q_push = in_valid && !q_full;
+wire q_drop = in_valid &&  q_full;
 
 wire [63:0] head_round = q_round[q_rd_reg[QW-1:0]];
 wire [7:0]  head_set   = q_set[q_rd_reg[QW-1:0]];
+wire [7:0]  head_used  = q_used[q_rd_reg[QW-1:0]];
 wire [31:0] head_run   = q_run[q_rd_reg[QW-1:0]];
 wire [47:0] head_tod   = q_tod[q_rd_reg[QW-1:0]];
 wire [31:0] head_ctrl  = q_ctrl[q_rd_reg[QW-1:0]];
+wire [1:0]  head_kind  = q_kind[q_rd_reg[QW-1:0]];
+wire [7:0]  head_reason= q_reason[q_rd_reg[QW-1:0]];
+wire [7:0]  head_wit   = q_wit[q_rd_reg[QW-1:0]];
+wire [63:0] head_row   = q_row[q_rd_reg[QW-1:0]];
+wire        head_event = (head_kind != 2'd0);
 
 // ---------------------------------------------------------------- the FSM
 localparam [1:0] S_IDLE  = 2'd0,   // nothing queued, or disabled
@@ -223,7 +256,8 @@ reg [1:0]  state_reg = S_IDLE;
 reg [63:0] seq_reg   = 64'd0;
 
 wire [UNIT_SEL_W-1:0] head_unit = head_round[UNIT_SEL_W-1:0];
-wire                  fence_open = i_unit_idle[head_unit];
+// An event has no pages: its fence is always open.
+wire                  fence_open = head_event || i_unit_idle[head_unit];
 
 // ssr_presence_tracker is asked about the head round. The answer is used on the
 // cycle the fence opens, and only then.
@@ -242,17 +276,24 @@ always @* begin
     record_next[SSRV_OFF_SEQ*8         +: 64] = be64(seq_reg);
     record_next[SSRV_OFF_RUN_ID*8      +: 32] = be32(head_run);
     record_next[SSRV_OFF_COMMIT_SET*8  +: 8]  = head_set;
-    record_next[SSRV_OFF_PRESENT_SET*8 +: 8]  = i_q_hit ? i_q_present : 8'd0;
+    record_next[SSRV_OFF_PRESENT_SET*8 +: 8]  = head_event ? head_wit : (i_q_hit ? i_q_present : 8'd0);
+    record_next[SSRV_OFF_KIND*8        +: 8]  = {6'd0, head_kind};
+    record_next[SSRV_OFF_REASON*8      +: 8]  = head_reason;
+    record_next[SSRV_OFF_USED_SET*8    +: 8]  = head_used;
     record_next[SSRV_OFF_NODE_COUNT*8  +: 8]  = i_cfg_node_count;
     record_next[SSRV_OFF_SELF_INDEX*8  +: 8]  = i_cfg_node_id;
     record_next[SSRV_OFF_PROP_CONSUMER*8 +: 32] = be32(i_prop_consumer);
     record_next[SSRV_OFF_DECIDE_TS*8    +: 32] = be32({2'b10, head_tod[29:0]});
-    record_next[SSRV_OFF_LANDED_TS*8    +: 32] = be32(i_q_landed_ts);
-    record_next[SSRV_OFF_LAST_FRAG_TS*8 +: 32] = i_q_hit ? be32(i_q_last_frag_ts) : 32'd0;
-    record_next[SSRV_OFF_LAST_CTRL_TS*8 +: 32] = be32(head_ctrl);
+    record_next[SSRV_OFF_LANDED_TS*8    +: 32] = head_event ? 32'd0 : be32(i_q_landed_ts);
+    record_next[SSRV_OFF_LAST_FRAG_TS*8 +: 32] = (!head_event && i_q_hit) ? be32(i_q_last_frag_ts) : 32'd0;
+    record_next[SSRV_OFF_LAST_CTRL_TS*8 +: 32] = head_event ? 32'd0 : be32(head_ctrl);
+    // A commit's counts are the tracker's, masked by the set it compared
+    // under; a halt's are its own row, as frozen (the control plane's
+    // recovery reads it); other events have none.
     for (rk = 0; rk < SSRV_MAX_NODES; rk = rk + 1)
         record_next[(SSRV_OFF_FRAG_COUNTS + 2*rk)*8 +: 16] =
-            i_q_hit ? be16(i_q_frag_count[rk*16 +: 16]) : 16'd0;
+            head_event ? ((head_kind == 2'd1) ? be16({8'd0, head_row[rk*8 +: 8]}) : 16'd0)
+                       : ((i_q_hit && head_used[rk]) ? be16(i_q_frag_count[rk*16 +: 16]) : 16'd0);
 end
 
 // ---------------------------------------------------------------- descriptor
@@ -284,11 +325,16 @@ reg [31:0] stale_count_reg    = 32'd0;
 // ---------------------------------------------------------------- sequential
 always @(posedge clk) begin
     if (q_push) begin
-        q_round[q_wr_reg[QW-1:0]] <= i_commit_round_id;
-        q_set[q_wr_reg[QW-1:0]]   <= i_commit_set;
-        q_run[q_wr_reg[QW-1:0]]   <= i_run_id;
+        q_round[q_wr_reg[QW-1:0]] <= i_event_valid ? i_event_round_id : i_commit_round_id;
+        q_set[q_wr_reg[QW-1:0]]   <= i_event_valid ? i_event_set      : i_commit_set;
+        q_used[q_wr_reg[QW-1:0]]  <= i_event_valid ? i_event_used_set : i_commit_used_set;
+        q_run[q_wr_reg[QW-1:0]]   <= i_event_valid ? i_event_run_id   : i_run_id;
         q_tod[q_wr_reg[QW-1:0]]   <= i_ptp_tod;
-        q_ctrl[q_wr_reg[QW-1:0]]  <= i_commit_last_ctrl_ts;
+        q_ctrl[q_wr_reg[QW-1:0]]  <= i_event_valid ? 32'd0 : i_commit_last_ctrl_ts;
+        q_kind[q_wr_reg[QW-1:0]]  <= i_event_valid ? i_event_kind     : 2'd0;
+        q_reason[q_wr_reg[QW-1:0]]<= i_event_valid ? i_event_reason   : 8'd0;
+        q_wit[q_wr_reg[QW-1:0]]   <= i_event_valid ? i_event_witness  : 8'd0;
+        q_row[q_wr_reg[QW-1:0]]   <= i_event_valid ? i_event_row      : 64'd0;
         q_wr_reg <= q_wr_reg + 1;
     end
     if (q_drop) overflow_count_reg <= overflow_count_reg + 32'd1;
@@ -303,7 +349,7 @@ always @(posedge clk) begin
                 record_reg     <= record_next;
                 desc_addr_reg  <= i_ring_base + ring_offset;
                 desc_valid_reg <= 1'b1;
-                if (!i_q_hit) stale_count_reg <= stale_count_reg + 32'd1;
+                if (!head_event && !i_q_hit) stale_count_reg <= stale_count_reg + 32'd1;
                 state_reg <= S_DESC;
             end
         end
