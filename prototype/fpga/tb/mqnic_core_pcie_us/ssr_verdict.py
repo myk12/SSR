@@ -70,9 +70,14 @@ OFF_DECIDE_TS = 44        # when the core committed
 OFF_LANDED_TS = 48        # when the round's last payload page landed (its DMA completion)
 OFF_LAST_FRAG_TS = 52     # when the round's latest peer fragment was counted
 OFF_LAST_CTRL_TS = 56     # when the latest witness for the round was taken
-OFF_RESERVED = 60
+OFF_KIND = 60             # 0 commit, or KIND_HALT / KIND_LEAVE / KIND_JOIN (ssr_verdict.vh)
+OFF_REASON = 61           # halt reason, or LEAVE_*
+OFF_USED_SET = 62         # the sound set the decision compared under
+OFF_RESERVED = 63
 
-RESERVED_BYTES = 4
+RESERVED_BYTES = 1
+KIND_COMMIT, KIND_HALT, KIND_LEAVE, KIND_JOIN = 0, 1, 2, 3
+LEAVE_STOP, LEAVE_WATCHDOG, LEAVE_EXCLUDED = 1, 2, 3
 RECORD_BYTES = 64
 
 PAGE_BYTES = 2048
@@ -108,6 +113,13 @@ class VerdictRecord:
     landed_ts: int | None = None
     last_frag_ts: int | None = None
     last_ctrl_ts: int | None = None
+    kind: int = KIND_COMMIT
+    reason: int = 0
+    used_set: int = 0
+
+    @property
+    def is_commit(self) -> bool:
+        return self.kind == KIND_COMMIT
 
     def readable_nodes(self) -> list[int]:
         """Nodes with committed pages that reached this host."""
@@ -178,4 +190,5 @@ def decode(raw: bytes) -> VerdictRecord:
                          node_count=node_count, self_index=self_index,
                          frag_counts=frag_counts, proposal_consumer=proposal_consumer,
                          decide_ts=ts(OFF_DECIDE_TS), landed_ts=ts(OFF_LANDED_TS),
-                         last_frag_ts=ts(OFF_LAST_FRAG_TS), last_ctrl_ts=ts(OFF_LAST_CTRL_TS))
+                         last_frag_ts=ts(OFF_LAST_FRAG_TS), last_ctrl_ts=ts(OFF_LAST_CTRL_TS),
+                         kind=raw[OFF_KIND], reason=raw[OFF_REASON], used_set=raw[OFF_USED_SET])

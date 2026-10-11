@@ -79,6 +79,16 @@ int ssr_dev_enable(struct ssr_dev *d)
 	return ioctl(d->fd, SSR_IOC_ENABLE) < 0 ? -errno : 0;
 }
 
+int ssr_dev_set_watchdog(struct ssr_dev *d, uint32_t rounds)
+{
+	return ioctl(d->fd, SSR_IOC_SET_WATCHDOG, &rounds) < 0 ? -errno : 0;
+}
+
+int ssr_dev_kick(struct ssr_dev *d)
+{
+	return ioctl(d->fd, SSR_IOC_KICK) < 0 ? -errno : 0;
+}
+
 int ssr_dev_disable(struct ssr_dev *d)
 {
 	return ioctl(d->fd, SSR_IOC_DISABLE) < 0 ? -errno : 0;
@@ -157,6 +167,9 @@ void ssr_record_decode(const uint8_t *raw, struct ssr_record *r)
 	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++)
 		r->frag_count[k] = be16(raw + SSR_VERDICT_OFF_FRAG_COUNTS + 2 * k);
 	r->prop_consumer = be32(raw + SSR_VERDICT_OFF_PROP_CONSUMER);
+	r->kind = raw[SSR_VERDICT_OFF_KIND];
+	r->reason = raw[SSR_VERDICT_OFF_REASON];
+	r->used_set = raw[SSR_VERDICT_OFF_USED_SET];
 }
 
 /* -------------------------------------------------------- the kernel path */
@@ -204,6 +217,29 @@ fail: {
 		ssr_dev_unmap(d);
 		return e;
 	}
+}
+
+int ssr_dev_map_observer(struct ssr_dev *d)
+{
+	struct ssr_status s;
+	void *p;
+
+	p = mmap(NULL, d->info.pay_ring_bytes, PROT_READ, MAP_SHARED, d->fd, (off_t)SSR_MMAP_PAY_RING);
+	if (p == MAP_FAILED)
+		return -errno;
+	d->pay_ring = p;
+	p = mmap(NULL, d->info.ver_ring_bytes, PROT_READ, MAP_SHARED, d->fd, (off_t)SSR_MMAP_VER_RING);
+	if (p == MAP_FAILED) {
+		int e = -errno;
+		ssr_dev_unmap(d);
+		return e;
+	}
+	d->ver_ring = p;
+	if (ioctl(d->fd, SSR_IOC_GET_STATUS, &s) < 0)
+		return -errno;
+	d->zc_next_seq = s.seq;
+	d->zc_last_round = 0;
+	return 0;
 }
 
 void ssr_dev_unmap(struct ssr_dev *d)
@@ -293,8 +329,13 @@ int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 
 	uint64_t got = be64(rec + SSR_VERDICT_OFF_SEQ);
 
-	if (got < d->zc_next_seq)
-		return 0;                       /* not written yet: the slot still holds a record a lap older */
+	/* not written yet: the slot still holds a record a lap older, or, before
+	 * the ring's first lap, the driver's "never written" mark (~0, see
+	 * ssr_prime_verdict_ring). Taking ~0 for a lap jumped the cursor to ~0,
+	 * the increment wrapped it to 0, and a poller started on a fresh ring
+	 * (ssrd at bring-up, 2026-10-08) span there forever. */
+	if (got < d->zc_next_seq || got == ~0ULL)
+		return 0;
 	if (got != d->zc_next_seq) {
 		d->zc_last_round = 0;   /* no predecessor to check the next record against */
 		/* The ring wrapped past us: the slot already holds a record one or
@@ -315,8 +356,14 @@ int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 	 * 0 - lost one of our own commits each time; on a degraded PCIe link
 	 * it happened ~8 times a second (2026-10-04). Leave it for the next
 	 * poll; the rest of the write lands within nanoseconds. */
-	if (got == d->zc_next_seq && d->zc_last_round && r->run_id == d->zc_last_run &&
-	    r->round_id != d->zc_last_round + 1 && d->zc_torn_streak < 1000) {
+	/* Records come in round order across every kind and run (round ids are
+	 * absolute time), and a stale body is always older; two commits of one
+	 * run in a row are consecutive rounds. A halt, leave or join breaks only
+	 * the second rule (a leave names the first silent round, a join its E). */
+	if (got == d->zc_next_seq && d->zc_last_round && d->zc_torn_streak < 1000 &&
+	    (r->round_id < d->zc_last_round ||
+	     (r->kind == SSR_VERDICT_KIND_COMMIT && d->zc_last_kind == SSR_VERDICT_KIND_COMMIT &&
+	      r->run_id == d->zc_last_run && r->round_id != d->zc_last_round + 1))) {
 		/* (bounded: a torn write completes within nanoseconds; a record
 		 * that keeps a different round is a real gap - a verdict the NIC
 		 * dropped - and waiting on it would stall the poller for good) */
@@ -327,6 +374,7 @@ int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 	d->zc_torn_streak = 0;
 	d->zc_last_round = r->round_id;
 	d->zc_last_run = r->run_id;
+	d->zc_last_kind = r->kind;
 	d->zc_consumer = r->prop_consumer;      /* flow control without an MMIO read */
 	if (raw)
 		*raw = rec;

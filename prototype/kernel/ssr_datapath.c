@@ -247,6 +247,16 @@ static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_del
 		d->frag_count[k] = get_unaligned_be16(rec + SSR_VERDICT_OFF_FRAG_COUNTS + 2 * k);
 	d->prop_consumer = get_unaligned_be32(rec + SSR_VERDICT_OFF_PROP_CONSUMER);
 
+	/* A halt, leave or join (count_ack.md 12) has no pages: the record is
+	 * the whole delivery (a halt's frag_count is its row, not pages). */
+	if (rec[SSR_VERDICT_OFF_KIND] != SSR_VERDICT_KIND_COMMIT) {
+		for (k = 0; k < SSR_VERDICT_MAX_NODES; k++) {
+			d->node_off[k] = 0;
+			d->node_len[k] = 0;
+		}
+		return 0;
+	}
+
 	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++) {
 		d->node_off[k] = off;
 		d->node_len[k] = 0;

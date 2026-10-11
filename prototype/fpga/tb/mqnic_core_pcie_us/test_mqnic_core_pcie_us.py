@@ -26,6 +26,7 @@ try:
     import ssr_dataplane as ssr
     import ssr_sim_harness as ssr_sim
     import ssr_packet
+    import ssr_verdict
 except ImportError:
     # attempt import from current directory
     sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
@@ -34,6 +35,7 @@ except ImportError:
         import ssr_dataplane as ssr
         import ssr_sim_harness as ssr_sim
         import ssr_packet
+        import ssr_verdict
     finally:
         del sys.path[0]
 
@@ -779,6 +781,7 @@ class SSRBench:
         self.harness = None
         self.arrivals = []          # (round_id, ns into the round) of every SSR header at ssr_rx_engine
         self._watcher = None
+        self.skipped = []           # records of other kinds next_record() passed over
 
     async def bringup(self, *, run_id=SSR_RUN_ID, peer_frags=SSR_PEER_FRAGS, settle_rounds=3, probe=False):
         tb = self.tb
@@ -817,6 +820,7 @@ class SSRBench:
             round_start_pulse=self.dp.round_start_pulse,
             round_id=self.dp.current_round_id,
             run_id=self.dp.core_rx_run_id,
+            sound_set=self.dp.core_rx_sound_set,
             cluster_config=ssr_sim.ClusterConfig(num_nodes=3, mac_addresses=SSR_MACS,
                                                  rtl_node_id=SSR_NODE_ID))
         for node in SSR_PEERS:
@@ -878,13 +882,19 @@ class SSRBench:
     def delta(after: dict, before: dict) -> dict:
         return {k: after[k] - before[k] for k in after}
 
-    async def next_record(self, *, round_id=None, within=12):
-        """The next delivered round, or the one deciding round_id (bounded)."""
+    async def next_record(self, *, round_id=None, within=12, kind=ssr_verdict.KIND_COMMIT):
+        """The next delivered record of `kind` (a commit unless asked), or the
+        one about round_id (bounded). Records of other kinds - a JOIN at an
+        activation, say - are logged, kept in self.skipped and passed over
+        (they take a seq like any record)."""
         for _ in range(within):
             d = await self.dev.delivery.recv()
-            self.log.info("verdict seq %d: round %d run 0x%x commit 0x%02x present 0x%02x frags %s consumer %d",
-                          d.record.seq, d.record.round_id, d.record.run_id, d.record.commit_set,
+            self.log.info("verdict seq %d: kind %d round %d run 0x%x commit 0x%02x present 0x%02x frags %s consumer %d",
+                          d.record.seq, d.record.kind, d.record.round_id, d.record.run_id, d.record.commit_set,
                           d.record.present_set, d.record.frag_counts[:3], d.record.proposal_consumer)
+            if d.record.kind != kind:
+                self.skipped.append(d.record)
+                continue
             if round_id is None or d.record.round_id == round_id:
                 return d
             assert d.record.round_id < round_id, f"round {round_id} was never delivered (saw {d.record.round_id})"
@@ -919,13 +929,16 @@ class SSRBench:
         raise AssertionError(f"only {len(out)} of {n} fragments left the port")
 
     async def drain_records(self) -> int:
-        """Read every record already in the ring; the last seq read, or -1."""
+        """Read every record already in the ring; the last seq read, or -1.
+        The records read are kept in self.drained."""
         last = -1
+        self.drained = []
         while True:
             try:
                 d = await self.dev.delivery.recv(timeout_polls=20)
             except ssr.SSRTimeoutError:
                 return last
+            self.drained.append(d.record)
             last = d.record.seq
 
     async def finish(self):
@@ -1181,6 +1194,14 @@ async def run_test_ssr_halt_recover(dut):
     assert status & ssr.CoreStatus.HALTED
     last_seq = await b.drain_records()          # the rounds decided before the halt
     assert last_seq >= 0
+    # ... and then the halt itself, as the last record, with the HALT_* record's
+    # contents (docs/count_ack.md section 12): the host learns of it in the
+    # stream it already polls.
+    last = b.drained[-1]
+    assert last.kind == ssr_verdict.KIND_HALT, f"the last record should be the HALT, is kind {last.kind}"
+    assert last.reason == hrec.reason and last.round_id == hrec.round_id
+    assert last.present_set == hrec.witness and last.commit_set == hrec.sound_set and last.used_set == hrec.sound_set_before
+    assert tuple(last.frag_counts) == tuple(hrec.self_ack), f"HALT record row {last.frag_counts}, HALT_SELF_ACK {hrec.self_ack}"
 
     # Silent: no SSR frame leaves the port for three rounds. Deaf: the peers'
     # frames (they speak again) land on the window rungs, not in the protocol.
@@ -1209,6 +1230,9 @@ async def run_test_ssr_halt_recover(dut):
     assert hrec2 == hrec
     await dev.consensus.wait_running(run_id=SSR_RUN_ID + 1)
     tb.log.info("recovered: %s", await dev.consensus._diagnose())
+    join = await b.next_record(kind=ssr_verdict.KIND_JOIN, within=4)
+    assert join.record.seq == last_seq + 1, f"JOIN seq {join.record.seq} after the HALT's {last_seq}"
+    assert join.record.run_id == SSR_RUN_ID + 1 and join.record.commit_set == 0b111 and join.record.round_id >= now_round + 8
     assert not await dev.consensus.read_halt()
     assert await dev.consensus.read_sound_set() == 0b111
     await b.rounds(3)
@@ -1221,7 +1245,7 @@ async def run_test_ssr_halt_recover(dut):
         for node in SSR_PEERS:
             b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
         if k == 0:
-            assert rec.seq == last_seq + 1, f"seq {rec.seq} after the halt, {last_seq} before: the sequence must continue"
+            assert rec.seq == join.record.seq + 1, f"seq {rec.seq} after the JOIN's {join.record.seq}: the sequence must continue"
     assert await dev.consensus.read_halt_count() == 1
     # and the node proposes again under the new run
     pieces = [bytes((0xC0 + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES))]
@@ -1310,6 +1334,7 @@ async def run_test_ssr_nic_coexist(dut):
     rx0 = await b.rx_counters()
     tx0 = await b.tx_counters()
     seq0 = dev.delivery._next_seq
+    b.skipped = []
 
     async def host_tx_other():
         # more than TX_DESC_TABLE_SIZE (32) frames, so the driver depends on
@@ -1373,6 +1398,9 @@ async def run_test_ssr_nic_coexist(dut):
     for k in ("rx_malformed", "rx_ctrl_late", "rx_window_drop", "rx_sound_drop", "rx_run_drop",
               "rx_round_drop", "rx_ack_disagree", "rx_member_drop"):
         assert d[k] == 0, f"{k} moved under host traffic: {d}"
-    assert dev.delivery._next_seq - seq0 == 6
+    # six commits, and no record lost; the JOIN of the bring-up's activation
+    # is the only other record in the stream
+    assert dev.delivery._next_seq - seq0 == 6 + len(b.skipped)
+    assert all(r.kind == ssr_verdict.KIND_JOIN for r in b.skipped)
     assert not await dev.consensus.read_halt()
     await b.finish()

@@ -64,6 +64,11 @@ localparam [23:0] REG_HALT_REASON                = 24'h140;
 localparam [23:0] REG_HALT_ROUND_LOW             = 24'h144;
 localparam [23:0] REG_HALT_WITNESS               = 24'h14C;
 localparam [23:0] REG_HALT_SOUND_SET             = 24'h154;
+localparam [23:0] REG_HALT_SELF_ACK_LOW          = 24'h158;
+localparam [23:0] REG_HALT_SELF_ACK_HIGH         = 24'h15C;
+localparam [23:0] REG_CFG_ROUND_NS               = 24'h050;
+localparam [23:0] REG_WATCHDOG                   = 24'h12C;
+localparam [23:0] REG_KICK                       = 24'h130;
 localparam [23:0] REG_CONFIG_EFFECTIVE_ROUND_HIGH= 24'h114;
 localparam [23:0] REG_COMMIT_COUNT_LOW           = 24'h408;
 localparam [23:0] REG_HALT_COUNT                 = 24'h410;
@@ -147,6 +152,36 @@ wire        halt          [0:NODE_COUNT-1];
 wire [7:0]  node_sound_set [0:NODE_COUNT-1];   // white-box taps for the monitors
 wire        node_running   [0:NODE_COUNT-1];
 wire [7:0]  node_witness   [0:NODE_COUNT-1];   // who has agreed with this node so far
+wire [7:0]  commit_used    [0:NODE_COUNT-1];   // the sound set a commit was compared under
+wire [7:0]  node_membership[0:NODE_COUNT-1];   // what the last activation installed
+wire        node_core_running [0:NODE_COUNT-1];// ssr_core o_running
+// One node's software clearing its enable, without touching the others (the
+// register bus here writes every node at once).
+reg  [NODE_COUNT-1:0] node_enable_mask = {NODE_COUNT{1'b1}};
+// Which nodes a CORE_KICK write reaches (the bus writes every node at once):
+// a node outside it is one whose control plane has stopped kicking.
+reg  [NODE_COUNT-1:0] kick_mask = {NODE_COUNT{1'b1}};
+wire        pay_open       [0:NODE_COUNT-1];   // ssr_core o_tx_pay_open
+// the last event each node sent towards the verdict ring
+reg  [1:0]  ev_kind   [0:NODE_COUNT-1];
+reg  [7:0]  ev_reason [0:NODE_COUNT-1];
+reg  [63:0] ev_round  [0:NODE_COUNT-1];
+reg  [31:0] ev_run    [0:NODE_COUNT-1];
+reg  [7:0]  ev_set    [0:NODE_COUNT-1];
+reg  [7:0]  ev_wit    [0:NODE_COUNT-1];
+reg  [7:0]  ev_used   [0:NODE_COUNT-1];
+reg  [63:0] ev_row    [0:NODE_COUNT-1];
+integer     ev_count  [0:NODE_COUNT-1];
+localparam [1:0] EV_HALT = 2'd1, EV_LEAVE = 2'd2, EV_JOIN = 2'd3;
+
+// The ack vector a node's tracker would hand ssr_core, made recognisable: it
+// names the node and the round it is read in, so the halt record shows when
+// it was frozen (Test 12).
+function [63:0] self_ack_of(input integer node, input [63:0] round);
+begin
+    self_ack_of = {node[7:0], 24'h5A5A5A, round[31:0]};
+end
+endfunction
 
 // -------------------------------------------------------------------------
 // network model
@@ -309,6 +344,15 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     wire [31:0] halt_count;
 
     wire [31:0] tfc_w;
+    wire [63:0] halt_self_ack_w;
+    wire        running_w;
+    wire [23:0] wd_rounds_w;
+    wire        wd_kick_w, wd_fired_w;
+    wire        ev_valid_w;
+    wire [1:0]  ev_kind_w;
+    wire [7:0]  ev_reason_w, ev_set_w, ev_wit_w, ev_used_w;
+    wire [63:0] ev_round_w, ev_row_w;
+    wire [31:0] ev_run_w;
 
 
     // the 0x040 block, from the csr to the core: what the wrapper wires too
@@ -348,6 +392,8 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_halt_reason(halt_reason), .i_halt_round_id(halt_round_id),
         .i_halt_witness(halt_witness), .i_halt_membership(halt_membership),
         .i_halt_sound_set(halt_sound_set), .i_halt_prev_sound_set(halt_prev_sound_set),
+        .i_halt_self_ack(halt_self_ack_w), .i_core_running(running_w),
+        .o_cfg_watchdog_rounds(wd_rounds_w), .o_watchdog_kick(wd_kick_w), .i_watchdog_fired(wd_fired_w),
         .i_round_count(round_count),
         .i_commit_count(commit_count), .i_halt_count(halt_count),
         .i_time_fault_count(tfc_w),
@@ -366,7 +412,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     );
 
     ssr_core dut (
-        .clk(clk), .rst(rst), .i_enable(enable_input && csr_enable),
+        .clk(clk), .rst(rst), .i_enable(enable_input && csr_enable && node_enable_mask[node_index]),
         .i_reboot(csr_reboot), .i_activate_pending(csr_pending),
         .o_activate_taken(activate_taken),
         .i_cfg_run_id(cfg_run_id), .i_cfg_membership(cfg_membership),
@@ -388,14 +434,21 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
 
         .o_tx_round_id(tx_round_id[node_index]),
         .o_tx_run_id(tx_run_id[node_index]),
-        .o_tx_pay_open(),
+        .o_tx_pay_open(pay_open[node_index]),
 
+        .i_self_ack(self_ack_of(node_index, round_id[node_index])),
         .i_rx_valid(rx_valid[node_index]),
         .i_rx_node_id(rx_node_id[node_index]),
 
         .o_commit_valid(commit_valid[node_index]),
         .o_commit_round_id(commit_round[node_index]),
         .o_commit_set(commit_set[node_index]),
+        .o_commit_used_set(commit_used[node_index]),
+        .o_event_valid(ev_valid_w), .o_event_kind(ev_kind_w), .o_event_reason(ev_reason_w),
+        .o_event_round_id(ev_round_w), .o_event_run_id(ev_run_w), .o_event_set(ev_set_w),
+        .o_event_witness(ev_wit_w), .o_event_used_set(ev_used_w), .o_event_row(ev_row_w),
+        .i_cfg_watchdog_rounds(wd_rounds_w), .i_watchdog_kick(wd_kick_w && kick_mask[node_index]),
+        .o_watchdog_fired(wd_fired_w),
 
         .o_halt(halt[node_index]),
         .o_time_fault(),
@@ -404,6 +457,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .o_halt_reason(halt_reason), .o_halt_round_id(halt_round_id),
         .o_halt_witness(halt_witness), .o_halt_membership(halt_membership),
         .o_halt_sound_set(halt_sound_set), .o_halt_prev_sound_set(halt_prev_sound_set),
+        .o_halt_self_ack(halt_self_ack_w), .o_running(running_w),
         .o_round_count(round_count),
         .o_commit_count(commit_count), .o_halt_count(halt_count),
         .o_time_fault_count(tfc_w)
@@ -412,6 +466,16 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     assign node_sound_set[node_index] = dut.current_sound_set_reg;
     assign node_witness[node_index]   = dut.previous_stage_witness_reg;
     assign node_running[node_index]   = (dut.state_reg == 2'd2);   // S_RUN
+    assign node_membership[node_index]   = cur_membership;
+    assign node_core_running[node_index] = running_w;
+    always @(posedge clk) if (ev_valid_w) begin
+        check(!commit_valid[node_index], $sformatf("node %0d: an event on a commit's cycle", node_index));
+        ev_kind[node_index]   <= ev_kind_w;   ev_reason[node_index] <= ev_reason_w;
+        ev_round[node_index]  <= ev_round_w;  ev_run[node_index]    <= ev_run_w;
+        ev_set[node_index]    <= ev_set_w;    ev_wit[node_index]    <= ev_wit_w;
+        ev_used[node_index]   <= ev_used_w;   ev_row[node_index]    <= ev_row_w;
+        ev_count[node_index]  <= ev_count[node_index] + 1;
+    end
 end
 endgenerate
 
@@ -543,6 +607,18 @@ always @(posedge clk) begin
             check(round_offset_ns[obs_i] >= CTRL_PERIOD_NS && round_offset_ns[obs_i] < CTRL_PERIOD_NS + 100,
                   $sformatf("node %0d committed at %0d ns into the round; expected just past the control deadline (%0d)",
                             obs_i, round_offset_ns[obs_i], CTRL_PERIOD_NS));
+            // What a commit was compared under is the sound set in force
+            // before it: the previous commit's set within a run, the installed
+            // membership at a run's first commit. The verdict record masks the
+            // committed counts with it (docs/count_ack.md section 11).
+            if (commit_seen[obs_i] && tx_run_id[obs_i] == last_commit_run_id[obs_i])
+                check(commit_used[obs_i] == last_commit_set[obs_i],
+                      $sformatf("node %0d round %0d: compared under %02h, the set in force was %02h",
+                                obs_i, commit_round[obs_i], commit_used[obs_i], last_commit_set[obs_i]));
+            else
+                check(commit_used[obs_i] == node_membership[obs_i],
+                      $sformatf("node %0d round %0d: first commit of a run compared under %02h, installed %02h",
+                                obs_i, commit_round[obs_i], commit_used[obs_i], node_membership[obs_i]));
             commit_count[obs_i]      = commit_count[obs_i] + 1;
             last_commit_round[obs_i]  = commit_round[obs_i];
             last_commit_run_id[obs_i] = tx_run_id[obs_i];
@@ -621,6 +697,17 @@ end
 // -------------------------------------------------------------------------
 integer n;
 integer commits_before [0:NODE_COUNT-1];
+integer tx_start_count [0:NODE_COUNT-1];
+initial for (tsc_i = 0; tsc_i < NODE_COUNT; tsc_i = tsc_i + 1) ev_count[tsc_i] = 0;
+integer tsc_i;
+initial for (tsc_i = 0; tsc_i < NODE_COUNT; tsc_i = tsc_i + 1) tx_start_count[tsc_i] = 0;
+always @(posedge clk)
+    for (tsc_i = 0; tsc_i < NODE_COUNT; tsc_i = tsc_i + 1)
+        if (tx_start[tsc_i]) tx_start_count[tsc_i] = tx_start_count[tsc_i] + 1;
+integer    tx_before;
+reg [63:0] stop_round;
+reg [63:0] halt_round_read;
+reg [63:0] self_ack_read;
 reg [63:0] agreed_round;
 integer    victim;
 integer    byte_i;
@@ -971,9 +1058,31 @@ initial begin
     end
     check(round_id[0] < target_round, "test setup: should still be before the effective round");
 
+    // Test 15 (the quiet round): the payload window opens as usual in the
+    // rounds before E-1, stays shut through all of E-1, and opens again in E.
+    while (round_id[0] < target_round - 64'd2) @(posedge round_start[0]);
+    repeat (40) @(posedge clk);
+    check(pay_open[0], "Test 15: the payload window must open as usual two rounds before the activation");
+    @(posedge round_start[0]);
+    #0.1;
+    check(round_id[0] == target_round - 64'd1, "Test 15: setup, the round before the activation");
+    for (byte_i = 0; byte_i < CYCLES_PER_ROUND - 8; byte_i = byte_i + 1) begin
+        check(!pay_open[0], "Test 15: the round before an activation must carry no payload, from its first cycle");
+        @(posedge clk); #0.1;
+    end
+
     // Cross the effective round. The continuity monitor handles the run change
     // by itself now, and will assert that the gap is exactly 3 rounds.
     wait (round_id[0] >= target_round);
+    repeat (40) @(posedge clk);
+    check(pay_open[0], "Test 15: the payload window must open again in the activation round");
+    for (n = 0; n < GAGGED_NODE; n = n + 1)
+        check(ev_kind[n] == EV_JOIN && ev_round[n] == target_round && ev_run[n] == 32'h0000_0A07 && ev_set[n] == AFTER_GAG,
+              $sformatf("Test 13: node %0d's last event %0d round %0d run %08h set %02h, expected a JOIN of 00000a07 at %0d",
+                        n, ev_kind[n], ev_round[n], ev_run[n], ev_set[n], target_round));
+    check(ev_kind[GAGGED_NODE] == EV_LEAVE && ev_reason[GAGGED_NODE] == 8'd3,
+          $sformatf("Test 13: the node a config excludes must report a LEAVE, reason 3 (got %0d / %0d)",
+                    ev_kind[GAGGED_NODE], ev_reason[GAGGED_NODE]));
     wait_rounds(4);
 
     for (n = 0; n < GAGGED_NODE; n = n + 1) begin
@@ -1061,6 +1170,149 @@ initial begin
                   $sformatf("node %0d committed %0d rounds under a below-quorum config",
                             n, commit_count[n] - commits_before[n]));
     end
+
+    // ====== Test 10: the stop takes effect at the next round boundary ======
+    // Software clears one node's enable in the middle of a round. That round
+    // must finish as usual - its evaluation included - and the node must be
+    // silent from the boundary on, without halting; the others see no control
+    // frame from it in the next round, drop it at that evaluation and go on
+    // (docs/count_ack.md section 11, ssr_core THE STOP).
+    $display("[%0t] Test 10: a stop takes effect at the round boundary", $realtime);
+    csr_write(REG_CONTROL, 32'h0000_0004);
+    repeat (8) @(posedge clk);
+    bring_up(32'h0000_0C10);
+    wait_rounds(2);
+    for (n = 0; n < NODE_COUNT; n = n + 1)
+        check(!halt[n], $sformatf("precondition: node %0d running", n));
+
+    @(posedge tx_start[GAGGED_NODE]);   // its control frame is out; the deadline is still ahead
+    #0.1;
+    stop_round = round_id[GAGGED_NODE];
+    commits_before[GAGGED_NODE] = commit_count[GAGGED_NODE];
+    node_enable_mask[GAGGED_NODE] = 1'b0;
+    repeat (20) @(posedge clk);
+    check(node_running[GAGGED_NODE] && node_core_running[GAGGED_NODE],
+          "a node whose enable fell mid-round must stay in its run until the boundary");
+    csr_read_node(REG_STATUS, GAGGED_NODE);
+    check(csr_read_value[5] === 1'b1,
+          $sformatf("STATUS.running must stay set until the boundary (%08h)", csr_read_value));
+
+    wait (round_id[GAGGED_NODE] == stop_round + 64'd1);
+    repeat (4) @(posedge clk);
+    check(!node_running[GAGGED_NODE] && !node_core_running[GAGGED_NODE],
+          "the boundary after the stop must end the run");
+    check(!halt[GAGGED_NODE], "a stop is a clean leave, not a halt");
+    check(ev_kind[GAGGED_NODE] == EV_LEAVE && ev_reason[GAGGED_NODE] == 8'd1 && ev_round[GAGGED_NODE] == stop_round + 64'd1,
+          $sformatf("Test 13: the stop must report a LEAVE, reason 1, round %0d (got kind %0d reason %0d round %0d)",
+                    stop_round + 64'd1, ev_kind[GAGGED_NODE], ev_reason[GAGGED_NODE], ev_round[GAGGED_NODE]));
+    check(commit_count[GAGGED_NODE] == commits_before[GAGGED_NODE] + 1,
+          $sformatf("the stopping round's evaluation must still run: %0d commits after the request",
+                    commit_count[GAGGED_NODE] - commits_before[GAGGED_NODE]));
+    csr_read_node(REG_STATUS, GAGGED_NODE);
+    check(csr_read_value[5] === 1'b0,
+          $sformatf("STATUS.running must clear at the boundary (%08h)", csr_read_value));
+
+    tx_before = tx_start_count[GAGGED_NODE];
+    for (n = 0; n < GAGGED_NODE; n = n + 1) commits_before[n] = commit_count[n];
+    wait_rounds(4);
+    check(tx_start_count[GAGGED_NODE] == tx_before,
+          $sformatf("a stopped node sent %0d control frames", tx_start_count[GAGGED_NODE] - tx_before));
+    for (n = 0; n < GAGGED_NODE; n = n + 1) begin
+        check(!halt[n], $sformatf("node %0d must survive a peer's clean leave", n));
+        check(node_sound_set[n] == AFTER_GAG,
+              $sformatf("node %0d sound set %02h after the leave, expected %02h", n, node_sound_set[n], AFTER_GAG));
+        check(commit_count[n] - commits_before[n] >= 3,
+              $sformatf("node %0d stopped committing after the leave", n));
+    end
+    node_enable_mask = {NODE_COUNT{1'b1}};
+
+    // ====== Test 11: the configuration stays locked until the run is over ===
+    // Clearing CORE_CONTROL.enable mid-round: the 0x040 block must refuse
+    // writes while the core still runs (STATUS.running), and take them once
+    // the boundary has ended the run.
+    $display("[%0t] Test 11: configuration locked until the stop has taken effect", $realtime);
+    csr_write(REG_CONTROL, 32'h0000_0004);
+    repeat (8) @(posedge clk);
+    bring_up(32'h0000_0C11);
+    wait_rounds(2);
+    @(posedge tx_start[0]);
+    #0.1;
+    stop_round = round_id[0];
+    csr_write(REG_CONTROL, 32'h0000_0000);
+    csr_read_node(REG_STATUS, 0);
+    check(csr_read_value[5] === 1'b1, "STATUS.running right after the enable is cleared");
+    csr_write(REG_CFG_ROUND_NS, ROUND_LENGTH_NS + 32'd1000);
+    csr_read_node(REG_CFG_ROUND_NS, 0);
+    check(csr_read_value == ROUND_LENGTH_NS,
+          $sformatf("CFG_ROUND_NS took a write while the core still ran (%0d)", csr_read_value));
+    wait (round_id[0] == stop_round + 64'd1);
+    repeat (4) @(posedge clk);
+    csr_read_node(REG_STATUS, 0);
+    check(csr_read_value[5] === 1'b0, "STATUS.running after the boundary");
+    for (n = 0; n < NODE_COUNT; n = n + 1)
+        check(!halt[n], $sformatf("node %0d: a cluster that stops at one boundary halts nobody", n));
+    csr_write(REG_CFG_ROUND_NS, ROUND_LENGTH_NS + 32'd1000);
+    csr_read_node(REG_CFG_ROUND_NS, 0);
+    check(csr_read_value == ROUND_LENGTH_NS + 32'd1000, "CFG_ROUND_NS must take a write once the run is over");
+    csr_write(REG_CFG_ROUND_NS, ROUND_LENGTH_NS);
+
+    // ====== Test 12: the halt record keeps our own row ======================
+    // HALT_SELF_ACK is the tracker's vector frozen at the evaluation that
+    // halted: read in round HALT_ROUND + 1, about HALT_ROUND. The bench's
+    // vector names the round it is read in.
+    $display("[%0t] Test 12: the halt record carries our own ack vector", $realtime);
+    bring_up(32'h0000_0C12);
+    wait_rounds(2);
+    link_enable_mask = AFTER_GAG[NODE_COUNT-1:0];
+    wait_rounds(6);
+    check(halt[GAGGED_NODE], "precondition: the gagged node halts");
+    csr_read_node(REG_HALT_ROUND_LOW, GAGGED_NODE);
+    halt_round_read = {32'd0, csr_read_value};
+    csr_read_node(REG_HALT_SELF_ACK_LOW, GAGGED_NODE);
+    self_ack_read[31:0] = csr_read_value;
+    csr_read_node(REG_HALT_SELF_ACK_HIGH, GAGGED_NODE);
+    self_ack_read[63:32] = csr_read_value;
+    check(self_ack_read == self_ack_of(GAGGED_NODE, halt_round_read + 64'd1),
+          $sformatf("HALT_SELF_ACK %016h, expected %016h (frozen at the evaluation of round %0d)",
+                    self_ack_read, self_ack_of(GAGGED_NODE, halt_round_read + 64'd1), halt_round_read));
+    check(ev_kind[GAGGED_NODE] == EV_HALT && ev_reason[GAGGED_NODE] == {4'd0, HALT_NO_AGREED_ROW}
+          && ev_round[GAGGED_NODE] == halt_round_read && ev_row[GAGGED_NODE] == self_ack_read,
+          $sformatf("Test 13: the halt must report a HALT with the record's reason, round and row (got kind %0d reason %0d round %0d row %016h)",
+                    ev_kind[GAGGED_NODE], ev_reason[GAGGED_NODE], ev_round[GAGGED_NODE], ev_row[GAGGED_NODE]));
+    link_enable_mask = {NODE_COUNT{1'b1}};
+
+    // ====== Test 14: the host watchdog ======================================
+    // The watchdog in rounds; every node is kicked every two rounds except one.
+    // That one leaves at a boundary (reason 2, STATUS bit 6) without halting,
+    // the others drop it and go on; and nobody kicked in time leaves at all.
+    $display("[%0t] Test 14: the host watchdog fences a node whose control plane stopped kicking", $realtime);
+    csr_write(REG_CONTROL, 32'h0000_0004);
+    repeat (8) @(posedge clk);
+    csr_write(REG_WATCHDOG, 32'd6);
+    bring_up(32'h0000_0C14);
+    kick_mask = {NODE_COUNT{1'b1}};
+    for (n = 0; n < 8; n = n + 1) begin
+        csr_write(REG_KICK, 32'd1);
+        wait_rounds(2);
+    end
+    for (n = 0; n < NODE_COUNT; n = n + 1)
+        check(node_running[n], $sformatf("Test 14: node %0d, kicked in time, must keep running", n));
+    kick_mask[GAGGED_NODE] = 1'b0;
+    for (n = 0; n < 6; n = n + 1) begin
+        csr_write(REG_KICK, 32'd1);
+        wait_rounds(2);
+    end
+    check(!node_running[GAGGED_NODE] && !halt[GAGGED_NODE], "Test 14: the unkicked node must have left, not halted");
+    check(ev_kind[GAGGED_NODE] == EV_LEAVE && ev_reason[GAGGED_NODE] == 8'd2,
+          $sformatf("Test 14: its last event must be a LEAVE, reason 2 (got %0d / %0d)", ev_kind[GAGGED_NODE], ev_reason[GAGGED_NODE]));
+    csr_read_node(REG_STATUS, GAGGED_NODE);
+    check(csr_read_value[6] === 1'b1, $sformatf("Test 14: STATUS.watchdog_fired (%08h)", csr_read_value));
+    for (n = 0; n < GAGGED_NODE; n = n + 1) begin
+        check(node_running[n] && !halt[n], $sformatf("Test 14: node %0d must go on without the fenced one", n));
+        check(node_sound_set[n] == AFTER_GAG, $sformatf("Test 14: node %0d sound set %02h", n, node_sound_set[n]));
+    end
+    csr_write(REG_WATCHDOG, 32'd0);
+    kick_mask = {NODE_COUNT{1'b1}};
 
     // ---------------------------- summary --------------------------------
     $display("--------------------------------------------------");

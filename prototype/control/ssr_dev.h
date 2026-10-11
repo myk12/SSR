@@ -47,6 +47,7 @@ struct ssr_dev {
 	uint32_t zc_torn_streak;    /* polls of one record judged torn; past 1000 it is taken as is */
 	uint64_t zc_last_round;     /* round_id of the last record returned: the next must be +1 (torn-read check) */
 	uint32_t zc_last_run;       /* ... within one run; a new run_id starts the count again */
+	uint8_t zc_last_kind;       /* ... and only from one commit to the next (a halt, leave or join breaks it) */
 	uint64_t zc_torn;           /* records seen with the new seq but the old body, re-read later */
 };
 
@@ -61,6 +62,12 @@ struct ssr_record {
 	uint8_t self_index;
 	uint16_t frag_count[SSR_VERDICT_MAX_NODES];
 	uint32_t prop_consumer;
+	/* SSR_VERDICT_KIND_*: a commit, or one of the core's other state changes
+	 * in the same stream (a halt, a leave, a join; count_ack.md 12). Only a
+	 * commit has pages; a halt's frag_count is its row. */
+	uint8_t kind;
+	uint8_t reason;             /* halt reason or SSR_LEAVE_* */
+	uint8_t used_set;           /* the sound set the decision compared under */
 };
 
 /* ---- control ---- */
@@ -75,6 +82,10 @@ int ssr_dev_configure(struct ssr_dev *d, const struct ssr_config *c);
 /* Timing on without a run; afterwards ssr_dev_status()->cur_round is live. */
 int ssr_dev_enable(struct ssr_dev *d);
 int ssr_dev_disable(struct ssr_dev *d);
+/* The host watchdog (count_ack.md 12): rounds without a kick after which a
+ * running node leaves at a boundary (0 = off), and the kick. */
+int ssr_dev_set_watchdog(struct ssr_dev *d, uint32_t rounds);
+int ssr_dev_kick(struct ssr_dev *d);
 int ssr_dev_status(struct ssr_dev *d, struct ssr_status *s);
 int ssr_dev_counters(struct ssr_dev *d, struct ssr_counters *c);
 int ssr_dev_wait_running(struct ssr_dev *d, uint32_t run_id, int timeout_ms);
@@ -98,6 +109,12 @@ int ssr_dev_recv_copy(struct ssr_dev *d, void *buf, size_t cap);
 
 /* ---- the zero-copy path ---- */
 int ssr_dev_map(struct ssr_dev *d);
+/* The control plane's view: the verdict ring and the payload ring, read-only,
+ * and a cursor at the hardware's next record. Not the proposal ring - mapping
+ * that tells the driver a zero-copy proposer took over. Then ssr_zc_poll()
+ * reads the stream (commits and events) like the application does, with a
+ * cursor of its own. */
+int ssr_dev_map_observer(struct ssr_dev *d);
 void ssr_dev_unmap(struct ssr_dev *d);
 /* Entries free in the proposal ring right now (reads the CONSUMER register). */
 uint32_t ssr_zc_room(struct ssr_dev *d);

@@ -156,7 +156,7 @@ never touches the data path.
 |---|---|
 | `SSR_IOC_GET_INFO` | node id / count, round length, ring geometry (for `mmap`) |
 | `SSR_IOC_ACTIVATE` | `run_id`, `membership`, `effective_round` (0 = now + `rounds_ahead`); the core arms and joins at that boundary |
-| `SSR_IOC_DISABLE` | `CORE_CONTROL = 0` |
+| `SSR_IOC_DISABLE` | `CORE_CONTROL = 0`, then wait until `CORE_STATUS.running` drops: a running core leaves at the next round boundary (a clean leave, count_ack.md 11); `-ETIMEDOUT` after 10 ms |
 | `SSR_IOC_REBOOT` | clears a halt; then ACTIVATE with a fresh run id |
 | `SSR_IOC_GET_STATUS` | `core_status`, run id, sound set, round / commit counts, the halt record, `fault`, ring status, next `seq` |
 | `SSR_IOC_GET_COUNTERS` | the 78 counter words from `0x400` |
@@ -173,7 +173,9 @@ no state: it remembers the run id and membership from `Prepare`, and every reply
   `CUR_ROUND` is live; keep the config.
 - `Start(effective_round)`: `ACTIVATE` with the kept config, then wait until
   `cur_run_id == run_id` and `ACT_PENDING` clears, or the core halts (the status says so).
-- `Stop()`: `DISABLE`.
+- `Stop()`: `DISABLE` - the node finishes its round and is silent from the next
+  boundary; the peers drop it at that evaluation without halting. This is how
+  the control plane fences a node.
 
 `ssrctl` chooses the effective round by reading `CUR_ROUND` from one node
 and adding a margin (`start [rounds_ahead]`, default 2500 = 10 ms). Round ids are

@@ -11,7 +11,11 @@ so that a fragment lands in exactly one host page with its header on top.
                   identified by this alone; there is no magic or version field.
     ---------------- consensus header ----------------
         14     1  node_id      sender's replica id
-        15     1  reserved, 0  (was the row)
+        15     1  sound_set    CONTROL FRAME ONLY, zero on a fragment: the
+                               sender's sound set in force. A receiver trusts
+                               the frame only if it equals its own, and compares
+                               the ack over that set's members only
+                               (docs/count_ack.md section 11).
         16     4  run_id       fences configurations; a mismatch is dropped
         20     8  round_id     the round this frame belongs to
         28     2  length       THIS frame's payload bytes. Zero on a control
@@ -50,6 +54,7 @@ OFF_DST_MAC = 0
 OFF_SRC_MAC = 6
 OFF_ETHERTYPE = 12
 OFF_NODE_ID = 14
+OFF_SOUND_SET = 15      # control frame: the sender's sound set
 OFF_RUN_ID = 16
 OFF_ROUND_ID = 20
 OFF_LENGTH = 28
@@ -76,7 +81,7 @@ KIND_CTRL = 1
 KIND_PAYLOAD = 2
 
 ETH_HEADER_BYTES = 14
-# node_id B, reserved B, run_id I, round_id Q, length H, kind B, flags B,
+# node_id B, sound_set B, run_id I, round_id Q, length H, kind B, flags B,
 # frag_idx H, reserved H, ack 8s
 CONSENSUS_HEADER = struct.Struct("!BBIQHBBHH8s")
 CONSENSUS_HEADER_BYTES = CONSENSUS_HEADER.size          # 30
@@ -111,6 +116,7 @@ class SSRFrame:
     frag_idx: int
     ack: tuple[int, ...]        # ACK_BYTES entries; all zero on a fragment
     payload: bytes
+    sound_set: int = 0          # the sender's sound set; zero on a fragment
 
     @property
     def length(self) -> int:
@@ -122,34 +128,36 @@ class SSRFrame:
 
 
 def encode_consensus_header(*, node_id: int, run_id: int, round_id: int, length: int,
-                            kind: int, frag_idx: int, ack=()) -> bytes:
+                            kind: int, frag_idx: int, ack=(), sound_set: int = 0) -> bytes:
     """The 30 field bytes only. Callers that build a whole frame must pad the
     header out to HEADER_BEAT_BYTES - see encode_header_beat."""
     ack = list(ack) + [0] * (ACK_BYTES - len(ack))
     if len(ack) != ACK_BYTES or not all(0 <= a <= 0xFF for a in ack):
         raise ValueError(f"ack must be at most {ACK_BYTES} bytes, got {ack}")
-    return CONSENSUS_HEADER.pack(node_id, 0, run_id, round_id, length, kind, 0,
+    return CONSENSUS_HEADER.pack(node_id, sound_set, run_id, round_id, length, kind, 0,
                                  frag_idx, 0, bytes(ack))
 
 
 def encode_header_beat(*, dst_mac: bytes, src_mac: bytes, node_id: int, run_id: int,
-                       round_id: int, length: int, kind: int, frag_idx: int, ack=()) -> bytes:
+                       round_id: int, length: int, kind: int, frag_idx: int, ack=(),
+                       sound_set: int = 0) -> bytes:
     """One complete 64-byte header beat, reserved bytes zeroed."""
     beat = (bytes(dst_mac) + bytes(src_mac) + ETHERTYPE.to_bytes(2, "big")
             + encode_consensus_header(node_id=node_id, run_id=run_id, round_id=round_id,
-                                      length=length, kind=kind, frag_idx=frag_idx, ack=ack))
+                                      length=length, kind=kind, frag_idx=frag_idx, ack=ack,
+                                      sound_set=sound_set))
     assert len(beat) == HEADER_USED_BYTES
     return beat + b"\x00" * (HEADER_BEAT_BYTES - HEADER_USED_BYTES)
 
 
 def encode_ctrl_frame(*, dst_mac: bytes, src_mac: bytes, node_id: int, run_id: int,
-                      round_id: int, ack) -> bytes:
+                      round_id: int, ack, sound_set: int) -> bytes:
     """A control frame: the header beat alone, carrying the sender's ack
     vector about the previous round (ack[k] = fragments of node k it holds,
-    its own entry = fragments it sent)."""
+    its own entry = fragments it sent) and its sound set in force."""
     return encode_header_beat(dst_mac=dst_mac, src_mac=src_mac, node_id=node_id,
                               run_id=run_id, round_id=round_id, length=0, kind=KIND_CTRL,
-                              frag_idx=0, ack=ack)
+                              frag_idx=0, ack=ack, sound_set=sound_set)
 
 
 def encode_payload_frame(*, dst_mac: bytes, src_mac: bytes, node_id: int, run_id: int,
@@ -171,10 +179,10 @@ def fragment(stream: bytes) -> list[bytes]:
 
 
 def decode_consensus_header(raw: bytes) -> tuple:
-    """-> (node_id, run_id, round_id, length, kind, flags, frag_idx, ack)"""
-    (node_id, _r0, run_id, round_id, length, kind, flags, frag_idx, _r1,
+    """-> (node_id, run_id, round_id, length, kind, flags, frag_idx, ack, sound_set)"""
+    (node_id, sound_set, run_id, round_id, length, kind, flags, frag_idx, _r1,
      ack) = CONSENSUS_HEADER.unpack(raw[:CONSENSUS_HEADER_BYTES])
-    return node_id, run_id, round_id, length, kind, flags, frag_idx, tuple(ack)
+    return node_id, run_id, round_id, length, kind, flags, frag_idx, tuple(ack), sound_set
 
 
 def decode(frame: bytes) -> SSRFrame:
@@ -184,12 +192,13 @@ def decode(frame: bytes) -> SSRFrame:
         raise ValueError(f"frame is {len(frame)} bytes, shorter than its header")
     eth_type = int.from_bytes(frame[OFF_ETHERTYPE:OFF_ETHERTYPE + 2], "big")
     (node_id, run_id, round_id, length, kind, _flags,
-     frag_idx, ack) = decode_consensus_header(frame[ETH_HEADER_BYTES:])
+     frag_idx, ack, sound_set) = decode_consensus_header(frame[ETH_HEADER_BYTES:])
     return SSRFrame(dst_mac=bytes(frame[OFF_DST_MAC:OFF_DST_MAC + 6]),
                     src_mac=bytes(frame[OFF_SRC_MAC:OFF_SRC_MAC + 6]),
                     eth_type=eth_type, node_id=node_id, run_id=run_id,
                     round_id=round_id, kind=kind, frag_idx=frag_idx, ack=ack,
-                    payload=bytes(frame[OFF_PAYLOAD:OFF_PAYLOAD + length]))
+                    payload=bytes(frame[OFF_PAYLOAD:OFF_PAYLOAD + length]),
+                    sound_set=sound_set)
 
 
 def ts_ns(raw: bytes, off: int):

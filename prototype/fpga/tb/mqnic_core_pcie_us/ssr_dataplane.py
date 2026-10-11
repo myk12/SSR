@@ -25,7 +25,7 @@ import ssr_packet
 # ----------------------------------------------------------
 
 SSR_RB_TYPE     = 0x53535201
-SSR_RB_VERSION  = 0x00000400
+SSR_RB_VERSION  = 0x00000500
 
 # identity and build geometry
 REG_TYPE        = 0x000
@@ -66,7 +66,7 @@ REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO/HI, RX_LADDER_TOD_LO/HI
 
 # consensus (ssr_core)
 REG_CORE_CONTROL      = 0x100   # bit 0 enable; W bit 1 activate, bit 2 reboot (one-shot)
-REG_CORE_STATUS       = 0x104   # bit 0 halted, 1 timing armed, 2 time valid, 3 activation pending, 4 excludes self
+REG_CORE_STATUS       = 0x104   # bit 0 halted, 1 timing armed, 2 time valid, 3 activation pending, 4 excludes self, 5 running
 REG_CFG_RUN_ID        = 0x108
 REG_CFG_MEMBERSHIP    = 0x10C
 REG_CFG_EFF_ROUND_LO  = 0x110
@@ -81,7 +81,11 @@ REG_HALT_ROUND_LO     = 0x144
 REG_HALT_ROUND_HI     = 0x148
 REG_HALT_WITNESS      = 0x14C   # who agreed with us in the failed evaluation
 REG_HALT_MEMBERSHIP   = 0x150
-REG_HALT_SOUND_SET    = 0x154
+REG_HALT_SOUND_SET    = 0x154   # [7:0] the set it produced, [15:8] the one it compared under
+REG_HALT_SELF_ACK_LO  = 0x158   # our ack vector at the halt, nodes 0..3 (node k at [8k +: 8])
+REG_HALT_SELF_ACK_HI  = 0x15C   # nodes 4..7
+REG_CORE_WATCHDOG     = 0x12C   # [23:0] rounds without a kick before a running node leaves (0 off)
+REG_CORE_KICK         = 0x130   # W: any write restarts the watchdog
 
 # the proposal ring (ssr_proposal_dma_reader). The host owns a ring of
 # 2**depth_log2 entries of one page each. To propose it writes entries at its
@@ -189,6 +193,8 @@ class CoreStatus(IntFlag):
     TIME_VALID       = 1 << 2
     ACTIVATE_PENDING = 1 << 3     # a configuration waits for its effective round
     EXCLUDES_SELF    = 1 << 4     # the last activation named a membership without this node
+    RUNNING          = 1 << 5     # in a run, on the wire; drops at the boundary after enable clears
+    WATCHDOG         = 1 << 6     # the watchdog ended the last run
 
 # HALT_REASON (ssr_core)
 HALT_NONE            = 0
@@ -207,7 +213,9 @@ class HaltRecord:
     witness: int        # who agreed with us, ourselves included
     membership: int
     sound_set: int      # the set the evaluation produced
-    sound_set_before: int
+    sound_set_before: int   # the set it compared under
+    self_ack: tuple[int, ...] = ()   # our ack vector about the halted round: the row the
+                                     # control plane's recovery reads (verify/README.md)
 
 # ----------------------------------------------------------
 #                   Data structures
@@ -629,7 +637,9 @@ class Delivery:
             raise SSRTimeoutError(f"no verdict record with seq {seq} after {timeout_polls} polls")
 
         pages: dict[int, list[bytes]] = {}
-        for node in rec.readable_nodes():
+        # A halt / leave / join is a record of its own kind with no pages
+        # (its frag_counts are a halt's row, not pages to read).
+        for node in (rec.readable_nodes() if rec.is_commit else []):
             if node == rec.self_index:
                 continue    # our own region is never written: the host proposed those bytes
             pages[node] = [self.read_payload(rec.round_id, node, f) for f in range(rec.frag_counts[node])]
@@ -649,7 +659,7 @@ class ConsensusCore:
         self._last_run_id = 0
 
     async def read_status(self) -> CoreStatus:
-        return CoreStatus(int(await self.rb.read_dword(REG_CORE_STATUS)) & 0x1F)
+        return CoreStatus(int(await self.rb.read_dword(REG_CORE_STATUS)) & 0x7F)
 
     async def read_halt(self) -> bool:
         return bool(await self.read_status() & CoreStatus.HALTED)
@@ -677,10 +687,12 @@ class ConsensusCore:
         lo = int(await self.rb.read_dword(REG_HALT_ROUND_LO))
         hi = int(await self.rb.read_dword(REG_HALT_ROUND_HI))
         sound = int(await self.rb.read_dword(REG_HALT_SOUND_SET))
+        ack = (int(await self.rb.read_dword(REG_HALT_SELF_ACK_HI)) << 32) | int(await self.rb.read_dword(REG_HALT_SELF_ACK_LO))
         return HaltRecord(reason=await self.read_halt_reason(), round_id=(hi << 32) | lo,
                           witness=int(await self.rb.read_dword(REG_HALT_WITNESS)) & 0xFF,
                           membership=int(await self.rb.read_dword(REG_HALT_MEMBERSHIP)) & 0xFF,
-                          sound_set=sound & 0xFF, sound_set_before=(sound >> 8) & 0xFF)
+                          sound_set=sound & 0xFF, sound_set_before=(sound >> 8) & 0xFF,
+                          self_ack=tuple((ack >> (8 * k)) & 0xFF for k in range(8)))
 
     async def read_halt_count(self) -> int:
         return int(await self.rb.read_dword(REG_HALT_COUNT))
@@ -714,8 +726,15 @@ class ConsensusCore:
     async def reboot(self) -> None:
         await self.rb.write_dword(REG_CORE_CONTROL, CORE_CTRL_ENABLE | CORE_CTRL_REBOOT)
 
-    async def disable(self) -> None:
+    async def disable(self, *, timeout_polls: int = 10000) -> None:
+        """Clear the enable. A running node leaves at the next round boundary
+        (a clean leave: its round finishes, then it is silent); wait for
+        RUNNING to drop, as the driver does before it touches the 0x040 block,
+        which ssr_csr refuses until then."""
         await self.rb.write_dword(REG_CORE_CONTROL, 0)
+        await poll_register(lambda: self.rb.read_dword(REG_CORE_STATUS),
+                            lambda x: not (int(x) & CoreStatus.RUNNING),
+                            timeout_polls=timeout_polls, what="the run ending at a round boundary")
 
     async def wait_running(self, *, run_id: int | None = None, timeout_polls: int = 10000) -> None:
         """Running: the run id the config named is installed (the one given, or
@@ -941,7 +960,8 @@ class SSRDevice:
                            frags_per_round, region_shift, pay_depth_log2,
                            quorum=None, src_mac=None, probe=False):
         """The control plane's job (ssrd): the cluster and the round, as final
-        numbers, into the 0x040 block. Only while CORE_CONTROL.enable is 0.
+        numbers, into the 0x040 block. Only while CORE_CONTROL.enable is 0 and
+        the core has left its run (CORE_STATUS.running: ssr_csr refuses otherwise).
         The FPGA derives nothing; the caller (like ssrd) did the arithmetic."""
         if quorum is None:
             quorum = node_count // 2 + 1

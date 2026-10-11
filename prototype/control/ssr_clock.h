@@ -33,6 +33,12 @@ extern uint32_t ssr_clock_seq;      /* odd while ssr_clock_cur is being written 
 extern char ssr_clock_path[64];     /* /dev/ptpN */
 extern double ssr_clock_rms_ns;     /* the fit's residual */
 extern int ssr_clock_raw_ioctl;     /* 1: the 6.12+ raw-clock ioctl; 0: bridged through CLOCK_REALTIME */
+extern uint64_t ssr_clock_dropped;  /* samples that failed or were dropped (CLOCK_REALTIME moved) */
+/* Called by the clock thread with every accepted sample, BEFORE it enters the
+ * fit: m (raw ns), p (PHC ns), w (the latch's bracket, ns). ssr_clock_cur is
+ * still the model the readers used until now, so p - model(m) is the error
+ * of what they read. NULL (the default) for everyone but selfint. */
+extern void (*ssr_clock_hook)(uint64_t m, uint64_t p, int64_t w);
 
 static inline uint64_t ssr_ts_ns(const struct timespec *t)
 {

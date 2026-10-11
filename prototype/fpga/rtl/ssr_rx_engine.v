@@ -38,12 +38,13 @@
  *
  *   ONLY A CONTROL FRAME REACHES THE CORE, AND ONLY AS ONE BIT. A control
  *   frame that clears every rung says "node k is trusted for this round": its
- *   run and round are ours, it is still in our sound set, and its ack vector
- *   is IDENTICAL to ours (i_rx_self_ack, from ssr_presence_tracker). That last
- *   rung is the witness test - two nodes whose vectors agree hold exactly the
- *   same fragments of everyone - so the core only has to count the pulses
- *   against a quorum. A node whose control frame is lost, or disagrees, is
- *   simply not a witness this round.
+ *   run and round are ours, it is still in our sound set, it carries the same
+ *   sound set as ours, and over that set its ack vector is IDENTICAL to ours
+ *   (i_rx_self_ack, from ssr_presence_tracker). That last rung is the witness
+ *   test - two nodes whose vectors agree hold exactly the same fragments of
+ *   every member - so the core only has to count the pulses against a quorum.
+ *   A node whose control frame is lost, or disagrees, is simply not a witness
+ *   this round.
  *
  * ONE WINDOW AND ONE ENABLE, BECAUSE ONLY ONE KIND HAS A DEADLINE
  *
@@ -308,6 +309,7 @@ wire [15:0] hdr_length     = rd16(s_axis_tdata, SSR_OFF_LENGTH);
 wire [7:0]  hdr_kind       = s_axis_tdata[SSR_OFF_KIND*8 +: 8];
 wire [15:0] hdr_frag_idx   = rd16(s_axis_tdata, SSR_OFF_FRAG_IDX);
 wire [63:0] hdr_ack        = s_axis_tdata[SSR_OFF_ACK*8 +: 64];   // node k at [8k +: 8]
+wire [7:0]  hdr_sound_set  = s_axis_tdata[SSR_OFF_SOUND_SET*8 +: 8];
 
 wire hdr_is_ssr   = (hdr_ethertype == P_ETHERTYPE);
 wire hdr_is_ctrl  = (hdr_kind == SSR_KIND_CTRL);
@@ -357,9 +359,32 @@ wire hdr_sound_ok = i_rx_sound_set[hdr_node_id[2:0]];
 wire hdr_run_ok   = (hdr_run_id   == i_rx_run_id);
 wire hdr_round_ok = (hdr_round_id == i_rx_round_id);
 
-// The witness test, for control frames only: the sender holds exactly the
-// fragments we hold, of every node, and sent exactly as many as we got.
-wire hdr_ack_ok   = (hdr_ack == i_rx_self_ack);
+// The witness test, for control frames only: the sender believes the same
+// sound set as we do, and over that set's members it holds exactly the
+// fragments we hold and sent exactly as many as we got (docs/count_ack.md
+// section 11).
+//
+// The bytes of a node outside the sound set are not compared: such a node
+// was dropped, and the counts of its fragments that arrived before the
+// evaluation dropped it may differ between the survivors (the sound rung
+// closes only at the evaluation). Every committer leaves them out of what it
+// commits as well (ssr_verdict_dma_writer), so they can never disagree.
+//
+// Masking alone would not be safe: two nodes whose sound sets differ would
+// each compare over its own set and could commit different counts for the
+// node in one and not the other. Requiring the sets themselves to be equal
+// is what makes the mask one and the same at every committer of a round -
+// two committers share a witness, and that witness sent one sound set
+// (verify/README.md has the argument and the exhaustive check of it).
+wire [63:0] ack_mask;
+genvar am;
+generate
+    for (am = 0; am < 8; am = am + 1) begin : g_ack_mask
+        assign ack_mask[am*8 +: 8] = {8{i_rx_sound_set[am]}};
+    end
+endgenerate
+wire hdr_ack_ok   = (hdr_sound_set == i_rx_sound_set)
+                 && (((hdr_ack ^ i_rx_self_ack) & ack_mask) == 64'd0);
 
 // The one asymmetry between the two kinds. Reached only once hdr_geom_ok has
 // confirmed the kind is one of the two, so the select is never on a wild value.
@@ -481,10 +506,11 @@ always @(posedge clk) begin
                 round_drop_reg <= round_drop_reg + 32'd1;
                 if (!s_axis_tlast) state_reg <= S_DROP;
             end else if (hdr_is_ctrl && !hdr_ack_ok) begin
-                // A live, current peer that holds different fragments from us -
-                // or says it sent a different number than we got. Not a bad
-                // frame: a protocol event, and the sender is simply not a
-                // witness this round. The frame is one beat (hdr_end_ok).
+                // A live, current peer that believes a different sound set,
+                // holds different fragments of a member from us, or says it
+                // sent a different number than we got. Not a bad frame: a
+                // protocol event, and the sender is simply not a witness this
+                // round. The frame is one beat (hdr_end_ok).
                 ack_disagree_reg <= ack_disagree_reg + 32'd1;
             end else begin
                 accept_count_reg <= accept_count_reg + 32'd1;

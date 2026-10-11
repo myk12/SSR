@@ -123,6 +123,10 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     wire [63:0] halt_round_id, round_count, commit_count;
     wire [31:0] halt_count;
     wire        halt_w;
+    wire [63:0] halt_self_ack;
+    wire        running_w;
+    wire [23:0] wd_rounds_w;
+    wire        wd_kick_w, wd_fired_w;
 
 
 
@@ -163,6 +167,8 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_halt_reason(halt_reason), .i_halt_round_id(halt_round_id),
         .i_halt_witness(halt_witness), .i_halt_membership(halt_membership),
         .i_halt_sound_set(halt_sound_set), .i_halt_prev_sound_set(halt_prev_sound_set),
+        .i_halt_self_ack(halt_self_ack), .i_core_running(running_w),
+        .o_cfg_watchdog_rounds(wd_rounds_w), .o_watchdog_kick(wd_kick_w), .i_watchdog_fired(wd_fired_w),
         .i_round_count(round_count),
         .i_commit_count(commit_count), .i_halt_count(halt_count),
         .i_time_fault_count(time_fault_count[node_index]),
@@ -202,9 +208,13 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
 
         .o_tx_round_id(), .o_tx_run_id(), .o_tx_pay_open(),
 
+        .i_self_ack(64'd0),
         .i_rx_valid(1'b0), .i_rx_node_id(8'd0),
 
-        .o_commit_valid(), .o_commit_round_id(), .o_commit_set(),
+        .o_commit_valid(), .o_commit_round_id(), .o_commit_set(), .o_commit_used_set(),
+        .o_event_valid(), .o_event_kind(), .o_event_reason(), .o_event_round_id(), .o_event_run_id(),
+        .o_event_set(), .o_event_witness(), .o_event_used_set(), .o_event_row(),
+        .i_cfg_watchdog_rounds(wd_rounds_w), .i_watchdog_kick(wd_kick_w), .o_watchdog_fired(wd_fired_w),
 
         .o_halt(halt_w),
         .o_time_fault(time_fault[node_index]),
@@ -213,6 +223,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .o_halt_reason(halt_reason), .o_halt_round_id(halt_round_id),
         .o_halt_witness(halt_witness), .o_halt_membership(halt_membership),
         .o_halt_sound_set(halt_sound_set), .o_halt_prev_sound_set(halt_prev_sound_set),
+        .o_halt_self_ack(halt_self_ack), .o_running(running_w),
         .o_round_count(round_count),
         .o_commit_count(commit_count), .o_halt_count(halt_count),
         .o_time_fault_count(time_fault_count[node_index])
@@ -383,7 +394,7 @@ initial begin
     check(csr_last_acked && csr_read_value == 32'h53535201,
           $sformatf("TYPE = %08h, expected 53535201", csr_read_value));
     csr_read(REG_VERSION);
-    check(csr_last_acked && csr_read_value == 32'h00000400,
+    check(csr_last_acked && csr_read_value == 32'h00000500,
           $sformatf("VERSION = %08h", csr_read_value));
     csr_read(REG_ROUND_LENGTH_NS);
     check(csr_last_acked && csr_read_value == ROUND_LENGTH_NS,

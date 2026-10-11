@@ -170,6 +170,7 @@ void ssr_rings_free_pages(struct mqnic_app_ssr *ssr);  /* the memory; nothing ma
 void ssr_rings_free(struct mqnic_app_ssr *ssr);        /* both, for a device that is still there */
 void ssr_last_put(struct kref *ref);
 void ssr_rings_hw_setup(struct mqnic_app_ssr *ssr);
+int ssr_core_stop(struct mqnic_app_ssr *ssr);          /* enable off, wait for the run to end; ssr->lock held */
 void ssr_rings_hw_teardown(struct mqnic_app_ssr *ssr);
 bool ssr_record_ready(struct mqnic_app_ssr *ssr);
 bool ssr_record_due(struct mqnic_app_ssr *ssr);    /* ready, or lapped */

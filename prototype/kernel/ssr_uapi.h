@@ -111,7 +111,10 @@ struct ssr_activate {
 	__u32 membership;           /* bitmap of nodes */
 	__u64 effective_round;      /* join at the first boundary >= this; 0 = now + rounds_ahead
 				     * (the driver enables the core first: a disabled core's
-				     * CUR_ROUND reads 0) */
+				     * CUR_ROUND reads 0). Refused with -ETIME unless it is at
+				     * least 3 rounds ahead: the round before it must carry no
+				     * payload (count_ack.md 12), so the activation has to be
+				     * pending before that round opens */
 	__u32 rounds_ahead;         /* used when effective_round is 0 */
 	__u32 reserved;
 };
@@ -142,6 +145,9 @@ struct ssr_status {
 	__u64 tx_mac_tod;           /* the MAC finished sending our last frame */
 	__u64 rx_mac_tod[8];        /* the MAC finished receiving peer k's last control frame */
 	__u64 rx_ladder_tod[8];     /* it reached the receive ladder */
+	/* our ack vector about the halted round (node k at [8k +: 8]), with
+	 * halt_sound_set[15:8] the row the control plane's recovery reads */
+	__u64 halt_self_ack;
 };
 
 /* SSR_REG_ROUND_COUNT_LO (0x400) .. SSR_REG_VERDICT_STALE (0x534), one word each. */
@@ -188,6 +194,9 @@ struct ssr_delivery {
 #define SSR_IOC_ENABLE          _IO(SSR_IOC_MAGIC, 0x0b)     /* timing on, no run: CUR_ROUND follows the PHC */
 #define SSR_IOC_CONFIGURE       _IOW(SSR_IOC_MAGIC, 0x0c, struct ssr_config)   /* the cluster and the round */
 #define SSR_IOC_SET_TX_MODE     _IOW(SSR_IOC_MAGIC, 0x0d, __u32)   /* SSR_TX_MODE_*: how write() checks for room */
+#define SSR_IOC_SET_WATCHDOG    _IOW(SSR_IOC_MAGIC, 0x0e, __u32)   /* rounds without a kick before a running
+								    * node leaves at a boundary; 0 off */
+#define SSR_IOC_KICK            _IO(SSR_IOC_MAGIC, 0x0f)     /* restart the watchdog (the control plane, periodically) */
 
 /* How write() finds room in the proposal ring. Both stay, so the two kernel
  * paths can be measured side by side (the bench's --mode copy / copyfast):

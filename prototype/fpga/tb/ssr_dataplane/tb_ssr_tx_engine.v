@@ -74,7 +74,8 @@ initial begin repeat (4) @(posedge clk); rst = 1'b0; end
 reg         start_pulse = 1'b0;
 reg [63:0]  round_id   = 64'd0;
 reg [31:0]  run_id     = 32'd7;
-reg [63:0]  ack        = 64'h0000_0000_0003_0207;   // node 0: 7, node 1: 2, node 2: 3
+reg [63:0]  ack        = 64'h0000_0000_0003_0207;
+reg  [7:0]  sound = 8'b0000_0101;   // our sound set in force: node 1 dropped, say   // node 0: 7, node 1: 2, node 2: 3
 reg         pay_open   = 1'b0;
 reg         probe_on   = 1'b0;
 reg  [47:0] ptp_tod    = 48'h0012_1234_5678;
@@ -113,6 +114,7 @@ ssr_tx_engine #(
     .i_tx_start_pulse(start_pulse),
     .i_tx_round_id(round_id), .i_tx_run_id(run_id), .i_tx_pay_open(pay_open),
     .i_tx_ack(ack),
+    .i_tx_sound_set(sound),
 
     .i_buf_rd_data(buf_data), .i_buf_rd_valid(buf_valid),
     .o_buf_rd_ready(buf_ready), .i_buf_tx_last(buf_last),
@@ -174,6 +176,7 @@ localparam integer LOG_MAX = 64;
 reg [7:0]  log_kind  [0:LOG_MAX-1];
 reg [15:0] log_frag  [0:LOG_MAX-1];
 reg [63:0] log_ack   [0:LOG_MAX-1];
+reg [7:0]  log_sound [0:LOG_MAX-1];
 reg [63:0] log_round [0:LOG_MAX-1];
 integer log_i;
 initial for (log_i = 0; log_i < LOG_MAX; log_i = log_i + 1) begin
@@ -209,6 +212,7 @@ always @(posedge clk) begin
                 log_kind [frames_seen] <= m_tdata[SSR_OFF_KIND*8 +: 8];
                 log_frag [frames_seen] <= rd16(m_tdata, SSR_OFF_FRAG_IDX);
                 log_ack  [frames_seen] <= m_tdata[SSR_OFF_ACK*8 +: 64];
+                log_sound[frames_seen] <= m_tdata[SSR_OFF_SOUND_SET*8 +: 8];
                 log_round[frames_seen] <= rd64(m_tdata, SSR_OFF_ROUND_ID);
             end
         end else begin
@@ -334,6 +338,8 @@ initial begin : main
     check(log_kind[base_f+2] == SSR_KIND_PAYLOAD && log_frag[base_f+2] == 16'd1, "fragment 1 wrong");
     check(log_kind[base_f+3] == SSR_KIND_PAYLOAD && log_frag[base_f+3] == 16'd2, "fragment 2 wrong");
     check(log_ack[base_f+1] == 64'd0 && log_ack[base_f+3] == 64'd0, "a payload frame must not carry the ack");
+    check(log_sound[base_f+0] == sound,          "the control frame does not carry our sound set");
+    check(log_sound[base_f+1] == 8'd0 && log_sound[base_f+3] == 8'd0, "a payload frame must not carry the sound set");
     check(log_round[base_f+3] == 64'd100,       "a fragment carries a different round id");
     check(f_beats == FRAG_BEATS + 1,            "a fragment must be exactly one page of beats: header + 63");
     check(sent_count == 3 && last_sent_round == 64'd100, "o_local_sent: three pulses naming round 100");

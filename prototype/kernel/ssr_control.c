@@ -47,6 +47,27 @@ static int ssr_core_arm(struct mqnic_app_ssr *ssr)
 	}
 }
 
+/* Clear the enable and wait for the run to end. A running core leaves at the
+ * next round boundary, not on the write (rtl/ssr_core.v, THE STOP: its round
+ * finishes, so its peers see a clean leave), and until then it still DMAs
+ * pages and records and ssr_csr refuses the 0x040 block. A round is at most
+ * tens of microseconds; 10 ms means the core is not stopping. Caller holds
+ * ssr->lock. */
+int ssr_core_stop(struct mqnic_app_ssr *ssr)
+{
+	unsigned long deadline = jiffies + HZ / 100 + 1;
+
+	ssr_writel(ssr, SSR_REG_CORE_CONTROL, 0);
+	while (ssr_readl(ssr, SSR_REG_CORE_STATUS) & SSR_CORE_STATUS_RUNNING) {
+		if (time_after(jiffies, deadline)) {
+			dev_warn(ssr->dev, "core still running 10 ms after the enable cleared\n");
+			return -ETIMEDOUT;
+		}
+		usleep_range(5, 20);
+	}
+	return 0;
+}
+
 static int ssr_ioc_enable(struct mqnic_app_ssr *ssr)
 {
 	int ret;
@@ -86,7 +107,7 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	mutex_lock(&ssr->prop_lock);
 	mutex_lock(&ssr->read_lock);
 	mutex_lock(&ssr->lock);
-	ssr_writel(ssr, SSR_REG_CORE_CONTROL, 0);
+	ssr_core_stop(ssr);
 	/* CFG_PAY_GEOMETRY moves every page's address: it takes a write only
 	 * with payload delivery off. The core is off, so nothing is arriving. */
 	dlv = ssr_readl(ssr, SSR_REG_DLV_CONTROL);
@@ -152,7 +173,19 @@ static int ssr_ioc_activate(struct mqnic_app_ssr *ssr, void __user *uarg)
 		return -EFAULT;
 	mutex_lock(&ssr->lock);
 	eff = a.effective_round;
-	if (!eff) {
+	if (eff) {
+		/* The round before E is kept free of payload only if the activation
+		 * is pending when it opens; one more round of margin for the writes
+		 * below. A control plane whose commit arrived this late retries with
+		 * a later E (count_ack.md 12). CUR_ROUND reads 0 while the core is
+		 * disabled, which passes: nothing is on the wire then. */
+		u64 cur = ssr_readq_pair(ssr, SSR_REG_CUR_ROUND_LO);
+
+		if (cur + 3 > eff) {
+			mutex_unlock(&ssr->lock);
+			return -ETIME;
+		}
+	} else {
 		ret = ssr_core_arm(ssr);
 		if (ret) {
 			mutex_unlock(&ssr->lock);
@@ -166,8 +199,12 @@ static int ssr_ioc_activate(struct mqnic_app_ssr *ssr, void __user *uarg)
 	ssr_writel(ssr, SSR_REG_CFG_EFF_ROUND_HI, upper_32_bits(eff));
 	ssr_writel(ssr, SSR_REG_CORE_CONTROL, SSR_CORE_CTRL_ENABLE | SSR_CORE_CTRL_ACTIVATE);
 	mutex_unlock(&ssr->lock);
-	dev_info(ssr->dev, "activate: run 0x%x membership 0x%02x at round %llu\n",
-		 a.run_id, a.membership, eff);
+	/* dev_dbg, not dev_info: the lab hosts have a 115200-baud serial console
+	 * at loglevel 7, and an info line there is ~9 ms with this CPU stuck in
+	 * it - on the recovery's critical path, and long enough to starve the
+	 * watchdog's kick thread into a leave (2026-10-08) */
+	dev_dbg(ssr->dev, "activate: run 0x%x membership 0x%02x at round %llu\n",
+		a.run_id, a.membership, eff);
 	return 0;
 }
 
@@ -190,6 +227,7 @@ static int ssr_ioc_get_status(struct mqnic_app_ssr *ssr, void __user *uarg)
 	s.halt_witness = ssr_readl(ssr, SSR_REG_HALT_WITNESS) & 0xff;
 	s.halt_membership = ssr_readl(ssr, SSR_REG_HALT_MEMBERSHIP) & 0xff;
 	s.halt_sound_set = ssr_readl(ssr, SSR_REG_HALT_SOUND_SET) & 0xffff;
+	s.halt_self_ack = ssr_readq_pair(ssr, SSR_REG_HALT_SELF_ACK_LO);
 	s.fault = ssr_readl(ssr, SSR_REG_FAULT);
 	s.prop_status = ssr_readl(ssr, SSR_REG_PROP_STATUS);
 	s.prop_producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
@@ -259,11 +297,16 @@ static int ssr_ioc_set_delivery(struct mqnic_app_ssr *ssr, void __user *uarg)
 	return 0;
 }
 
-static void ssr_core_control(struct mqnic_app_ssr *ssr, u32 value)
+static void ssr_core_control_reg(struct mqnic_app_ssr *ssr, u32 reg, u32 value)
 {
 	mutex_lock(&ssr->lock);
-	ssr_writel(ssr, SSR_REG_CORE_CONTROL, value);
+	ssr_writel(ssr, reg, value);
 	mutex_unlock(&ssr->lock);
+}
+
+static void ssr_core_control(struct mqnic_app_ssr *ssr, u32 value)
+{
+	ssr_core_control_reg(ssr, SSR_REG_CORE_CONTROL, value);
 }
 
 long ssr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -279,9 +322,25 @@ long ssr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case SSR_IOC_REBOOT:
 		ssr_core_control(ssr, SSR_CORE_CTRL_ENABLE | SSR_CORE_CTRL_REBOOT);
 		return 0;
-	case SSR_IOC_DISABLE:
-		ssr_core_control(ssr, 0);
+	case SSR_IOC_SET_WATCHDOG: {
+		u32 v;
+
+		if (get_user(v, (u32 __user *)uarg))
+			return -EFAULT;
+		ssr_core_control_reg(ssr, SSR_REG_CORE_WATCHDOG, v & 0xffffff);
 		return 0;
+	}
+	case SSR_IOC_KICK:
+		ssr_writel(ssr, SSR_REG_CORE_KICK, 1);     /* one posted write: no lock, no read */
+		return 0;
+	case SSR_IOC_DISABLE: {
+		int ret;
+
+		mutex_lock(&ssr->lock);
+		ret = ssr_core_stop(ssr);
+		mutex_unlock(&ssr->lock);
+		return ret;
+	}
 	case SSR_IOC_GET_STATUS:
 		return ssr_ioc_get_status(ssr, uarg);
 	case SSR_IOC_GET_COUNTERS:

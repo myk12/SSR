@@ -89,7 +89,9 @@
  *   ended: how many fragments we hold from each peer, and how many we sent.
  *   Nothing in it is about the round it opens. The last payload frame of the
  *   previous round left before that round's cutoff, so by the time this frame
- *   goes out the count it reports cannot change.
+ *   goes out the count it reports cannot change. Next to it, i_tx_sound_set:
+ *   ssr_core's sound set in force, the set a receiver compares the ack over
+ *   and must itself hold (docs/count_ack.md section 11).
  *
  * FRAGMENTS
  *   A frame is one page: 64 bytes of header and 4032 of payload. One
@@ -221,6 +223,8 @@ module ssr_tx_engine #(
     // Our ack vector about the previous round, node k at [8k +: 8]. Latched
     // with the start pulse.
     input  wire [63:0]                      i_tx_ack,
+    // ---- from ssr_core: our sound set in force, latched with the ack ---------
+    input  wire [7:0]                       i_tx_sound_set,
 
     // ---- from ssr_proposal_buffer ------------------------------------------
     input  wire [RAM_SEG_DATA_WIDTH-1:0]                i_buf_rd_data,   // one beat = one RAM segment
@@ -321,6 +325,7 @@ reg [1:0]  state_reg = S_IDLE;
 reg [63:0] round_id_reg = 64'd0;
 reg [31:0] run_id_reg   = 32'd0;
 reg [63:0] ack_reg      = 64'd0;
+reg [7:0]  sound_reg    = 8'd0;
 reg [15:0] length_reg   = 16'd0;      // 0 for a header-only frame
 reg        has_payload_reg = 1'b0;
 
@@ -447,6 +452,7 @@ always @* begin
     header_bits[SSR_OFF_SRC_MAC  *8 +: 48] = be48(i_cfg_src_mac);
     header_bits[SSR_OFF_ETHERTYPE*8 +: 16] = be16(SSR_ETHERTYPE);
     header_bits[SSR_OFF_NODE_ID  *8 +:  8] = i_cfg_node_id;
+    header_bits[SSR_OFF_SOUND_SET*8 +:  8] = is_ctrl_reg ? sound_reg : 8'd0;
     header_bits[SSR_OFF_RUN_ID   *8 +: 32] = be32(run_id_reg);
     header_bits[SSR_OFF_ROUND_ID *8 +: 64] = be64(round_id_reg);
     header_bits[SSR_OFF_LENGTH   *8 +: 16] = be16(length_reg);
@@ -526,6 +532,7 @@ always @(posedge clk) begin
                 round_id_reg <= i_tx_round_id;
                 run_id_reg   <= i_tx_run_id;
                 ack_reg      <= i_tx_ack;
+                sound_reg    <= i_tx_sound_set;
 
                 is_ctrl_reg     <= 1'b1;
                 has_payload_reg <= 1'b0;      // the control frame is header-only
@@ -642,6 +649,7 @@ always @(posedge clk) begin
         round_id_reg           <= 64'd0;
         run_id_reg             <= 32'd0;
         ack_reg                <= 64'd0;
+        sound_reg              <= 8'd0;
         length_reg             <= 16'd0;
         has_payload_reg        <= 1'b0;
         is_ctrl_reg            <= 1'b0;

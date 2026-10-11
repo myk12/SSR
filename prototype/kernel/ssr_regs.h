@@ -4,7 +4,9 @@
 
 #define SSR_APP_ID 0x53535201
 #define SSR_RB_TYPE 0x53535201
-#define SSR_RB_VERSION 0x00000400   /* rev104: 2 KiB pages, run-time ring geometry (rtl/ssr_csr.v) */
+#define SSR_RB_VERSION 0x00000500   /* the sound set in the control frame, the stop at a round
+                                     * boundary, HALT_SELF_ACK (rtl/ssr_csr.v, docs/count_ack.md 11);
+                                     * 0x400 was rev104: 2 KiB pages, run-time ring geometry */
 
 #define SSR_AUXILIARY_NAME "mqnic.app_53535201"
 
@@ -87,12 +89,16 @@
 #define SSR_REG_CUR_RUN_ID      0x120
 #define SSR_REG_CUR_SOUND_SET   0x124
 #define SSR_REG_CUR_MEMBERSHIP  0x128
+#define SSR_REG_CORE_WATCHDOG   0x12c   /* [23:0] rounds without a kick before a running node leaves; 0 off */
+#define SSR_REG_CORE_KICK       0x130   /* W: any write restarts the watchdog */
 #define SSR_REG_HALT_REASON     0x140
 #define SSR_REG_HALT_ROUND_LO   0x144
 #define SSR_REG_HALT_ROUND_HI   0x148
 #define SSR_REG_HALT_WITNESS    0x14c   /* who agreed with us in that evaluation */
 #define SSR_REG_HALT_MEMBERSHIP 0x150
-#define SSR_REG_HALT_SOUND_SET  0x154   /* [7:0] produced, [15:8] held before */
+#define SSR_REG_HALT_SOUND_SET  0x154   /* [7:0] produced, [15:8] held before (compared under) */
+#define SSR_REG_HALT_SELF_ACK_LO 0x158  /* our ack vector at the halt, node k at [8k +: 8], k = 0..3 */
+#define SSR_REG_HALT_SELF_ACK_HI 0x15c  /* k = 4..7 */
 
 #define SSR_CORE_CTRL_ENABLE    (1u << 0)   /* a level */
 #define SSR_CORE_CTRL_ACTIVATE  (1u << 1)   /* one-shot */
@@ -103,6 +109,8 @@
 #define SSR_CORE_STATUS_TIME_VALID      (1u << 2)
 #define SSR_CORE_STATUS_ACT_PENDING     (1u << 3)
 #define SSR_CORE_STATUS_EXCLUDES_SELF   (1u << 4)
+#define SSR_CORE_STATUS_RUNNING         (1u << 5)   /* in a run; drops at the boundary after enable clears */
+#define SSR_CORE_STATUS_WATCHDOG        (1u << 6)   /* the watchdog ended the last run */
 
 /*
  * Proposal ring (rtl/ssr_proposal_dma_reader.v). The host owns a ring of
@@ -294,6 +302,17 @@
 #define SSR_VERDICT_OFF_LANDED_TS    48   /* the round's last payload page landed here */
 #define SSR_VERDICT_OFF_LAST_FRAG_TS 52   /* its latest peer fragment was counted (prop's margin) */
 #define SSR_VERDICT_OFF_LAST_CTRL_TS 56   /* its latest witness was taken (ctrl_prop's margin) */
+#define SSR_VERDICT_OFF_KIND        60    /* u8: SSR_VERDICT_KIND_* (rtl/ssr_verdict.vh) */
+#define SSR_VERDICT_OFF_REASON      61    /* u8: halt reason / SSR_LEAVE_* */
+#define SSR_VERDICT_OFF_USED_SET    62    /* u8: the sound set the decision compared under */
+#define SSR_VERDICT_KIND_COMMIT     0
+#define SSR_VERDICT_KIND_HALT       1     /* round = the failed one; commit_set = set produced; present_set =
+                                           * witnesses; frag_counts = our row; reason = HALT_REASON */
+#define SSR_VERDICT_KIND_LEAVE      2     /* round = the first silent round; reason = SSR_LEAVE_* */
+#define SSR_VERDICT_KIND_JOIN       3     /* round = E; run_id = the new run; commit_set = membership */
+#define SSR_LEAVE_STOP              1     /* the enable was cleared */
+#define SSR_LEAVE_WATCHDOG          2     /* no kick for CORE_WATCHDOG rounds */
+#define SSR_LEAVE_EXCLUDED          3     /* an activation named a membership without us */
 #define SSR_VERDICT_MAX_NODES       8
 
 #endif /* SSR_REGS_H */

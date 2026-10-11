@@ -16,7 +16,9 @@
  *
  *   0x000  identity and build geometry
  *     0x000 TYPE            RO 0x53535201 ("SSR" + 1), the Corundum rb type
- *     0x004 VERSION         RO 0x00000400 (this map; 0x400 since rev104, docs/rev104.md)
+ *     0x004 VERSION         RO 0x00000500 (this map; 0x400 since rev104, docs/rev104.md;
+ *                              0x500: the sound set in the control frame, the stop at a
+ *                              round boundary, HALT_SELF_ACK - docs/count_ack.md 11)
  *     0x008 NEXT_PTR        RO 0: no further register blocks
  *     0x00C SCRATCH         RW nothing reads it; a bus sanity check
  *     0x010 NODE            RO CFG_NODE as configured (the driver's identity read)
@@ -44,7 +46,9 @@
  *          instant below is final, computed by ssrd from ssr.cfg (round
  *          length, propagation delay, guard, node count, fragments per round)
  *          and this block's BUILD constants. Writable only while CORE_CONTROL
- *          .enable is 0: the core reads them every cycle once armed. They
+ *          .enable is 0 and the core is not running (CORE_STATUS.running: a
+ *          cleared enable ends a run at the next round boundary): the core
+ *          reads them every cycle once armed. They
  *          reset to the AU200 build's values for a bitstream of node 0 of 3
  *          at 4000 ns, so a bench that programs nothing runs those.
  *     0x040 CFG_NODE        RW [7:0] this node's id, [15:8] node count (<= 8)
@@ -74,10 +78,15 @@
  *                              every page's address.
  *
  *   0x100  consensus (ssr_core)
- *     0x100 CORE_CONTROL    RW bit 0 enable (a level); W bit 1 activate, bit 2 reboot (one-shot)
+ *     0x100 CORE_CONTROL    RW bit 0 enable (a level); W bit 1 activate, bit 2 reboot (one-shot).
+ *                              Clearing enable while running ends the run at the next
+ *                              round boundary (a clean leave); reboot stops at once.
  *     0x104 CORE_STATUS     RO bit 0 halted, 1 timing armed, 2 PTP time valid,
  *                              3 activation pending, 4 last activation named a
- *                              membership without this node
+ *                              membership without this node, 5 running (in a run,
+ *                              on the wire; drops at the boundary after enable clears),
+ *                              6 the watchdog ended the last run (until a reboot or an
+ *                              activation)
  *     0x108 CFG_RUN_ID      RW  \
  *     0x10C CFG_MEMBERSHIP  RW   | the next configuration; ignored while an
  *     0x110 CFG_EFF_ROUND_LO RW  | activation is pending, so a 64-bit round
@@ -87,6 +96,10 @@
  *     0x120 CUR_RUN_ID      RO
  *     0x124 CUR_SOUND_SET   RO
  *     0x128 CUR_MEMBERSHIP  RO the membership the last activation installed
+ *     0x12C CORE_WATCHDOG   RW [23:0] rounds without a kick after which a running
+ *                              node leaves at the next boundary (0 = off, the reset
+ *                              value). Writable any time.
+ *     0x130 CORE_KICK       W  any write restarts the watchdog
  *     0x140 HALT_REASON     RO 0 none, 1 no agreed row (no quorum of witnesses),
  *                              2 reserved, 3 no sound set, 4 self excluded,
  *                              5 sound set grew, 6 time fault
@@ -95,6 +108,12 @@
  *     0x14C HALT_WITNESS    RO who agreed with us in that evaluation, ourselves included
  *     0x150 HALT_MEMBERSHIP RO
  *     0x154 HALT_SOUND_SET  RO [7:0] the set it produced, [15:8] the set before it
+ *                              (the one the evaluation compared under)
+ *     0x158 HALT_SELF_ACK_LO RO our ack vector at the halt, nodes 0..3 (node k at
+ *                              [8k +: 8]): about HALT_ROUND for reasons 1-5, about
+ *                              the round before it for a time fault. With [15:8]
+ *                              above, the row the control plane's recovery reads
+ *     0x15C HALT_SELF_ACK_HI RO nodes 4..7
  *
  *   0x200  the proposal ring (ssr_proposal_dma_reader)
  *     0x200 PROP_CONTROL    RW bit 0 enable (a level); W bit 1 flush, bit 2 clear error (one-shot)
@@ -250,6 +269,9 @@ module ssr_csr #
     output reg  [31:0]                  o_cfg_run_id = 32'd0,
     output reg  [7:0]                   o_cfg_membership = 8'd0,
     output reg  [63:0]                  o_cfg_effective_round = 64'd0,
+    output reg  [23:0]                  o_cfg_watchdog_rounds = 24'd0,
+    output reg                          o_watchdog_kick = 1'b0,        // one cycle
+    input  wire                         i_watchdog_fired,
 
     input  wire                         i_halt,
     input  wire                         i_timing_armed,
@@ -265,6 +287,8 @@ module ssr_csr #
     input  wire [7:0]                   i_halt_membership,
     input  wire [7:0]                   i_halt_sound_set,
     input  wire [7:0]                   i_halt_prev_sound_set,
+    input  wire [63:0]                  i_halt_self_ack,
+    input  wire                         i_core_running,
     input  wire [63:0]                  i_round_count,
     input  wire [63:0]                  i_commit_count,
     input  wire [31:0]                  i_halt_count,
@@ -345,7 +369,8 @@ module ssr_csr #
 
 localparam [31:0] RB_TYPE    = 32'h53535201;
 localparam integer MAX_FRAGS  = 1 << (P_REGION_SHIFT_MAX - P_PAGE_SHIFT);
-localparam [31:0] RB_VERSION = 32'h00000400;   // 0x400: 2 KiB pages, run-time ring geometry, rev104
+localparam [31:0] RB_VERSION = 32'h00000500;   // 0x500: sound set in the control frame, boundary stop
+                                                // (0x400: 2 KiB pages, run-time ring geometry, rev104)
 
 initial begin
     if (REG_DATA_WIDTH != 32 || REG_STRB_WIDTH != 4 || REG_ADDR_WIDTH < 12) begin
@@ -362,6 +387,11 @@ wire                wr_here = (reg_wr_addr >> 12) == 0;
 wire                rd_here = (reg_rd_addr >> 12) == 0;
 wire [11:0]         wr_off  = {reg_wr_addr[11:2], 2'b00};
 wire [11:0]         rd_off  = {reg_rd_addr[11:2], 2'b00};
+
+// The 0x040 block may move only while the core is disabled AND out of its run:
+// a cleared enable ends a run at the next round boundary (ssr_core, THE STOP),
+// and until then the core still reads these every cycle.
+wire                cfg_open = !o_core_enable && !i_core_running;
 // The per-peer probe block, 0x550 + 16k: k is (addr - 0x550) >> 4. The first
 // bitstream with the probes (rev 101, 2026-09-28) indexed by addr[6:4], which
 // put peer k's registers at the address whose bits [6:4] equal k (peer 1 at
@@ -376,6 +406,7 @@ always @(posedge clk) begin
     reg_wr_ack         <= 1'b0;
     reg_rd_ack         <= 1'b0;
     o_core_reboot      <= 1'b0;
+    o_watchdog_kick    <= 1'b0;
     o_prop_flush       <= 1'b0;
     o_prop_clear_error <= 1'b0;
 
@@ -399,26 +430,29 @@ always @(posedge clk) begin
                     o_activate_pending <= 1'b0;
                 end
             end
-            // The cluster and the round: only while the core is disabled.
-            12'h040: if (!o_core_enable) {o_cfg_node_count, o_cfg_node_id} <= d[15:0];
-            12'h044: if (!o_core_enable) o_cfg_quorum          <= d[3:0];
-            12'h048: if (!o_core_enable) o_cfg_src_mac[31:0]   <= d;
-            12'h04C: if (!o_core_enable) o_cfg_src_mac[47:32]  <= d[15:0];
-            12'h050: if (!o_core_enable) o_cfg_round_ns        <= d;
-            12'h054: if (!o_core_enable) o_cfg_rounds_per_sec  <= d;
-            12'h058: if (!o_core_enable) o_cfg_tx_start_ns     <= d;
-            12'h05C: if (!o_core_enable) o_cfg_ctrl_deadline_ns <= d;
-            12'h060: if (!o_core_enable) o_cfg_pay_cutoff_ns   <= d;
-            12'h064: if (!o_core_enable) o_cfg_pace_period     <= d[15:0];
-            12'h068: if (!o_core_enable) o_cfg_pay_gap         <= d[15:0];
-            12'h06C: if (!o_core_enable) o_cfg_frags_per_round <= d[7:0];
-            12'h070: if (!o_core_enable) o_cfg_probe           <= d[0];
-            12'h074: if (!o_core_enable && !o_pay_enable) begin
+            // The cluster and the round: only while the core is disabled and
+            // has left its run (cfg_open).
+            12'h040: if (cfg_open) {o_cfg_node_count, o_cfg_node_id} <= d[15:0];
+            12'h044: if (cfg_open) o_cfg_quorum          <= d[3:0];
+            12'h048: if (cfg_open) o_cfg_src_mac[31:0]   <= d;
+            12'h04C: if (cfg_open) o_cfg_src_mac[47:32]  <= d[15:0];
+            12'h050: if (cfg_open) o_cfg_round_ns        <= d;
+            12'h054: if (cfg_open) o_cfg_rounds_per_sec  <= d;
+            12'h058: if (cfg_open) o_cfg_tx_start_ns     <= d;
+            12'h05C: if (cfg_open) o_cfg_ctrl_deadline_ns <= d;
+            12'h060: if (cfg_open) o_cfg_pay_cutoff_ns   <= d;
+            12'h064: if (cfg_open) o_cfg_pace_period     <= d[15:0];
+            12'h068: if (cfg_open) o_cfg_pay_gap         <= d[15:0];
+            12'h06C: if (cfg_open) o_cfg_frags_per_round <= d[7:0];
+            12'h070: if (cfg_open) o_cfg_probe           <= d[0];
+            12'h074: if (cfg_open && !o_pay_enable) begin
                 o_cfg_region_shift   <= d[4:0];
                 o_cfg_pay_depth_log2 <= d[12:8];
             end
 
             // A configuration may be rewritten until it is armed, never after.
+            12'h12C: o_cfg_watchdog_rounds <= d[23:0];
+            12'h130: o_watchdog_kick       <= 1'b1;
             12'h108: if (!o_activate_pending) o_cfg_run_id                 <= d;
             12'h10C: if (!o_activate_pending) o_cfg_membership             <= d[7:0];
             12'h110: if (!o_activate_pending) o_cfg_effective_round[31:0]  <= d;
@@ -488,7 +522,7 @@ always @(posedge clk) begin
             12'h074: reg_rd_data <= {19'd0, o_cfg_pay_depth_log2, 3'd0, o_cfg_region_shift};
 
             12'h100: reg_rd_data <= {31'd0, o_core_enable};
-            12'h104: reg_rd_data <= {27'd0, i_config_excludes_self, o_activate_pending,
+            12'h104: reg_rd_data <= {25'd0, i_watchdog_fired, i_core_running, i_config_excludes_self, o_activate_pending,
                                      i_ptp_time_valid, i_timing_armed, i_halt};
             12'h108: reg_rd_data <= o_cfg_run_id;
             12'h10C: reg_rd_data <= {24'd0, o_cfg_membership};
@@ -499,12 +533,15 @@ always @(posedge clk) begin
             12'h120: reg_rd_data <= i_cur_run_id;
             12'h124: reg_rd_data <= {24'd0, i_cur_sound_set};
             12'h128: reg_rd_data <= {24'd0, i_cur_membership};
+            12'h12C: reg_rd_data <= {8'd0, o_cfg_watchdog_rounds};
             12'h140: reg_rd_data <= {28'd0, i_halt_reason};
             12'h144: reg_rd_data <= i_halt_round_id[31:0];
             12'h148: reg_rd_data <= i_halt_round_id[63:32];
             12'h14C: reg_rd_data <= {24'd0, i_halt_witness};
             12'h150: reg_rd_data <= {24'd0, i_halt_membership};
             12'h154: reg_rd_data <= {16'd0, i_halt_prev_sound_set, i_halt_sound_set};
+            12'h158: reg_rd_data <= i_halt_self_ack[31:0];
+            12'h15C: reg_rd_data <= i_halt_self_ack[63:32];
 
             12'h200: reg_rd_data <= {31'd0, o_prop_enable};
             12'h204: reg_rd_data <= {28'd0, i_prop_pending, i_prop_error, i_prop_idle, o_prop_enable};
@@ -619,6 +656,8 @@ always @(posedge clk) begin
         o_cfg_probe           <= 1'b0;
         o_core_enable         <= 1'b0;
         o_core_reboot         <= 1'b0;
+        o_watchdog_kick       <= 1'b0;
+        o_cfg_watchdog_rounds <= 24'd0;
         o_activate_pending    <= 1'b0;
         o_cfg_run_id          <= 32'd0;
         o_cfg_membership      <= 8'd0;

@@ -251,6 +251,9 @@ begin
     hdr[SSR_OFF_FLAGS] = 8'd0;
     put16(SSR_OFF_FRAG_IDX, frag_idx);
     for (k = 0; k < 8; k = k + 1) hdr[SSR_OFF_ACK + k] = ack[k*8 +: 8];
+    // A control frame carries its sender's sound set: by default the one we
+    // hold, i.e. a sender that agrees with us on who is in.
+    hdr[SSR_OFF_SOUND_SET] = (kind == SSR_KIND_CTRL) ? sound_set : 8'd0;
 end
 endtask
 
@@ -635,6 +638,47 @@ initial begin
     ctrl_hdr(8'd0, 64'h0000_0000_0001_0101);
     send_frame(0);
     check(n_rx_valid == 1, "L20 and one matching the new vector is trusted");
+
+    // ============================================================ L21
+    banner("L21 a sender that believes another sound set is not a witness, however its ack reads");
+    // The step that breaks agreement when the ack is masked but the sound sets
+    // are not compared (verify/README.md, variant V1): our set still holds
+    // node 1, the sender's no longer does, and over OUR set its ack equals
+    // ours - because the fragments of node 1 it counted before it dropped
+    // node 1 happen to match. Trusting it would let us commit a count for
+    // node 1 that the sender's side leaves out.
+    sound_set = 8'b0000_0111;
+    snap();
+    ctrl_hdr(8'd0, self_ack);
+    hdr[SSR_OFF_SOUND_SET] = 8'b0000_0101;
+    send_frame(0);
+    check(n_rx_valid == 0, "L21 a sender without node 1 in its sound set is not trusted by one with it");
+    check(c_ackdis == s_ackdis + 1, "L21 charged to ACK_DISAGREE");
+    expect_only("L21 disagree, sound sets differ");
+    snap();
+    ctrl_hdr(8'd0, self_ack);
+    hdr[SSR_OFF_SOUND_SET] = 8'b0000_1111;
+    send_frame(0);
+    check(n_rx_valid == 0, "L21 nor one whose set holds a node ours has dropped");
+    expect_only("L21 disagree, sender's set larger");
+
+    // ============================================================ L22
+    banner("L22 the ack is compared over the sound set: a dropped node's byte does not count");
+    // Node 1 is out of both sets. Its fragments that landed before the
+    // evaluation dropped it may be counted differently by the two of us
+    // (docs/count_ack.md section 11); that byte must not cost the witness.
+    sound_set = 8'b0000_0101;
+    snap();
+    ctrl_hdr(8'd0, self_ack ^ 64'h0000_0000_0000_0300);     // node 1's byte differs
+    send_frame(0);
+    check(n_rx_valid == 1, "L22 a difference only in a dropped node's byte leaves the sender a witness");
+    expect_only("L22 accept, masked byte");
+    snap();
+    ctrl_hdr(8'd0, self_ack ^ 64'h0000_0000_0001_0000);     // node 2's byte (a member) differs
+    send_frame(0);
+    check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 a difference in a member's byte still disagrees");
+    expect_only("L22 disagree, member byte");
+    sound_set = 8'hFF;
 
     // ============================================================ done
     repeat (10) @(posedge clk);
