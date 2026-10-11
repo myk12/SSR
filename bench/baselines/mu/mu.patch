@@ -1,0 +1,507 @@
+diff --git a/conan/exports/compiler-options/compileroptions.py b/conan/exports/compiler-options/compileroptions.py
+index e1036ca..d4f1587 100755
+--- a/conan/exports/compiler-options/compileroptions.py
++++ b/conan/exports/compiler-options/compileroptions.py
+@@ -54,7 +54,6 @@ options = {
+                 # to a function that does not have a non-throwing exception
+                 # specification (i.e. throw() or noexcept) but is known by the compiler
+                 # to never throw an exception.
+-                "-Wnoexcept",
+             ],
+ 
+             "LINKER":
+diff --git a/conan/profiles/gcc-debug.profile b/conan/profiles/gcc-debug.profile
+index 43d1686..2d54ffb 100644
+--- a/conan/profiles/gcc-debug.profile
++++ b/conan/profiles/gcc-debug.profile
+@@ -4,7 +4,7 @@ os_build=Linux
+ arch=x86_64
+ arch_build=x86_64
+ compiler=gcc
+-compiler.version=7
++compiler.version=10
+ compiler.libcxx=libstdc++11
+ compiler.cppstd=17
+ build_type=Debug
+diff --git a/conan/profiles/gcc-minsizerel.profile b/conan/profiles/gcc-minsizerel.profile
+index 24dee22..d07a6b1 100644
+--- a/conan/profiles/gcc-minsizerel.profile
++++ b/conan/profiles/gcc-minsizerel.profile
+@@ -4,7 +4,7 @@ os_build=Linux
+ arch=x86_64
+ arch_build=x86_64
+ compiler=gcc
+-compiler.version=7
++compiler.version=10
+ compiler.libcxx=libstdc++11
+ compiler.cppstd=17
+ build_type=MinSizeRel
+diff --git a/conan/profiles/gcc-release.profile b/conan/profiles/gcc-release.profile
+index fcb67be..2587f4a 100644
+--- a/conan/profiles/gcc-release.profile
++++ b/conan/profiles/gcc-release.profile
+@@ -4,7 +4,7 @@ os_build=Linux
+ arch=x86_64
+ arch_build=x86_64
+ compiler=gcc
+-compiler.version=7
++compiler.version=10
+ compiler.libcxx=libstdc++11
+ compiler.cppstd=17
+ build_type=Release
+diff --git a/conan/profiles/gcc-relwithdebinfo.profile b/conan/profiles/gcc-relwithdebinfo.profile
+index 1804a27..99a6e55 100644
+--- a/conan/profiles/gcc-relwithdebinfo.profile
++++ b/conan/profiles/gcc-relwithdebinfo.profile
+@@ -4,7 +4,7 @@ os_build=Linux
+ arch=x86_64
+ arch_build=x86_64
+ compiler=gcc
+-compiler.version=7
++compiler.version=10
+ compiler.libcxx=libstdc++11
+ compiler.cppstd=17
+ build_type=RelWithDebInfo
+diff --git a/conn/src/rc.cpp b/conn/src/rc.cpp
+index 58be0a2..780445b 100644
+--- a/conn/src/rc.cpp
++++ b/conn/src/rc.cpp
+@@ -172,6 +172,13 @@ void ReliableConnection::connect(RemoteConnection &rc) {
+   conn_attr.dest_qp_num = rc.rci.qpn;
+   conn_attr.ah_attr.dlid = rc.rci.lid;
+ 
++  if (cb.ethernet()) {  // RoCE: route by GID
++    conn_attr.ah_attr.is_global = 1;
++    std::memcpy(conn_attr.ah_attr.grh.dgid.raw, rc.rci.gid, 16);
++    conn_attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(cb.gidIndex());
++    conn_attr.ah_attr.grh.hop_limit = 64;
++  }
++
+   conn_attr.max_dest_rd_atomic = 16;
+   conn_attr.min_rnr_timer = 12;
+ 
+@@ -383,6 +390,7 @@ bool ReliableConnection::pollCqIsOK(CQ cq,
+ RemoteConnection ReliableConnection::remoteInfo() const {
+   RemoteConnection rc(static_cast<uint16_t>(cb.lid()), uniq_qp->qp_num, mr.addr,
+                       mr.size, mr.rkey);
++  std::memcpy(rc.rci.gid, cb.gid().raw, 16);
+   return rc;
+ }
+ 
+diff --git a/conn/src/rc.hpp b/conn/src/rc.hpp
+index e615a58..9280e10 100644
+--- a/conn/src/rc.hpp
++++ b/conn/src/rc.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstring>
+ #include <iostream>
+ #include <sstream>
+ #include <string>
+@@ -16,6 +17,7 @@ struct RemoteConnection {
+     uintptr_t buf_addr;
+     uint64_t buf_size;
+     uint32_t rkey;
++    uint8_t gid[16];  // RoCE
+   };
+ 
+   RemoteConnection() {
+@@ -24,6 +26,7 @@ struct RemoteConnection {
+     rci.buf_addr = 0;
+     rci.buf_size = 0;
+     rci.rkey = 0;
++    std::memset(rci.gid, 0, sizeof(rci.gid));
+   }
+ 
+   RemoteConnection(uint16_t lid, uint32_t qpn, uintptr_t buf_addr,
+@@ -33,6 +36,7 @@ struct RemoteConnection {
+     rci.buf_addr = buf_addr;
+     rci.buf_size = buf_size;
+     rci.rkey = rkey;
++    std::memset(rci.gid, 0, sizeof(rci.gid));
+   }
+ 
+   RemoteConnection(RemoteConnectionInfo rci) : rci{rci} {}
+@@ -42,6 +46,7 @@ struct RemoteConnection {
+ 
+     os << std::hex << rci.lid << ":" << rci.qpn << ":" << rci.buf_addr << ":"
+        << rci.buf_size << ":" << rci.rkey;
++    for (int i = 0; i < 16; i++) os << ":" << static_cast<unsigned>(rci.gid[i]);
+     return os.str();
+   }
+ 
+@@ -72,6 +77,11 @@ struct RemoteConnection {
+     rci.buf_addr = buf_addr;
+     rci.buf_size = buf_size;
+     rci.rkey = rkey;
++    for (int i = 0; i < 16; i++) {
++      unsigned b = 0;
++      ss >> std::hex >> b;
++      rci.gid[i] = static_cast<uint8_t>(b);
++    }
+ 
+     return RemoteConnection(rci);
+   }
+diff --git a/crash-consensus/demo/src/CMakeLists.txt b/crash-consensus/demo/src/CMakeLists.txt
+index b5b3207..ee0c7a0 100644
+--- a/crash-consensus/demo/src/CMakeLists.txt
++++ b/crash-consensus/demo/src/CMakeLists.txt
+@@ -9,3 +9,6 @@ target_link_libraries(main-dt ${CRASH_CONSENSUS})
+ 
+ add_executable(stats stats.cpp)
+ add_executable(fifo fifo.cpp)
++
++add_executable(main-ol main-ol.cpp)
++target_link_libraries(main-ol ${CRASH_CONSENSUS})
+diff --git a/crash-consensus/demo/src/main-ol.cpp b/crash-consensus/demo/src/main-ol.cpp
+new file mode 100644
+index 0000000..3baeea9
+--- /dev/null
++++ b/crash-consensus/demo/src/main-ol.cpp
+@@ -0,0 +1,204 @@
++// main-ol: Mu under an open-loop load, for the SSR evaluation's E1 (added to
++// Mu's demos; main-st-lat is the closed-loop original it follows).
++//
++//   main-ol <id> <payload_size> <interval_ns> <seconds> [poisson=1] [hist_file]
++//
++// Process 1 is the leader and the only proposer, as in main-st-lat; 2 and 3
++// follow until killed. Requests are created on an open-loop schedule (Poisson
++// by default, mean interval interval_ns). A created request waits in a FIFO of
++// QDEPTH (256, the proposal rings' depth of the other systems); a request
++// created while the FIFO is full is REJECTED, not queued (`rejected`).
++// Requests are proposed in order, one at a time, with outstanding_req = 0:
++// propose() returns once the request is on a majority, so its return is the
++// moment the application learns the commit. Latency = that moment - the
++// request's time on the schedule (ssr-bench's t6 - t0). CLOCK_MONOTONIC_RAW.
++//
++// Mu's log is 2 GiB and is recycled when full (a one-second pause): like
++// main-st, a run must fit in it, about 1.5 GiB / (payload + 64) requests.
++//
++// Output: one SUMMARY key=value line (wvr-bench's fields); with hist_file, the whole
++// latency histogram there ("lo_ns count" a non-empty 10 ns bin, as wvr-bench --hist).
++
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <iostream>
++#include <stdexcept>
++#include <thread>
++#include <vector>
++
++#include <pthread.h>
++#include <sched.h>
++
++#include <dory/crash-consensus.hpp>
++
++#include "helpers.hpp"
++
++static inline uint64_t now_ns() {
++  struct timespec t;
++  clock_gettime(CLOCK_MONOTONIC_RAW, &t);
++  return static_cast<uint64_t>(t.tv_sec) * 1000000000ull +
++         static_cast<uint64_t>(t.tv_nsec);
++}
++
++// 10 ns bins to 4 ms, as ssr-bench and wvr-bench
++struct Hist {
++  static constexpr uint64_t B = 10, N = 400000;
++  std::vector<uint64_t> b = std::vector<uint64_t>(N, 0);
++  uint64_t n = 0, over = 0, max = 0, min = 0, sum = 0;
++  void add(uint64_t v) {
++    if (n == 0 || v < min) min = v;
++    n++;
++    sum += v;
++    if (v > max) max = v;
++    if (v / B < N)
++      b[v / B]++;
++    else
++      over++;
++  }
++  double q(double p) const {
++    uint64_t want = static_cast<uint64_t>(std::ceil(p * static_cast<double>(n))), seen = 0;
++    if (n == 0) return 0;
++    for (uint64_t i = 0; i < N; i++)
++      if ((seen += b[i]) >= want) return (static_cast<double>(i) + 0.5) * B / 1e3;
++    return static_cast<double>(max) / 1e3;
++  }
++};
++
++int main(int argc, char* argv[]) {
++  if (argc < 5) {
++    throw std::runtime_error(
++        "main-ol <id> <payload_size> <interval_ns> <seconds> [poisson=1]");
++  }
++  constexpr int nr_procs = 3;
++  int id = atoi(argv[1]);
++  if (id < 1 || id > nr_procs) throw std::runtime_error("Invalid id");
++  int payload_size = atoi(argv[2]);
++  double interval_ns = atof(argv[3]);
++  double seconds = atof(argv[4]);
++  bool poisson = argc < 6 || atoi(argv[5]) != 0;
++  const char* hist_file = argc >= 7 ? argv[6] : nullptr;
++
++  std::vector<int> remote_ids;
++  for (int i = 1; i <= nr_procs; i++)
++    if (i != id) remote_ids.push_back(i);
++
++  dory::Consensus consensus(id, remote_ids, 0, dory::ThreadBank::A);
++  consensus.commitHandler([]([[maybe_unused]] bool leader,
++                             [[maybe_unused]] uint8_t* buf,
++                             [[maybe_unused]] size_t len) {});
++
++  // Wait enough time for the consensus to become ready (main-st-lat's wait)
++  std::this_thread::sleep_for(std::chrono::seconds(5 + 3 - id));
++
++  if (id != 1) {
++    while (true) std::this_thread::sleep_for(std::chrono::seconds(60));
++  }
++
++  // the proposing thread on a core of the NIC's NUMA node that Mu's own
++  // threads (cores 0, 2, ..., 10: ThreadBank A) leave free
++  {
++    cpu_set_t s;
++    CPU_ZERO(&s);
++    CPU_SET(12, &s);
++    pthread_setaffinity_np(pthread_self(), sizeof s, &s);
++  }
++
++  std::vector<uint8_t> payload(static_cast<size_t>(payload_size) + 2);
++  mkrndstr_ipa(payload_size, &payload[0]);
++  consensus.propose(&payload[0], static_cast<size_t>(payload_size));  // warm-up
++
++  constexpr uint64_t QDEPTH = 256;
++  std::vector<uint64_t> fifo(QDEPTH);
++  uint64_t head = 0, tail = 0;  // created, proposed
++  Hist h;
++  uint64_t rejected = 0, created = 0, committed = 0, sched_late = 0, lag_max = 0;
++  uint64_t rng = 0x9e3779b97f4a7c15ull;
++
++  const uint64_t t0 = now_ns() + 2000000;
++  const uint64_t t_end = t0 + static_cast<uint64_t>(seconds * 1e9);
++  double next = static_cast<double>(t0);
++
++  auto advance = [&]() {
++    if (poisson) {
++      rng ^= rng << 13;
++      rng ^= rng >> 7;
++      rng ^= rng << 17;
++      next += -std::log(static_cast<double>((rng >> 11) + 1) *
++                        (1.0 / 9007199254740993.0)) *
++              interval_ns;
++    } else {
++      next += interval_ns;
++    }
++  };
++
++  for (;;) {
++    uint64_t now = now_ns();
++    // every request due by now is created: into the FIFO, or rejected
++    while (static_cast<uint64_t>(next) <= now && static_cast<uint64_t>(next) < t_end) {
++      uint64_t due = static_cast<uint64_t>(next);
++      uint64_t lag = now - due;
++      if (lag > lag_max) lag_max = lag;
++      if (lag > 20000) sched_late++;
++      if (head - tail >= QDEPTH)
++        rejected++;
++      else
++        fifo[head++ % QDEPTH] = due;
++      created++;
++      advance();
++    }
++    if (head == tail) {
++      if (static_cast<uint64_t>(next) >= t_end) break;
++      continue;  // nothing to propose yet: spin until the next one is due
++    }
++    uint64_t due = fifo[tail % QDEPTH];
++    dory::ProposeError err;
++    while ((err = consensus.propose(&payload[0], static_cast<size_t>(payload_size))) !=
++           dory::ProposeError::NoError) {
++      if (err == dory::ProposeError::SlowPathLogRecycled) {
++        std::cout << "Log recycled (the run does not fit the log)" << std::endl;
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++      } else if (err == dory::ProposeError::MutexUnavailable ||
++                 err == dory::ProposeError::FollowerMode) {
++        std::cout << "Not the leader: " << consensus.potentialLeader() << std::endl;
++        return 1;
++      }
++    }
++    // outstanding_req = 0: propose() returned with the request on a majority
++    h.add(now_ns() - due);
++    tail++;
++    committed++;
++  }
++
++  printf(
++      "SUMMARY mode=mu op=%d offered_per_s=%.0f posted=%lu committed=%lu "
++      "committed_per_s=%.0f rejected=%lu messages=0 halts=0 mean_us=%.3f "
++      "p50_us=%.3f p99_us=%.3f p999_us=%.3f max_us=%.3f min_us=%.3f "
++      "sched_late=%lu sched_lag_max_us=%.1f\n",
++      payload_size, 1e9 / interval_ns, static_cast<unsigned long>(committed),
++      static_cast<unsigned long>(committed), static_cast<double>(committed) / seconds,
++      static_cast<unsigned long>(rejected),
++      h.n ? static_cast<double>(h.sum) / 1e3 / static_cast<double>(h.n) : 0.0, h.q(.5),
++      h.q(.99), h.q(.999), static_cast<double>(h.max) / 1e3,
++      static_cast<double>(h.min) / 1e3, static_cast<unsigned long>(sched_late),
++      static_cast<double>(lag_max) / 1e3);
++  fflush(stdout);
++  if (hist_file != nullptr) {
++    FILE* f = fopen(hist_file, "w");
++    if (f != nullptr) {
++      fprintf(f, "# latency histogram, ns: bin_lo count (bins of %lu ns)\n",
++              static_cast<unsigned long>(Hist::B));
++      for (uint64_t i = 0; i < Hist::N; i++)
++        if (h.b[i] != 0)
++          fprintf(f, "%lu %lu\n", static_cast<unsigned long>(i * Hist::B),
++                  static_cast<unsigned long>(h.b[i]));
++      fprintf(f, "# over %lu max %lu n %lu\n", static_cast<unsigned long>(h.over),
++              static_cast<unsigned long>(h.max), static_cast<unsigned long>(h.n));
++      fclose(f);
++    }
++  }
++  exit(0);
++}
+diff --git a/crash-consensus/src/consensus.cpp b/crash-consensus/src/consensus.cpp
+index 53771b1..b3a693d 100644
+--- a/crash-consensus/src/consensus.cpp
++++ b/crash-consensus/src/consensus.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "consensus.hpp"
+ 
+ #include <iostream>
+@@ -86,8 +87,12 @@ void RdmaConsensus::run() {
+     // TODO: The copy constructor is invoked here if we use auto and then
+     // iterate on the dev_lst
+     // auto dev_lst = d.list();
++    // DORY_DEVICE names the device (a host with several RDMA NICs); else the last one
++    char const* want = std::getenv("DORY_DEVICE");
+     for (auto& dev : d.list()) {
+-      od = std::move(dev);
++      if (want == nullptr || std::string(dev.name()) == want) {
++        od = std::move(dev);
++      }
+     }
+   }
+ 
+diff --git a/crash-consensus/src/log/log-config.hpp b/crash-consensus/src/log/log-config.hpp
+index ad54985..8d3f975 100644
+--- a/crash-consensus/src/log/log-config.hpp
++++ b/crash-consensus/src/log/log-config.hpp
+@@ -1,5 +1,8 @@
+ #pragma once
+ 
++#include <cstddef>
++#include <sys/types.h>
++
+ namespace dory {
+ struct LogConfig {
+   static constexpr int Alignment = 64;
+diff --git a/crash-consensus/src/log/log-iterators.cpp b/crash-consensus/src/log/log-iterators.cpp
+index e40cec1..47863fa 100644
+--- a/crash-consensus/src/log/log-iterators.cpp
++++ b/crash-consensus/src/log/log-iterators.cpp
+@@ -1,3 +1,4 @@
++#include <stdexcept>
+ #include "log-iterators.hpp"
+ #include "log-config.hpp"
+ 
+diff --git a/ctrl/src/block.hpp b/ctrl/src/block.hpp
+index aae51ba..5a29454 100644
+--- a/ctrl/src/block.hpp
++++ b/ctrl/src/block.hpp
+@@ -59,6 +59,9 @@ class ControlBlock {
+ 
+   int port() const;
+   int lid() const;
++  bool ethernet() const { return resolved_port.ethernet(); }
++  int gidIndex() const { return resolved_port.gidIndex(); }
++  union ibv_gid const &gid() const { return resolved_port.gid(); }
+ 
+   static bool pollCqIsOK(deleted_unique_ptr<struct ibv_cq> &cq,
+                          std::vector<struct ibv_wc> &entries);
+diff --git a/ctrl/src/device.cpp b/ctrl/src/device.cpp
+index 6b0a750..66ac86c 100644
+--- a/ctrl/src/device.cpp
++++ b/ctrl/src/device.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <fstream>
+ #include <cerrno>
+ #include <cstring>
+ #include <iostream>
+@@ -143,15 +145,40 @@ bool ResolvedPort::bindTo(size_t index) {
+     }
+ 
+     if (skipped_active_ports == index) {
+-      if (port_attr.link_layer != IBV_LINK_LAYER_INFINIBAND) {
+-        throw std::runtime_error(
+-            "Transport type required is InfiniBand but port link layer is " +
+-            link_layer_str(port_attr.link_layer));
+-      }
+-
+       port_id = i;
+       port_lid = port_attr.lid;
+ 
++      // RoCE port (added for the SSR testbed, which has no InfiniBand): the
++      // connections carry a GRH, so pick the RoCE v2 GID of the port's IPv4
++      // address - DORY_GID_INDEX if set, else the first such entry.
++      if (port_attr.link_layer == IBV_LINK_LAYER_ETHERNET) {
++        is_ethernet = true;
++        if (char const *e = std::getenv("DORY_GID_INDEX")) {
++          gid_index = std::atoi(e);
++        } else {
++          for (int k = 0; k < port_attr.gid_tbl_len && gid_index < 0; k++) {
++            std::ifstream t("/sys/class/infiniband/" + std::string(open_dev.name()) +
++                            "/ports/" + std::to_string(static_cast<int>(i)) +
++                            "/gid_attrs/types/" + std::to_string(k));
++            std::string type;
++            std::getline(t, type);
++            union ibv_gid g;
++            if (type != "RoCE v2" || ibv_query_gid(open_dev.context(), i, k, &g))
++              continue;
++            bool v4 = true;  // ::ffff:a.b.c.d
++            for (int b = 0; b < 10; b++) v4 = v4 && g.raw[b] == 0;
++            if (v4 && g.raw[10] == 0xff && g.raw[11] == 0xff) gid_index = k;
++          }
++        }
++        if (gid_index < 0 ||
++            ibv_query_gid(open_dev.context(), i, gid_index, &port_gid)) {
++          throw std::runtime_error("No RoCE v2 IPv4 GID on " + std::string(open_dev.name()));
++        }
++      } else if (port_attr.link_layer != IBV_LINK_LAYER_INFINIBAND) {
++        throw std::runtime_error("Unsupported port link layer " +
++                                 link_layer_str(port_attr.link_layer));
++      }
++
+       return true;
+     }
+ 
+diff --git a/ctrl/src/device.hpp b/ctrl/src/device.hpp
+index 31aa27e..294b3e4 100644
+--- a/ctrl/src/device.hpp
++++ b/ctrl/src/device.hpp
+@@ -121,6 +121,11 @@ class ResolvedPort {
+ 
+   uint16_t portLID() const { return port_lid; }
+ 
++  // RoCE (an Ethernet port): addressed by GID, not LID (see bindTo)
++  bool ethernet() const { return is_ethernet; }
++  int gidIndex() const { return gid_index; }
++  union ibv_gid const &gid() const { return port_gid; }
++
+   OpenDevice &device() { return open_dev; }
+ 
+  private:
+@@ -142,5 +147,8 @@ class ResolvedPort {
+   int port_index;
+   uint8_t port_id;
+   uint16_t port_lid;
++  bool is_ethernet = false;
++  int gid_index = -1;
++  union ibv_gid port_gid;
+ };
+ }  // namespace dory
