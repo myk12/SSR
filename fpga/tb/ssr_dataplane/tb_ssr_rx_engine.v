@@ -55,6 +55,8 @@ localparam integer BEAT_BYTES = DW/8;
 // ---------------------------------------------------------------- clock
 reg clk = 1'b0;
 reg rst = 1'b1;
+reg  [1:0]  pipe_depth = 2'd1;  // D (docs/pipeline.md); the pipeline test sets it
+reg         ack_open   = 1'b0;  // ssr_core's o_ack_open (the control frame mid-round); L24 sets it
 always #(CLK_PERIOD_NS/2.0) clk = ~clk;
 
 // ---------------------------------------------------------------- scoreboard
@@ -118,6 +120,7 @@ localparam integer FRAGS_BUDGET = 5;
 
 ssr_rx_engine #(
     .P_MAX_PAYLOAD_BYTES(SSR_FRAG_BYTES),
+    .P_PIPE_MAX_DEPTH(3),          // built pipelined: pipe_depth decides
     .AXIS_DATA_WIDTH(DW),
     .AXIS_KEEP_WIDTH(KW),
     .AXIS_USER_WIDTH(UW),
@@ -126,6 +129,8 @@ ssr_rx_engine #(
 ) dut (
     .clk(clk), .rst(rst),
     .i_cfg_node_id(NODE_ID), .i_cfg_node_count(NODE_COUNT), .i_cfg_frags_per_round(FRAGS_BUDGET),
+    .i_cfg_pipe_depth(pipe_depth),
+    .i_rx_ack_open(ack_open),
     .i_cfg_probe(1'b0), .i_ptp_tod(48'd0), .i_rel_ns(32'd0), .o_probe_valid(), .o_probe_node(), .o_probe_tod(), .o_probe_pipe(),
     .s_axis_tdata(s_tdata), .s_axis_tkeep(s_tkeep), .s_axis_tvalid(s_tvalid),
     .s_axis_tready(s_tready), .s_axis_tlast(s_tlast), .s_axis_tuser(s_tuser),
@@ -679,6 +684,82 @@ initial begin
     check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 a difference in a member's byte still disagrees");
     expect_only("L22 disagree, member byte");
     sound_set = 8'hFF;
+
+    // ============================================================ L23
+    banner("L23 pipeline: a fragment of the D newest rounds is taken, older or newer is not; control is always this round's");
+    pipe_depth = 2'd2;
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd1, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 1 && n_commit == 1, "L23 D = 2: a fragment of the round before is taken");
+    expect_only("L23 accept, one round back");
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd2, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 0 && c_round == s_round + 1, "L23 D = 2: two rounds back is late");
+    expect_only("L23 round, two back");
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id + 64'd1, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 0 && c_round == s_round + 1, "L23 D = 2: the next round is early");
+    expect_only("L23 round, early");
+    snap();
+    build_hdr(SSR_KIND_CTRL, 8'd0, self_ack, round_id - 64'd1, 16'd0, 16'd0);
+    send_frame(0);
+    check(n_rx_valid == 0 && c_round == s_round + 1, "L23 a control frame of the round before is late whatever D is");
+    expect_only("L23 round, control");
+    pipe_depth = 2'd3;
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd2, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 1 && n_commit == 1, "L23 D = 3: two rounds back is taken");
+    expect_only("L23 accept, two back");
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd3, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 0 && c_round == s_round + 1, "L23 D = 3: three rounds back is late");
+    expect_only("L23 round, three back");
+    pipe_depth = 2'd1;
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd1, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 0 && c_round == s_round + 1, "L23 D = 1: the round before is late (the round without a pipeline)");
+    expect_only("L23 round, D = 1");
+
+    // ============================================================ L24
+    banner("L24 the control frame at offset x: a fragment D rounds old is taken while the ack is open, and only then");
+    pipe_depth = 2'd1;
+    ack_open = 1'b1;
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd1, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 1 && n_commit == 1, "L24 D = 1, ack open: a fragment of the round before is taken");
+    expect_only("L24 accept, one back");
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd2, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 0 && c_round == s_round + 1, "L24 D = 1, ack open: two rounds back is late");
+    expect_only("L24 round, two back");
+    snap();
+    build_hdr(SSR_KIND_CTRL, 8'd0, self_ack, round_id - 64'd1, 16'd0, 16'd0);
+    send_frame(0);
+    check(n_rx_valid == 0 && c_round == s_round + 1, "L24 a control frame of the round before is late, ack open or not");
+    expect_only("L24 round, control");
+    ack_open = 1'b0;
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd1, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 0 && c_round == s_round + 1, "L24 D = 1, ack closed: the round before is late again");
+    expect_only("L24 round, ack closed");
+    pipe_depth = 2'd2;
+    ack_open = 1'b1;
+    snap();
+    build_hdr(SSR_KIND_PAYLOAD, 8'd0, 64'd0, round_id - 64'd2, FRAG[15:0], 16'd0);
+    send_frame(beats_for(FRAG));
+    check(n_sof == 1 && n_commit == 1, "L24 D = 2, ack open: two rounds back is taken");
+    expect_only("L24 accept, two back");
+    ack_open = 1'b0;
+    pipe_depth = 2'd1;
 
     // ============================================================ done
     repeat (10) @(posedge clk);

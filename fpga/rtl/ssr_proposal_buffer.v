@@ -8,18 +8,18 @@
  *
  * WHAT A SLOT IS
  *   One page, and the frame it becomes is one page: 64 bytes of header and
- *   1984 of payload. The host writes its payload at offset 64 of a proposal
+ *   960 of payload. The host writes its payload at offset 64 of a proposal
  *   entry and leaves its first 64 bytes alone (ssr_packet.vh, "A PROPOSAL ENTRY
  *   HAS THE SAME SHAPE AS A FRAME"); the DMA copies the whole entry into a slot,
  *   and ssr_tx_engine composes the header and puts it in front. So the transmit
- *   side streams beats 1..63 of a slot (a beat is 64 bytes), and the length it
+ *   side streams beats 1..15 of a slot (a beat is 64 bytes), and the length it
  *   reports is the slot less the header beat.
  *
  * HOW A BEAT SITS IN THE RAM
  *   Corundum's DMA RAM is RAM_SEG_COUNT segments side by side, one RAM row being
  *   one address in every segment. On the AU200 a segment is 512 bits, so a row
  *   is 1024 bits: two beats. The DMA engine writes an entry a whole row a cycle;
- *   beat b of slot s is in segment b % 2, at row s*32 + b/2. The transmit side
+ *   beat b of slot s is in segment b % 2, at row s*8 + b/2 (1 KiB). The transmit side
  *   reads it back one beat a cycle, from alternating segments - a beat is one
  *   segment, and no width conversion happens anywhere.
  *
@@ -48,22 +48,22 @@
  *   ones after it are fetched again, in order, into the same slots.
  *
  * THE TRANSMIT SIDE IS PIPELINED
- *   Commands for beats 1..63 of the head slot are issued to the RAM back to
+ *   Commands for beats 1..15 of the head slot are issued to the RAM back to
  *   back, each to its own segment, and the RAM's responses are the stream:
  *   o_buf_rd_valid is the response of the segment holding the next beat,
  *   i_buf_rd_ready is its ready. dma_psdpram keeps each segment's responses in
  *   order and holds them while ready is low, so taking beats from alternating
  *   segments keeps them in order, and the stream runs at one beat per cycle - 128 Gbit/s at 250 MHz,
- *   above the 100 Gbit/s the port can take - and a 4 KiB frame costs 64
- *   cycles, which is what ssr_dataplane's LAST_ARRIVAL_NS check assumes.
+ *   above the 100 Gbit/s the port can take - and a 1 KiB frame costs 16
+ *   cycles, well inside ssr_tx_engine's pace period.
  *
  *   The previous engine issued one command, waited for its response, handed
  *   it on and only then issued the next: four cycles a beat, a quarter of line
- *   rate. A fragment took ~1 us on the wire and only three fitted in a round.
+ *   rate. A 4 KiB fragment took ~1 us on the wire and only three fitted in a round.
  *
  *   Commands for the next slot start only after the current one's last beat
  *   has been handed out. The bubble that leaves (the RAM's pipeline depth) is
- *   inside ssr_tx_engine's pacing gap, which is 82 cycles.
+ *   inside ssr_tx_engine's pace period, 43 cycles start to start at N = 3.
  *
  * FLUSH
  *   i_flush drops every reserved slot and every committed one that has not
@@ -89,7 +89,7 @@ module ssr_proposal_buffer #
     parameter RAM_SEG_BE_WIDTH = RAM_SEG_DATA_WIDTH/8,
     parameter RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH-$clog2(RAM_SEG_COUNT*RAM_SEG_BE_WIDTH),
     parameter RAM_PIPELINE = 2,
-    parameter PROPOSAL_SLOT_BYTES = 2048,
+    parameter PROPOSAL_SLOT_BYTES = 1024,
     parameter PROPOSAL_SLOT_COUNT = 8,
     // derived; do not override
     parameter SLOT_PTR_WIDTH = PROPOSAL_SLOT_COUNT > 1 ? $clog2(PROPOSAL_SLOT_COUNT) : 1
@@ -148,8 +148,8 @@ module ssr_proposal_buffer #
 localparam integer SLOT_BYTE_ADDR_W = $clog2(PROPOSAL_SLOT_BYTES);
 localparam integer BEAT_BYTES       = RAM_SEG_BE_WIDTH;                      // a beat is a segment
 localparam integer ROW_BYTES        = RAM_SEG_COUNT * RAM_SEG_BE_WIDTH;      // a row is RAM_SEG_COUNT beats
-localparam integer SLOT_BEATS       = PROPOSAL_SLOT_BYTES / BEAT_BYTES;      // 64
-localparam integer SLOT_ROWS        = PROPOSAL_SLOT_BYTES / ROW_BYTES;       // 32 on the AU200
+localparam integer SLOT_BEATS       = PROPOSAL_SLOT_BYTES / BEAT_BYTES;      // 16
+localparam integer SLOT_ROWS        = PROPOSAL_SLOT_BYTES / ROW_BYTES;       // 8 on the AU200
 localparam integer BEAT_W           = $clog2(SLOT_BEATS);
 localparam integer RAM_SIZE         = PROPOSAL_SLOT_BYTES * PROPOSAL_SLOT_COUNT;
 localparam integer PW               = SLOT_PTR_WIDTH + 1;      // one extra bit: full vs empty

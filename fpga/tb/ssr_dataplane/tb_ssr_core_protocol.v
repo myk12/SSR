@@ -106,6 +106,7 @@ always #(CLK_PERIOD_NS/2.0) clk = ~clk;
 reg [47:0] time_seconds     = 48'd7;
 reg [31:0] time_nanoseconds = 32'd0;
 reg        time_valid       = 1'b1;
+reg [1:0]  tb_pipe_depth    = 2'd1;   // D for every core (docs/pipeline.md); the pipeline tests set it
 reg        time_step        = 1'b0;
 reg        time_advancing   = 1'b0;
 
@@ -244,7 +245,7 @@ always @(posedge clk) begin
     if (any_start) begin
         for (net_i = 0; net_i < NODE_COUNT; net_i = net_i + 1) begin
             pend_valid_arr[net_i] <= tx_start[net_i] && link_enable_mask[net_i];
-            pend_vec_arr[net_i]   <= vec_prev[net_i];
+            pend_vec_arr[net_i]   <= vec_ack(net_i);
             pend_round_arr[net_i] <= tx_round_id[net_i];
         end
         net_emit_idx <= 0;
@@ -276,10 +277,23 @@ wire [7:0]  rx_node_id  [0:NODE_COUNT-1];
 reg [7:0]  heard_model [0:NODE_COUNT-1];
 reg        sent_model  [0:NODE_COUNT-1];
 reg [63:0] vec_prev    [0:NODE_COUNT-1];
+// The pipeline (docs/pipeline.md): the vector goes out D rounds after its round,
+// so the model keeps the last three and sends the one D back.
+reg [63:0] vec_d2      [0:NODE_COUNT-1];
+reg [63:0] vec_d3      [0:NODE_COUNT-1];
 integer   pm_i;
 initial for (pm_i = 0; pm_i < NODE_COUNT; pm_i = pm_i + 1) begin
     heard_model[pm_i] = 8'd0; sent_model[pm_i] = 1'b0; vec_prev[pm_i] = 64'd0;
+    vec_d2[pm_i] = 64'd0; vec_d3[pm_i] = 64'd0;
 end
+// A wire per node, not a function: a continuous assignment re-evaluates a
+// function only when its arguments change, never when the arrays it reads do.
+wire [63:0] vec_ack_w [0:NODE_COUNT-1];
+function [63:0] vec_ack(input integer node);
+begin
+    vec_ack = vec_ack_w[node];
+end
+endfunction
 
 function [63:0] to_vec(input [7:0] heard, input integer self, input sent);
     integer k;
@@ -305,7 +319,9 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     assign rx_heard[node_index]   = net_valid_reg && (net_src_reg != node_index) && !dropped_here;
     // The ack rung: trusted only if the sender's vector is ours.
     assign rx_valid[node_index]   = injected_here
-                                  || (rx_heard[node_index] && (net_vec_reg == vec_prev[node_index]));
+                                  || (rx_heard[node_index] && (net_vec_reg == vec_ack_w[node_index]));
+    assign vec_ack_w[node_index] = (tb_pipe_depth == 2'd3) ? vec_d3[node_index]
+                                 : (tb_pipe_depth == 2'd2) ? vec_d2[node_index] : vec_prev[node_index];
     assign rx_node_id[node_index] = injected_here ? inject_src   : net_src_reg;
 
     // Where in the round we are, for the "decided at the deadline" check.
@@ -320,7 +336,11 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
             heard_model[node_index] <= 8'd0;
             sent_model[node_index]  <= 1'b0;
             vec_prev[node_index]    <= 64'd0;
+            vec_d2[node_index]      <= 64'd0;
+            vec_d3[node_index]      <= 64'd0;
         end else if (round_start[node_index]) begin
+            vec_d3[node_index]      <= vec_d2[node_index];
+            vec_d2[node_index]      <= vec_prev[node_index];
             vec_prev[node_index]    <= to_vec(heard_model[node_index], node_index, sent_model[node_index]);
             heard_model[node_index] <= 8'd0;
             sent_model[node_index]  <= 1'b0;
@@ -420,7 +440,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_cfg_node_id(cfg_node_id_w), .i_cfg_node_count(cfg_node_count_w), .i_cfg_quorum(cfg_quorum_w),
         .i_cfg_round_ns(cfg_round_ns_w), .i_cfg_rounds_per_sec(cfg_rps_w),
         .i_cfg_tx_start_ns(cfg_tx_start_w), .i_cfg_ctrl_deadline_ns(cfg_deadline_w),
-        .i_cfg_pay_cutoff_ns(cfg_cutoff_w),
+        .i_cfg_pay_cutoff_ns(cfg_cutoff_w), .i_cfg_pay_pre_end_ns(32'd0), .i_cfg_round_offset(64'd0), .i_cfg_pipe_depth(tb_pipe_depth),
 
         .i_ptp_tod_sec(time_seconds), .i_ptp_tod_ns(time_nanoseconds),
         .i_ptp_time_valid(time_valid), .i_ptp_step(time_step),
@@ -590,8 +610,8 @@ always @(posedge clk) begin
             // exactly the round before activation (never judged) plus the activation round, so it is
             // checked rather than merely tolerated.
             if (commit_seen[obs_i] && tx_run_id[obs_i] != last_commit_run_id[obs_i])
-                check(commit_round[obs_i] == last_commit_round[obs_i] + 64'd2,
-                      $sformatf("node %0d: first commit of a new run is round %0d after %0d; expected +2 (the round before activation is never judged, then the activation round itself)",
+                check(commit_round[obs_i] == last_commit_round[obs_i] + {62'd0, tb_pipe_depth} + 64'd1,
+                      $sformatf("node %0d: first commit of a new run is round %0d after %0d; expected +D+1 (the D rounds before activation are never judged, then the activation round itself)",
                                 obs_i, commit_round[obs_i], last_commit_round[obs_i]));
             else if (commit_seen[obs_i])
                 check(commit_round[obs_i] == last_commit_round[obs_i] + 64'd1,
@@ -601,8 +621,8 @@ always @(posedge clk) begin
             // round R gathers fragments, round R+1's control period gathers
             // the witnesses that judge them, and R is decided at that deadline -
             // inside R+1, never at the boundary into R+2.
-            check(commit_round[obs_i] + 64'd1 == round_id[obs_i],
-                  $sformatf("node %0d committed round %0d while in round %0d (lag != 1)",
+            check(commit_round[obs_i] + {62'd0, tb_pipe_depth} == round_id[obs_i],
+                  $sformatf("node %0d committed round %0d while in round %0d (lag != D)",
                             obs_i, commit_round[obs_i], round_id[obs_i]));
             check(round_offset_ns[obs_i] >= CTRL_PERIOD_NS && round_offset_ns[obs_i] < CTRL_PERIOD_NS + 100,
                   $sformatf("node %0d committed at %0d ns into the round; expected just past the control deadline (%0d)",
@@ -666,14 +686,14 @@ always @(posedge clk) begin
             log_idx = commit_round[mon_i] % COMMIT_LOG_DEPTH;
             if (commit_log_valid[log_idx] &&
                 commit_log_round[log_idx] == commit_round[mon_i]) begin
-                check(commit_log_vec[log_idx] == vec_prev[mon_i],
+                check(commit_log_vec[log_idx] == vec_ack(mon_i),
                       $sformatf("AGREEMENT: round %0d committed as %016h by an earlier node, %016h by node %0d",
                                 commit_round[mon_i], commit_log_vec[log_idx],
-                                vec_prev[mon_i], mon_i));
+                                vec_ack(mon_i), mon_i));
             end else begin
                 commit_log_valid[log_idx] = 1'b1;
                 commit_log_round[log_idx] = commit_round[mon_i];
-                commit_log_vec[log_idx]   = vec_prev[mon_i];
+                commit_log_vec[log_idx]   = vec_ack(mon_i);
             end
         end
     end
@@ -696,6 +716,8 @@ end
 // main
 // -------------------------------------------------------------------------
 integer n;
+integer pipe_d;
+reg [63:0] drop_round;
 integer commits_before [0:NODE_COUNT-1];
 integer tx_start_count [0:NODE_COUNT-1];
 initial for (tsc_i = 0; tsc_i < NODE_COUNT; tsc_i = tsc_i + 1) ev_count[tsc_i] = 0;
@@ -1313,6 +1335,59 @@ initial begin
     end
     csr_write(REG_WATCHDOG, 32'd0);
     kick_mask = {NODE_COUNT{1'b1}};
+
+    // ====== Test 16: the pipeline, D = 2 and D = 3 ============================
+    // Round R is decided at R+D's control deadline (docs/pipeline.md). The
+    // commit monitor checks the lag (D) and the gap at a new run (D+1) on every
+    // commit; here a run at each depth must commit every round, and a one-way
+    // loss in round X must halt its victim on round X - at X+D, not earlier,
+    // and with X in the halt record - while the others drop it and go on.
+    for (pipe_d = 2; pipe_d <= 3; pipe_d = pipe_d + 1) begin
+        $display("[%0t] Test 16: the pipeline at D = %0d", $realtime, pipe_d);
+        link_enable_mask = {NODE_COUNT{1'b1}};
+        csr_write(REG_CONTROL, 32'h0000_0004);       // reboot
+        repeat (8) @(posedge clk);
+        tb_pipe_depth = pipe_d[1:0];
+        bring_up(32'h0000_00E0 + pipe_d);
+        wait_rounds(pipe_d);                         // the priming rounds
+        for (n = 0; n < NODE_COUNT; n = n + 1) commits_before[n] = commit_count[n];
+        wait_rounds(10);
+        for (n = 0; n < NODE_COUNT; n = n + 1) begin
+            check(!halt[n], $sformatf("Test 16 D=%0d: node %0d halted in a healthy run", pipe_d, n));
+            check(commit_count[n] - commits_before[n] >= 9,
+                  $sformatf("Test 16 D=%0d: node %0d made %0d commits in 10 rounds", pipe_d, n, commit_count[n] - commits_before[n]));
+        end
+        @(posedge round_start[0]); #0.1;
+        drop_round = round_id[0];
+        asym_drop_src   = DROP_SRC[7:0];
+        asym_drop_dst   = DROP_VICTIM[7:0];
+        asym_drop_round = drop_round;
+        wait_rounds(1);
+        asym_drop_round = {64{1'b1}};
+        // decided at drop_round + D: not before
+        while (round_id[0] < drop_round + pipe_d) @(posedge clk);
+        check(!halt[DROP_VICTIM], $sformatf("Test 16 D=%0d: the victim must not halt before round X+D", pipe_d));
+        wait_rounds(2);
+        check(halt[DROP_VICTIM], $sformatf("Test 16 D=%0d: the victim must halt at X+D", pipe_d));
+        csr_read_node(REG_HALT_ROUND_LOW, DROP_VICTIM);
+        check(csr_read_value == drop_round[31:0],
+              $sformatf("Test 16 D=%0d: HALT_ROUND %0d, expected the round of the loss %0d", pipe_d, csr_read_value, drop_round[31:0]));
+        for (n = 0; n < NODE_COUNT; n = n + 1)
+            if (n != DROP_VICTIM) begin
+                check(!halt[n], $sformatf("Test 16 D=%0d: node %0d must survive", pipe_d, n));
+                check(node_sound_set[n] == AFTER_DROP,
+                      $sformatf("Test 16 D=%0d: node %0d sound set %02h, expected %02h", pipe_d, n, node_sound_set[n], AFTER_DROP));
+            end
+        for (n = 0; n < NODE_COUNT; n = n + 1) commits_before[n] = commit_count[n];
+        wait_rounds(5);
+        for (n = 0; n < NODE_COUNT; n = n + 1)
+            if (n != DROP_VICTIM)
+                check(commit_count[n] - commits_before[n] >= 4,
+                      $sformatf("Test 16 D=%0d: node %0d stopped committing", pipe_d, n));
+    end
+    csr_write(REG_CONTROL, 32'h0000_0004);
+    repeat (8) @(posedge clk);
+    tb_pipe_depth = 2'd1;
 
     // ---------------------------- summary --------------------------------
     $display("--------------------------------------------------");

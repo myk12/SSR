@@ -28,19 +28,19 @@
  *     host_addr(R, k, f) = ring_base
  *                        + (R mod D_HOST) * SLOT      SLOT   = N * REGION
  *                        + k              * REGION    REGION = 1 << REGION_SHIFT
- *                        + f              * 2048      the fragment's page
+ *                        + f              * 1024      the fragment's page
  *
  *   Folded:
  *
  *     region_index = (R mod D_HOST) * N + k
- *     host_addr    = ring_base + (region_index << REGION_SHIFT) + (f << 11)
+ *     host_addr    = ring_base + (region_index << REGION_SHIFT) + (f << 10)
  *
  *   D_HOST and REGION_SHIFT are run-time values (CFG_PAY_GEOMETRY, set by ssrd
  *   for the round length: docs/rev104.md section 2), so the ring keeps the
  *   same memory and the same span in time at every round length. R mod
  *   D_HOST is a mask on the round's low bits, because D_HOST is a power of
  *   two. * N is a multiply by a small integer. The region shift is one of
- *   eight (one page to SSR_MAX_FRAGS pages): an 8-way mux. f << 11 is wiring.
+ *   eight (one page to SSR_MAX_FRAGS pages): an 8-way mux. f << 10 is wiring.
  *   Everything is on the head interface the cycle it is popped, so there is
  *   no state between the pop and the descriptor.
  *
@@ -78,8 +78,8 @@ module ssr_payload_dma_writer #
 
     // log2 of a page (a frame), and the largest region and ring depth the
     // run-time geometry may name: they size the address arithmetic.
-    parameter integer P_PAGE_SHIFT          = 11,
-    parameter integer P_REGION_SHIFT_MAX    = 18,
+    parameter integer P_PAGE_SHIFT          = 10,
+    parameter integer P_REGION_SHIFT_MAX    = 17,
     parameter integer P_HOST_DEPTH_LOG2_MAX = 12,
 
     // Tags: how many descriptors may be outstanding, and where they sit in the

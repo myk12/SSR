@@ -9,24 +9,34 @@
  * is no state machine here: the core's own state (disabled / armed /
  * activation pending / running / halted) is the state.
  *
- *   Prepare(run_id, membership)  promise run_id; DISABLE, REBOOT, ENABLE so
- *                                that CUR_ROUND is live for ssrctl to
- *                                pick a start round; keep the config
- *   Start(run_id, effective_round, decisions)
- *                                only for the run promised last: keep the
- *                                decisions, ACTIVATE, wait until the run is in
- *   Stop()                       DISABLE
- *   GetStatus()                  identity + SSR_IOC_GET_STATUS + ptp4l's view
+ *   Prepare(run_id, membership, live, [round_offset])
+ *                                promise run_id (refused unless above every id
+ *                                seen; on disk before the reply); live: stay
+ *                                in; else DISABLE, [CONFIGURE O], REBOOT,
+ *                                ENABLE so that CUR_ROUND is live for whoever
+ *                                picks E
+ *   Start(run_id, E, decisions, through, fresh)
+ *                                only for the run promised last, not on a
+ *                                halted core, a pending activation or the run
+ *                                already running; fresh = a new log; decisions
+ *                                to disk, ACTIVATE, wait until the run is in
+ *   Stop()                       DISABLE (a leave at the next boundary)
+ *   GetStatus()                  identity + SSR_IOC_GET_STATUS + the record
+ *                                stream + ptp4l's view
+ *   FetchRounds(from, to)        committed records and pages still in our rings
+ *   SetAuto(on) / Hold(on)       the coordinator on / off; keep this node out
  *
  * WHO WE ARE, AND THE ROUND (ssr.cfg). The dataplane is one bitstream for
- * the whole cluster: node id, node count, quorum, source MAC, round length
- * and the three instants of a round are registers (ssr_csr 0x040), and ssrd
- * writes them at start-up. It finds its own [nodeN] section by hostname,
- * derives the instants from [cluster] (round_ns, prop_ns, guard_ns,
- * frags_per_round) and the bitstream's BUILD constants - the arithmetic that
- * used to be localparams in ssr_dataplane.v - checks that a round's paced
- * payload fits, and hands the numbers to the driver (SSR_IOC_CONFIGURE).
- * The FPGA derives nothing.
+ * the whole cluster: node id, node count, quorum, source MAC, round length,
+ * the round's instants (control frame x, deadline, pre-window end, cutoff),
+ * pacing, pipeline depth, ring geometry and the round offset are registers
+ * (ssr_csr 0x040-0x084), and ssrd writes them at start-up. It finds its own
+ * [nodeN] section by hostname, derives them from [cluster] (round_ns,
+ * prop_ns, ctrl_prop_ns, guard_ns, frags_per_round, pipe_depth,
+ * ctrl_offset_ns) and the bitstream's BUILD / LIMITS constants - the
+ * arithmetic that used to be localparams in ssr_dataplane.v - checks that a
+ * round's paced payload fits, and hands the numbers to the driver
+ * (SSR_IOC_CONFIGURE). The FPGA derives nothing.
  *
  * THE TWO PORTS (ssr.cfg). Port 0, ssr_iface, carries the SSR protocol and
  * nothing else; port 1, ctl_iface, carries everything else - PTP, this
@@ -36,13 +46,15 @@
  * only to bring ssr_iface up (the MAC has to run for the core's frames).
  *
  * THE CLOCK. The whole replica runs on the NIC's PHC: the core reads it for
- * the round ids, and the host's CLOCK_REALTIME is locked to it so that an
- * application reads the same time through the vDSO instead of a PCIe round
- * trip per timestamp. Both ports share that one PHC, so PTP on ctl_iface
- * disciplines the clock the core stamps rounds with on ssr_iface. ssrd owns
- * the two linuxptp daemons, as children that die with it:
+ * the round ids. Both ports share that one PHC, so PTP on ctl_iface
+ * disciplines the clock the core stamps rounds with on ssr_iface. ssrd starts
+ * ptp4l detached, with its own log in state_dir: it outlives ssrd and the next
+ * ssrd reuses it (start_ptp). phc2sys, a child that dies with us, runs only
+ * with [cluster] phc2sys = 1:
  *
- *   ptp4l -i ctl_iface -H -2 [-s]              hardware timestamps, L2; -s
+ *   ptp4l -i ctl_iface -H -2 --logSyncInterval=N --step_threshold=500ns
+ *         --tx_timestamp_timeout=50 --fault_reset_interval=ASAP [-s]
+ *                                              hardware timestamps, L2; -s
  *                                              unless this node is the
  *                                              cluster's grandmaster
  *   phc2sys -s ctl_iface -c CLOCK_REALTIME -w  only with [cluster] phc2sys = 1
@@ -55,9 +67,11 @@
  * ssr-bench keeps its own CLOCK_MONOTONIC_RAW -> PHC mapping.
  *
  * (mqnic sets the PHC from the system time at probe, so the grandmaster's
- * free-running PHC is already wall-clock time.) GetStatus asks ptp4l (pmc
- * over its management socket) and passes the answer up; whether the cluster
- * is synced enough to start is ssrctl's call.
+ * free-running PHC is roughly wall-clock time; run ids need only that it
+ * moves forward.) A thread asks ptp4l (pmc over its management socket);
+ * GetStatus passes the last answer up with ptp_stable (port locked, within
+ * ptp_max_offset_ns for 3 samples), which the coordinator uses; ssrctl and
+ * ssrtb gate a manual start on it.
  *
  * The data path is not ssrd's business: an application (ssr-bench, or
  * whatever replaces it) opens the same device and uses write()/read() or
@@ -110,7 +124,7 @@ extern "C" {
 
 namespace {
 
-/* A child that dies with us (PDEATHSIG) unless detached, output on our terminal. */
+/* A child that dies with us (PDEATHSIG) unless detached, output on our stdout. */
 pid_t spawn(std::vector<const char *> argv, const char *log = nullptr)
 {
     pid_t pid = fork();
@@ -137,7 +151,6 @@ pid_t spawn(std::vector<const char *> argv, const char *log = nullptr)
     return pid;
 }
 
-/* ptp4l and phc2sys on the control port; see the header. */
 /* Is a ptp4l running on iface already (one an earlier ssrd started)? */
 static bool ptp4l_running(const char *iface)
 {
@@ -169,22 +182,35 @@ static bool ptp4l_running(const char *iface)
     return found;
 }
 
-bool start_ptp(const char *iface, bool gm, bool phc2sys, const std::string &log)
+/* ptp4l and phc2sys on the control port; see the header. */
+bool start_ptp(const char *iface, bool gm, bool phc2sys, const std::string &log, int log_sync)
 {
     bool kept = false;
     /* ptp4l outlives ssrd (detached, reused by the next one): an ssrd that
      * dies and comes back finds its clock still locked, instead of waiting
      * seconds for a new ptp4l to converge (F1w, 2026-10-08); ssrtb stop stops
-     * it. 16 Syncs a second (the slaves follow the master's rate) for fresh
-     * samples after a fault, and a step for an offset over 500 ns: a PHC
+     * it. A fast Sync rate (ptp_log_sync_interval, below) for fresh samples
+     * after a fault, and a step for an offset over 500 ns: a PHC
      * stepped away (F5) comes back at the next Sync instead of slewing for
-     * seconds - a running node's offset is +-20 ns, far below it. */
+     * seconds - a running node's offset is +-20 ns, far below it.
+     * tx_timestamp_timeout 50 ms and fault_reset_interval ASAP: with the
+     * defaults (1 ms, 2^4 s) the grandmaster missed one TX timestamp while its
+     * host sent the incast (E11, 2026-10-19 00:49), went FAULTY for 16 s and
+     * MASTER again 6 s later; the slaves free-ran for 22 s, drifted ~0.3 us
+     * apart and the cluster could not hold a run for 9 s. */
     if (ptp4l_running(iface)) {
         printf("ptp4l: already running on %s, kept\n", iface);
         kept = true;
     } else {
+        /* [cluster] ptp_log_sync_interval: log2 seconds between Syncs, -7 (128 a
+         * second) unless set; the slaves follow the grandmaster's rate. 128 against
+         * 16 (2026-10-19, 5 NICs, 10 min each): sd 7.2 -> 6.9 ns, samples over
+         * 50 ns 78 -> 6.5 per million; 256 a second gained nothing more. */
+        static std::string sync_arg;
+        sync_arg = "--logSyncInterval=" + std::to_string(log_sync);
         std::vector<const char *> ptp4l = {"ptp4l", "-i", iface, "-H", "-2", "-m", "-q",
-                                           "--logSyncInterval=-4", "--step_threshold=0.0000005"};
+                                           sync_arg.c_str(), "--step_threshold=0.0000005",
+                                           "--tx_timestamp_timeout=50", "--fault_reset_interval=ASAP"};
         if (!gm)
             ptp4l.push_back("-s");
         spawn(ptp4l, log.c_str());
@@ -199,14 +225,16 @@ grpc::Status errno_status(const char *what, int err)
     return grpc::Status(grpc::StatusCode::INTERNAL, std::string(what) + ": " + std::strerror(-err));
 }
 
-/* ptp4l's TIME_STATUS_NP, through pmc. Once per GetStatus, nowhere near a
- * fast path, so a popen is the whole implementation. On the grandmaster
- * gmPresent is false and gmIdentity is its own clock; on a slave that lost
- * its master gmIdentity falls back to its own clock too, which is why ssrctl
- * only asks "does everyone name the same gmIdentity". */
+/* ptp4l's TIME_STATUS_NP and PORT_DATA_SET, through pmc, from the readiness
+ * thread (start_threads), never inline in an RPC: a popen is the whole
+ * implementation. On the grandmaster gmPresent is false and gmIdentity is its
+ * own clock; on a slave that lost its master gmIdentity falls back to its own
+ * clock too, so "locked" needs the port state (SLAVE with gmPresent, or
+ * MASTER). */
 struct Ptp {
     bool ok = false;
     bool gm_present = false;
+    std::string port_state;     /* PORT_DATA_SET portState: MASTER, SLAVE, LISTENING, FAULTY, ... */
     long long offset_ns = 0;
     std::string gm;
 };
@@ -214,7 +242,7 @@ struct Ptp {
 Ptp ptp_query(const std::string &uds)
 {
     Ptp p;
-    std::string cmd = "pmc -u -b 0 -s " + uds + " 'GET TIME_STATUS_NP' 2>/dev/null";
+    std::string cmd = "pmc -u -b 0 -s " + uds + " 'GET TIME_STATUS_NP' 'GET PORT_DATA_SET' 2>/dev/null";
     FILE *f = popen(cmd.c_str(), "r");
     char line[256], word[64];
     long long v;
@@ -229,6 +257,8 @@ Ptp ptp_query(const std::string &uds)
             p.gm_present = !strcmp(word, "true");
         } else if (sscanf(line, " gmIdentity %63s", word) == 1) {
             p.gm = word;
+        } else if (sscanf(line, " portState %63s", word) == 1) {
+            p.port_state = word;
         }
     }
     pclose(f);
@@ -237,17 +267,18 @@ Ptp ptp_query(const std::string &uds)
 
 /* THE ROUND, DERIVED. The inputs are the physical facts in ssr.cfg and the
  * bitstream's own constants (ssr_info); the outputs are the instants the
- * core and the tx engine compare against. docs/round_structure.md section 3
- * and docs/count_ack.md section 5 are the argument; this is the arithmetic:
+ * core and the tx engine compare against. docs/round_structure.md 3,
+ * docs/count_ack.md 5, docs/rev104.md 3 (pacing) and docs/pipeline.md 2 (D,
+ * x) are the argument; bench/scripts/derive.py mirrors this arithmetic:
  *
- *   frame_ns     one fragment on the wire: a page (2048 B since rev104, 4096
- *                before) plus FCS, preamble and inter-frame gap, 2072 B
- *                (165.76 ns at 100G)
+ *   frame_ns     one fragment on the wire: a page (1024 B since rev106, 2048 in
+ *                rev104-105, 4096 before) plus FCS, preamble and inter-frame
+ *                gap, 1048 B (83.84 ns at 100G)
  *   ctrl_ns      one 64 B control frame (6)
- *   tx_start     settle. Our control frame carries the counts of the previous
- *                round, which are final once the last fragment has landed and
- *                the tracker has settled - and the cutoff already guarantees
- *                every fragment lands before the boundary, skew included. Two
+ *   tx_start     x (ctrl_offset_ns, below; default the settle). Our control
+ *                frame carries round cur - D's counts, final once its last
+ *                fragment has landed and the tracker has settled - and the
+ *                cutoff guarantees that, skew included. Two
  *                terms used to sit here and both are gone: a dead zone of a
  *                whole prop (round_structure.md 2's reasoning from before the
  *                cutoff existed, when payload ran to the boundary; count_ack.md
@@ -255,23 +286,26 @@ Ptp ptp_query(const std::string &uds)
  *                one-hop delay per round) and a guard, meant to keep a fast
  *                peer's control frame from reaching us before our own boundary.
  *                That needs the frame to cross the fabric in less than the
- *                clock skew; measured, the hop is 2.5 us against a skew of tens
- *                of ns, so the fabric absorbs the skew on its own and the guard
- *                belongs where it is still needed: in the deadline (2026-10-03,
- *                the author's observation). Checked below as prop > 2 guard.
+ *                clock skew; measured, a control hop is ~1.6 us against a skew
+ *                of tens of ns, so the fabric absorbs the skew on its own and
+ *                the guard belongs where it is still needed: in the deadline
+ *                (2026-10-03, the author's observation). Checked below as
+ *                ctrl_prop > 2 guard (and prop > 2 guard).
  *   deadline     a peer's control frame left at its tx_start on a clock up to
  *                guard behind ours, arrived ctrl_prop later, N-1 of them
  *                serialised, and the ladder's settle. ctrl_prop is the CONTROL
  *                frame's one-hop delay, apart from prop: at tx_start the egress
  *                queues are empty (the cutoff saw to that), so a 64 B control
- *                frame crosses in ~1.6 us, while a 4 KiB fragment took ~2.5 us
- *                and may wait behind another peer's fragment at the receiver's
- *                egress (2026-10-05). Defaults to prop.
+ *                frame crosses in ~1.6 us, while a 1 KiB fragment takes ~1.9-2.0
+ *                us and may wait behind another peer's fragment at the
+ *                receiver's egress (2026-10-05, 4 KiB: 1.6 against 2.5 us).
+ *                Defaults to prop.
  *   prop         the FRAGMENT's one-hop delay UNDER LOAD, egress queueing
- *                included: measured max 3.2 us at 20 % load against 2.88 at
- *                4000 req/s; a prop set from the unloaded figure let a fragment
- *                started just before the cutoff land after a peer's boundary,
- *                that peer's count fell one short and it halted (2026-10-05)
+ *                included: the loaded maximum plus a margin (1 KiB: max 2.03
+ *                us at N = 3, one frame more per extra peer: prop 2150 + (N-3)
+ *                x 84). Set from an unloaded figure, a fragment started just
+ *                before the cutoff landed after a peer's boundary, that peer's
+ *                count fell one short and it halted (2026-10-05, 4 KiB)
  *   pay_gap      after our control frame, before payload: 2*guard + ctrl_ns,
  *                so our payload cannot queue ahead of a late peer's control
  *                frame at a switch egress
@@ -288,7 +322,29 @@ Ptp ptp_query(const std::string &uds)
  *                MAC stalls the period between starts only grows, which is safe
  *   geometry     region_shift, pay_depth_log2, prop_depth_log2: below
  *   cutoff       the last start whose fragment is counted at every peer
- *                before that peer's boundary
+ *                before that peer's boundary into R+D
+ *   pipe_depth   D (docs/pipeline.md): round R's fragments may arrive until the
+ *                boundary into R+D, its ack goes out in R+D's control frame and
+ *                R is decided at R+D's deadline. 1 is the round without a
+ *                pipeline. The cutoff is the earliest of the arrival bound (D x
+ *                round + (x - settle) - frame - prop - guard - settle), our own
+ *                wire before the next round (round - frame) and the next
+ *                round's control band (round + x - (prop - ctrl_prop), see the
+ *                code), so no control frame waits behind one of our fragments.
+ *                The control frame is not pipelined: it arrives and is judged
+ *                inside its own round
+ *
+ *   ctrl_offset_ns  x, where in the round our control frame leaves (rev107, docs/pipeline.md
+ *                "The control-frame offset x"; default the settle = the round's start).
+ *                Round cur - D's counts freeze at x - settle, so the arrival bound
+ *                above becomes D x round + (x - settle) - frame - prop - guard -
+ *                settle, the deadline moves with x, and the round's payload may
+ *                also go out BEFORE the control frame: the pre-window [16,
+ *                pre_end), pre_end = x - (prop - ctrl_prop) (no fragment of ours
+ *                meets the round's control frames at a receiver's egress) and at
+ *                least a frame before x (none still on our wire then). With x at
+ *                the settle every formula is the one before. The build without a
+ *                pipeline takes only the round in progress, so there x stays there.
  *
  * and the checks that used to be $error()s at elaboration. */
 ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, uint32_t node_count)
@@ -296,7 +352,9 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     const long long round = cfg.num("cluster", "round_ns"), prop = cfg.num("cluster", "prop_ns"),
                     guard = cfg.num("cluster", "guard_ns"), frags = cfg.num("cluster", "frags_per_round");
     const long long ctrl_prop = cfg.s.at("cluster").count("ctrl_prop_ns") ? cfg.num("cluster", "ctrl_prop_ns") : prop;
+    const long long depth = cfg.s.at("cluster").count("pipe_depth") ? cfg.num("cluster", "pipe_depth") : 1;
     const long long settle = info.settle_ns, clk = info.clk_mhz, rate = info.line_rate_gbps;
+    const long long x = cfg.s.at("cluster").count("ctrl_offset_ns") ? cfg.num("cluster", "ctrl_offset_ns") : settle;
     const long long wire_bits = ((long long)info.page_bytes + 4 + 8 + 12) * 8, ctrl_bits = 64 * 8;   /* + FCS, preamble, IFG */
     const long long frame_ns = (wire_bits + rate - 1) / rate, ctrl_ns = (ctrl_bits + rate - 1) / rate;
     const double PACE_MARGIN = 0.02;   /* the senders' combined rate at 98 % of the port: its queue drains */
@@ -311,14 +369,34 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     memcpy(c.src_mac, mac, 6);
     c.round_ns = round;
     c.rounds_per_sec = 1000000000LL / round;
-    c.tx_start_ns = settle;
+    c.tx_start_ns = x;
     c.ctrl_deadline_ns = c.tx_start_ns + guard + ctrl_prop + (node_count - 1) * ctrl_ns + settle;
     c.pay_gap = cycles(2 * guard + ctrl_ns);
     /* The rate cap is a period, start to start (rev104; until then a gap after
      * the last beat, and this subtracted the bus time): N-1 senders share a
-     * receiver's port at 98 % of it. 85 cycles at N = 3, 2 KiB. */
+     * receiver's port at 98 % of it. 43 cycles (172 ns) at N = 3, 1 KiB. */
     c.pace_period = (uint32_t)ceil((double)wire_bits * (node_count - 1) / rate * clk / 1000.0 * (1.0 + PACE_MARGIN));
-    c.pay_cutoff_ns = round - frame_ns - prop - guard - settle;
+    /* With a pipeline the last fragments of a round are in flight when the next
+     * round's control frames are: a fragment started at s passes a receiver's switch
+     * egress at about s + prop, the next round's control frames at round + tx_start
+     * + ctrl_prop, and a control frame queued behind a fragment misses its deadline
+     * (2 us, D = 3, cutoff 1916: 15-25 k late control frames a node in 10 s and a
+     * halt every ~75 ms; the same D with the cutoff at 1684: none, 2026-10-12). So
+     * the cutoff stays (prop - ctrl_prop) before the next round's control frame.
+     * With D = 1 and x at the settle the arrival bound is the smallest of the three. */
+    c.pay_cutoff_ns = std::min({depth * round + (x - settle) - frame_ns - prop - guard - settle, round - frame_ns,
+                                round + x - (prop - ctrl_prop)});
+    /* The pre-window, with the control frame mid-round (above). Its first
+     * fragment can start ~24 ns in (the window opens at 16, registered); one
+     * that would not fit a whole pace period is not worth a window. */
+    const long long PRE_FIRST_NS = 24;
+    long long pre_end = 0;
+    if (x > settle) {
+        pre_end = std::min(x - (prop - ctrl_prop), x - frame_ns - 16);
+        if (pre_end < PRE_FIRST_NS + (long long)c.pace_period * 1000 / clk) pre_end = 0;
+    }
+    c.pay_pre_end_ns = pre_end;
+    c.pipe_depth = depth;
     c.frags_per_round = frags;
     c.probe = cfg.s.at("cluster").count("probe") ? (uint32_t)cfg.num("cluster", "probe") : 1;
 
@@ -341,8 +419,14 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     const long long TOD_WANDER_NS = 20;  /* the core's ToD against the PHC */
     const long long first_start = c.tx_start_ns + 2 * 1000 / clk + (c.pay_gap + 1) * 1000 / clk;
     const long long period_ns = (long long)c.pace_period * 1000 / clk;     /* start to start, nominal */
+    /* the pre-window's share (rev107): starts at PRE_FIRST_NS, one a period
+     * (slow core clock), the last before pre_end; the rest goes after the
+     * control frame and is checked against the cutoff below */
+    const long long n_pre = pre_end ? std::max(0LL, (long long)floor((pre_end - PRE_FIRST_NS - TOD_WANDER_NS) /
+                                                                   (period_ns * (1.0 + SSC))) + 1) : 0;
+    const long long post = std::max(1LL, frags - n_pre);
     const long long last_start = c.tx_start_ns + 2 * 1000 / clk +
-        (long long)ceil((c.pay_gap + 1 + (frags - 1) * (double)c.pace_period) * 1000.0 / clk * (1.0 + SSC)) + TOD_WANDER_NS;
+        (long long)ceil((c.pay_gap + 1 + (post - 1) * (double)c.pace_period) * 1000.0 / clk * (1.0 + SSC)) + TOD_WANDER_NS;
     if (node_count < 2 || node_count > 8) fail("node count must be 2..8 (the ack vector is 8 bytes)");
     if (node_id >= node_count) fail("node id past the node count");
     if (c.quorum < 1 || c.quorum > node_count) fail("quorum must be 1..N");
@@ -353,6 +437,14 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     if (c.ctrl_deadline_ns + info.eval_settle_cycles * 1000 / clk + 100 >= round)
         fail("the control deadline plus the evaluation settle leaves no payload period");
     if (c.pay_cutoff_ns <= c.tx_start_ns) fail("the payload cutoff is before the control frame: round_ns is too short");
+    if (x < settle || x >= round)
+        fail("ctrl_offset_ns must be in [the settle (" + std::to_string(settle) + "), round_ns)");
+    if (x > settle && info.pipe_depth_max == 1)
+        fail("ctrl_offset_ns past the settle needs a pipelined bitstream (fpga make PIPE=1): this one takes "
+             "only the round in progress, so a fragment landing in the next round before x is dropped");
+    if (depth < 1 || depth > (long long)info.pipe_depth_max)
+        fail("pipe_depth must be 1.." + std::to_string(info.pipe_depth_max) +
+             (info.pipe_depth_max == 1 ? " (this bitstream was built without the pipeline: fpga make PIPE=1)" : ""));
     if (frags < 1 || frags > (long long)info.region_pages)
         fail("frags_per_round must be 1.." + std::to_string(info.region_pages) + " (the largest region's pages)");
 
@@ -360,8 +452,9 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
      * round's fragments of one node, in a power of two of pages; the payload
      * ring as many rounds as the driver's ring (allocated once, pay_ring_mib)
      * holds, so every round length keeps the same memory and the longest span
-     * it can: 8 ms at 4 us, 4 ms at 8 us, 2 ms at 16 and 32 us with 48 MiB. The
-     * proposal ring holds two rounds' fragments plus what the NIC holds. */
+     * it can (N = 3, 48 MiB, 1 KiB pages: 4 ms at 4 us / 9 frags, 2 ms at 2 us
+     * / 9, 8 us / 44 and 16 us / 79). The proposal ring holds two rounds'
+     * fragments plus what the NIC holds, at least 2^6. */
     {
         uint32_t page_shift = 0, pages = 1;
         while ((1u << page_shift) < info.page_bytes) page_shift++;
@@ -388,35 +481,37 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
                 fail("prop_ring_log2 must be 1.." + std::to_string(info.prop_depth_log2_max));
         }
     }
-    if ((node_count - 1) * frags > (long long)info.stage_slots)
-        fail("(N-1) x frags_per_round exceeds the " + std::to_string(info.stage_slots) + " staging slots");
-    if (last_start > c.pay_cutoff_ns)
-        fail("a round's paced payload does not fit: the last of " + std::to_string(frags) + " fragments would start at " +
+    /* a round's fragments are still arriving through D rounds, and x - settle into one more */
+    const long long rounds_open = depth + (x > settle ? 1 : 0);
+    if ((node_count - 1) * frags * rounds_open > (long long)info.stage_slots)
+        fail("(N-1) x frags_per_round x the rounds still arriving exceeds the " + std::to_string(info.stage_slots) + " staging slots");
+    if (frags > n_pre && last_start > c.pay_cutoff_ns)
+        fail("a round's paced payload does not fit: the last of " + std::to_string(post) + " fragments after the control frame (" +
+             std::to_string(n_pre) + " before it) would start at " +
              std::to_string(last_start) + " ns, past the cutoff at " + std::to_string(c.pay_cutoff_ns) +
              " ns; fewer frags_per_round or a longer round_ns");
-    printf("round: %u ns, N %u, quorum %u; ctrl frame at %u, deadline %u, payload [%lld, %u], %u frags, "
+    printf("round: %u ns, pipeline depth %u, N %u, quorum %u; ctrl frame at %u, deadline %u, payload [24, %u) + [%lld, %u], %u frags, "
            "pace %u cycles (a fragment every %lld ns), skew gap %u cycles (prop %lld, ctrl_prop %lld, guard %lld, settle %lld, frame %lld ns), probe %s; "
            "payload ring 2^%u-byte regions x 2^%u rounds (%.1f ms), proposal ring 2^%u\n",
-           c.round_ns, node_count, c.quorum, c.tx_start_ns, c.ctrl_deadline_ns,
-           first_start, c.pay_cutoff_ns, c.frags_per_round, c.pace_period, period_ns, c.pay_gap,
+           c.round_ns, c.pipe_depth, node_count, c.quorum, c.tx_start_ns, c.ctrl_deadline_ns,
+           c.pay_pre_end_ns, first_start, c.pay_cutoff_ns, c.frags_per_round, c.pace_period, period_ns, c.pay_gap,
            prop, ctrl_prop, guard, settle, frame_ns, c.probe ? "on" : "off",
            c.region_shift, c.pay_depth_log2, (double)(1u << c.pay_depth_log2) * round / 1e6, c.prop_depth_log2);
     return c;
 }
 
-/* The /dev/ssrN that belongs to the card ctl_iface is a port of. Both are
- * children of the same PCI device: /sys/class/ssr/ssrN/device is the
- * auxiliary device under it, /sys/class/net/IF/device is it. Empty if none;
- * IF must be visible in this namespace, which the control port is. */
-/* KEEP OFF THE BENCHMARK'S CORES. ssr-bench pins its producer and consumer
- * (and, for busy RX, the driver's poller) to the highest-numbered cores of the
- * NIC's NUMA node and binds its memory there; ssrd's threads - the record
- * observer waking every 100 us, the heartbeats, the kicks - and its children
- * (ptp4l, phc2sys) inherit whatever ssrd has, so ssrd takes the cores the bench
- * never uses: every core off the NIC's node, or on a one-node host all but the
- * top four. A wake-up on a bench core preempts a pinned thread and shows up in
- * the latency tail (E1's max is host noise, EVALUATION.md 2a). [cluster]
- * ssrd_cpus ("0-11", "0,2,4-7") overrides it. */
+/* KEEP OFF THE BENCHMARK'S CORES. ssr-bench pins its consumer, producer and
+ * workers (--cpu C: C, C+2, C+4, C+6; and, for busy RX, the driver's poller) to
+ * cores of the NIC's NUMA node and binds its memory there; ssrd's threads - the
+ * record observer waking every 100 us, the heartbeats, the kicks - and phc2sys
+ * inherit whatever ssrd has, so ssrd takes cores the bench never uses: every
+ * core off the NIC's node, or on a one-node host the lower half of the
+ * physical cores and their SMT siblings; then only the first [cluster]
+ * ssrd_cores of them (the ones keep_awake spins on). A wake-up on a bench core
+ * preempts a pinned thread and shows up in the latency tail (E1's max is host
+ * noise, EVALUATION.md 2a). [cluster] ssrd_cpus ("0-11", "0,2,4-7") replaces
+ * the candidate set; ssrd_cores still applies. A ptp4l kept from an earlier
+ * ssrd keeps that one's mask. */
 std::vector<int> pin_off_bench(const std::string &dev_path, const std::string &spec, int ncores)
 {
     cpu_set_t set;
@@ -447,12 +542,14 @@ std::vector<int> pin_off_bench(const std::string &dev_path, const std::string &s
         };
         for (int c = 0; c < ncpu; c++)
             if (node < 0 || !on_node(c, node)) CPU_SET(c, &set);
-        if (CPU_COUNT(&set) == 0) {         /* one node: all but its top four */
-            int skip = 4;
-            for (int c = ncpu - 1; c >= 0; c--) {
-                if (skip > 0) { skip--; continue; }
-                CPU_SET(c, &set);
-            }
+        if (CPU_COUNT(&set) == 0) {
+            /* One node (the GPU servers: 16 cores, core c's SMT sibling c + 16):
+             * the lower half of the physical cores and their siblings, so the
+             * bench has the upper half (--cpu 8: 8, 10, 12, 14) with idle
+             * siblings. Until 2026-10-13 ssrd took all but the top four, the
+             * cores a 4-thread bench needs. */
+            for (int c = 0; c < ncpu; c++)
+                if (c % (ncpu / 2) < ncpu / 4) CPU_SET(c, &set);
         }
     }
     /* ncores > 0: only the first ncores of them, kept awake (main) */
@@ -497,6 +594,10 @@ void keep_awake(const std::vector<int> &cpus)
         }).detach();
 }
 
+/* The /dev/ssrN that belongs to the card ctl_iface is a port of. Both are
+ * children of the same PCI device: /sys/class/ssr/ssrN/device is the
+ * auxiliary device under it, /sys/class/net/IF/device is it. Empty if none;
+ * IF must be visible in this namespace, which the control port is. */
 std::string dev_for_iface(const std::string &iface)
 {
     char buf[PATH_MAX];
@@ -521,10 +622,11 @@ std::string dev_for_iface(const std::string &iface)
  *   some nodes running   a reachable, clock-stable node that is out of their
  *                        sound set and not held is brought back: Prepare
  *                        (members = sound set + it; the running ones live, it
- *                        rebooted), then Start at an E chosen only now, a few
- *                        rounds past the furthest node's clock. The core takes
- *                        the new run at E without stopping (round E-1 carries
- *                        no payload).
+ *                        rebooted), then Start at an E chosen only now: the
+ *                        furthest clock seen (replies, our PHC) plus the join
+ *                        margin (0.5 ms; no backoff by default) plus 3 rounds. The
+ *                        core takes the new run at E without stopping (rounds
+ *                        E-D..E-1 carry no payload).
  *   none running         every node halted or left: the reachable, stable
  *                        nodes (a majority) are prepared, the rounds nobody
  *                        among them committed are decided from their replies
@@ -565,21 +667,40 @@ struct Peer {
 
 class Node final : public ssr::Node::Service {
 public:
-    /* The PTP status is refreshed by a thread once a second and only read
-     * from a reply. Asking pmc inline used to put tens of milliseconds into
+    /* The PTP status is refreshed by a thread (every 63 ms while not ready,
+     * once a second when ready) and only read from a reply. Asking pmc inline used to put tens of milliseconds into
      * every GetStatus, and ssrctl derives the cluster's start round from a
      * GetStatus - the round was stale by ~100 ms and the nodes activated one
      * by one instead of together. */
     Node(ssr_dev *dev, std::string ptp_uds, std::vector<Peer> peers, long long ptp_max_offset,
-         uint32_t watchdog_rounds, int heartbeat_ms, int join_margin_us, std::string state_path,
-         std::string ssr_netns, std::string ssr_iface, int phc_fd)
+         uint32_t watchdog_rounds, int heartbeat_ms, int join_margin_us, int join_margin_max_us, std::string state_path,
+         std::string ssr_netns, std::string ssr_iface, int phc_fd, const ssr_config &conf)
         : dev_(dev), ptp_uds_(std::move(ptp_uds)), peers_(std::move(peers)), ptp_max_offset_(ptp_max_offset),
           watchdog_rounds_(watchdog_rounds), heartbeat_ms_(heartbeat_ms), join_margin_us_(join_margin_us),
+          join_margin_max_us_(std::max(join_margin_max_us, join_margin_us)),
           ssr_iface_(ssr_iface), phc_fd_(phc_fd),
           state_path_(std::move(state_path))
     {
-        backoff_.resize(peers_.size());
+        why_.resize(peers_.size());
+        conf_ = conf;
         load_state();
+        /* The log's round offset back into the core (docs/run_timebase.md 6):
+         * a module reload or a reflash leaves it 0. Same round length only; a
+         * different one needs the offset a manual prepare computes from every
+         * node's log (ssrctl), until then the core counts with O = 0. */
+        if (log_round_ns_ == conf_.round_ns && log_offset_ != conf_.round_offset) {
+            ssr_config c = conf_;
+            c.round_offset = log_offset_;
+            const int r = ssr_dev_configure(dev_, &c);
+            if (r)
+                fprintf(stderr, "SSR_IOC_CONFIGURE (round offset %llu): %s\n", (unsigned long long)log_offset_, strerror(-r));
+            else
+                conf_ = c;
+        }
+        if (log_round_ns_ && log_round_ns_ != conf_.round_ns)
+            printf("state: the log counted %u ns rounds (offset %llu), now %u ns: the next manual prepare sets the offset\n",
+                   log_round_ns_, (unsigned long long)log_offset_, conf_.round_ns);
+        printf("round offset %llu\n", (unsigned long long)conf_.round_offset);
         /* A socket in ssr_netns for the carrier (SIOCGIFFLAGS: microseconds,
          * where asking ip took milliseconds): setns in a thread of its own,
          * the socket keeps the namespace it was made in. */
@@ -612,13 +733,10 @@ public:
                 const bool sample = std::chrono::steady_clock::now() >= next;
                 Ptp p;
                 if (sample) {
-                    /* pmc: tens of ms. Every 100 ms (16 Syncs a second: each
-                     * sample a fresh measurement), so "3 good samples" after a
-                     * time fault or a start is 0.3 s, not 3 */
+                    /* pmc: tens of ms, a fork and exec on ssrd's few cores.
+                     * Every 63 ms while not ready (3 good samples after a time
+                     * fault or a start: ~0.2 s), once a second when ready. */
                     p = ptp_query(ptp_uds_);
-                    /* while not ready at ptp4l's Sync interval (16 a second:
-                     * every sample a fresh measurement), once a second when
-                     * ready - pmc is a fork and exec on ssrd's few cores */
                     next = std::chrono::steady_clock::now() + std::chrono::milliseconds(ready ? 1000 : 63);
                 }
                 const bool checked = true;
@@ -636,7 +754,14 @@ public:
                     std::scoped_lock lock(ptp_mu_);
                     const int rc = recheck_.exchange(0);
                     if (sample) {
-                        good = (p.ok && (ptp_max_offset_ <= 0 || llabs(p.offset_ns) <= ptp_max_offset_)) ? good + 1 : 0;
+                        /* Locked, not only a small offset: TIME_STATUS_NP
+                         * keeps the last offset of a slave that lost its
+                         * master (LISTENING, free-running), and ready stayed
+                         * "yes" through the 22 s without a grandmaster. A
+                         * slave must be SLAVE with a grandmaster present, the
+                         * grandmaster MASTER (not FAULTY / LISTENING). */
+                        const bool locked = p.port_state == "MASTER" || (p.port_state == "SLAVE" && p.gm_present);
+                        good = (p.ok && locked && (ptp_max_offset_ <= 0 || llabs(p.offset_ns) <= ptp_max_offset_)) ? good + 1 : 0;
                         ptp_ = p;
                     }
                     if (rc == 2)
@@ -650,7 +775,10 @@ public:
                 }
                 if (now_ready != ready) {
                     ready = now_ready;
-                    printf("ready: %s (round %llu)\n", ready ? "yes" : "no", (unsigned long long)phc_round());
+                    std::string ps;
+                    { std::scoped_lock l(ptp_mu_); ps = ptp_.port_state; }
+                    printf("ready: %s (PTP port %s, round %llu)\n", ready ? "yes" : "no", ps.empty() ? "?" : ps.c_str(),
+                           (unsigned long long)phc_round());
                 }
                 usleep(1000);
             }
@@ -679,16 +807,40 @@ public:
         std::scoped_lock lock(mu_);
         int ret;
 
-        printf("prepare: run 0x%x membership 0x%02x%s (round %llu)\n", cfg->run_id(), cfg->membership(),
-               cfg->live() ? " (live)" : "", (unsigned long long)phc_round());
+        printf("prepare: run 0x%llx membership 0x%02x%s%s (round %llu)\n", (unsigned long long)cfg->run_id(), cfg->membership(),
+               cfg->live() ? " (live)" : "",
+               cfg->set_round_offset() ? (", round offset " + std::to_string(cfg->round_offset())).c_str() : "",
+               (unsigned long long)phc_round());
+        if (cfg->set_round_offset() && cfg->live() && cfg->round_offset() != conf_.round_offset)
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "the round offset changes only with the core stopped (not live)");
         {
             std::scoped_lock l(obs_mu_);
-            const uint32_t top = std::max(highest_run_, promised_);
+            const uint64_t top = std::max(highest_run_, promised_);
             if (cfg->run_id() <= top)
                 return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                     "run id not above 0x" + hex(top) + ", the largest seen here");
         }
         const auto t0 = std::chrono::steady_clock::now();
+        {
+            /* The configuration before this one held for t0 - eff_at_. Under
+             * 2 x the ceiling it fell while whatever took it down (an incast
+             * burst: 1-20 ms) was still there, or its Start came too late:
+             * double the margin. Longer: the trouble passed, start from the
+             * base again. OFF by default since 2026-10-26 (join_margin_max_us
+             * = join_margin_us): E14's ablation, 1 h of the random-port incast
+             * trace a setting, ceiling 8 / 1 / 0.5 ms - a victim's outage past
+             * its burst's end p50 / p90 (bursts > 10 ms) 3.6 / 11.9, 1.5 / 2.9,
+             * 1.2 / 2.4 ms; the cluster below half its rate 7.1, 3.8, 3.3 s an
+             * hour; p99.99 29.9, 3.4, 3.1 ms. A try made while the burst lasts
+             * fails at no cost to the running members (a live reconfiguration,
+             * one empty round); the doubling only made the victim wait for the
+             * next try after the burst had ended. */
+            int lim = 0;
+            while (join_margin_us_ > 0 && (join_margin_us_ << lim) < join_margin_max_us_)
+                lim++;
+            const bool quick = have_eff_ && t0 - eff_at_ < std::chrono::microseconds(2LL * join_margin_max_us_);
+            margin_level_ = quick ? std::min(margin_level_ + 1, lim) : 0;
+        }
         if (cfg->live()) {
             /* Stay in: the core takes the new config at the effective round
              * without stopping. Only a running member can. */
@@ -704,6 +856,22 @@ public:
              * clearing the bit.) */
             if ((ret = ssr_dev_disable(dev_)))
                 return errno_status("SSR_IOC_DISABLE", ret);
+            if (cfg->set_round_offset() && cfg->round_offset() != conf_.round_offset) {
+                /* CFG_ROUND_OFFSET moves every round id: only here, with the
+                 * core stopped (the 0x040 block is locked otherwise). The log's
+                 * mapping follows, saved with the promise below. */
+                ssr_config c = conf_;
+                c.round_offset = cfg->round_offset();
+                if ((ret = ssr_dev_configure(dev_, &c)))
+                    return errno_status("SSR_IOC_CONFIGURE (round offset)", ret);
+                conf_ = c;
+                printf("prepare: round offset %llu (round %u ns)\n", (unsigned long long)conf_.round_offset, conf_.round_ns);
+            }
+            if (cfg->set_round_offset()) {
+                std::scoped_lock l(obs_mu_);
+                log_round_ns_ = conf_.round_ns;
+                log_offset_ = conf_.round_offset;
+            }
             if ((ret = ssr_dev_reboot(dev_)))
                 return errno_status("SSR_IOC_REBOOT", ret);
             /* Timing on now: the effective round is read from CUR_ROUND
@@ -736,7 +904,7 @@ public:
         const uint64_t eff = req->effective_round();
         ssr_status s;
         int ret;
-        uint32_t run;
+        uint64_t run;
 
         {
         /* Under mu_ only up to ACTIVATE: the wait for the run below used to
@@ -744,6 +912,35 @@ public:
          * and the next attempt's Start queued behind it - polls timed out,
          * Starts came late, restarts cascaded (2026-10-08). */
         std::scoped_lock lock(mu_);
+        /* The core must be able to take it, checked before anything is
+         * accepted. A live Prepare does not reboot: if the core halted since
+         * (another coordinator's attempt took its peers away) the activation
+         * could never fire (S_HALT leaves only by a reboot); and if an earlier
+         * run's activation is still pending (two coordinators' attempts
+         * crossed: its Start came first), the configuration registers are
+         * locked until it fires, so this one's writes would be dropped and
+         * the core would enter the earlier run while we believed the later
+         * (E11, 2026-10-19: ad644 entered instead of ad645, the rejoiner alone
+         * in ad645). Refuse both: the earlier run goes ahead, the next attempt
+         * reboots or brings back whoever is left. */
+        if ((ret = ssr_dev_status(dev_, &s)))
+            return errno_status("SSR_IOC_GET_STATUS", ret);
+        if ((s.core_status & SSR_CORE_STATUS_RUNNING) && s.cur_run_id == (uint32_t)req->run_id()) {
+            /* Already in it: a second Start of the same run (an operator's start
+             * naming the run a coordinator just started) would activate it again
+             * at a later E and cost the run another D quiet rounds (2026-10-19). */
+            printf("start: run 0x%llx refused: already running in it\n", (unsigned long long)req->run_id());
+            return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "already running in this run");
+        }
+        if (s.core_status & (SSR_CORE_STATUS_HALTED | SSR_CORE_STATUS_ACT_PENDING)) {
+            eff_at_ = std::chrono::steady_clock::now();
+            have_eff_ = true;
+            const bool halted = s.core_status & SSR_CORE_STATUS_HALTED;
+            printf("start: run 0x%llx refused: %s\n", (unsigned long long)req->run_id(),
+                   halted ? "the core halted after the Prepare" : "an earlier run's activation is pending");
+            return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                                halted ? "halted since the Prepare: needs a reboot" : "an earlier run's activation is pending");
+        }
         {
             /* phase 2: only the run promised last (a Start from a coordinator
              * whose Prepare was overtaken by a later one is refused) */
@@ -752,8 +949,23 @@ public:
                 return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                     "run 0x" + hex(req->run_id()) + " is not the run promised last (0x" + hex(promised_) + ")");
             if (req->fresh()) {
+                /* A new log (docs/run_timebase.md 7): nothing of the old one is
+                 * compared with the new one's rounds again. The old round
+                 * numbers stayed here before (a running maximum): after a change
+                 * to a longer round every new round id was below them, decide()
+                 * took lo = the old last commit and decided nothing, and the
+                 * pruning floor dropped every new decision. The log's mapping is
+                 * the one configured now. */
                 kept_halt_ = false;
                 no_state_ = false;
+                last_commit_round_ = 0;
+                last_commit_run_ = 0;
+                applied_through_ = 0;
+                commit_seq_.clear();
+                last_rec_kind_ = SSR_VERDICT_KIND_LEAVE;
+                last_rec_round_ = 0;
+                log_round_ns_ = conf_.round_ns;
+                log_offset_ = conf_.round_offset;
             }
             accepted_run_ = req->run_id();
             accepted_through_ = req->through();
@@ -761,13 +973,16 @@ public:
             accepted_applied_ = accepted_.empty();
             save_state();
         }
-        const int act = ssr_dev_activate(dev_, run_id_, membership_, eff, 0);
+        const int act = ssr_dev_activate(dev_, (uint32_t)run_id_, membership_, eff, 0);   /* the low word: the FPGA tests equality */
         if ((ret = ssr_dev_status(dev_, &s)))
             return errno_status("SSR_IOC_GET_STATUS", ret);
-        printf("start: run 0x%x membership 0x%02x at round %llu (now %llu: %lld rounds of slack), %d decisions through %llu%s%s\n",
-               run_id_, membership_, (unsigned long long)eff, (unsigned long long)s.cur_round,
+        printf("start: run 0x%llx membership 0x%02x at round %llu (now %llu: %lld rounds of slack), %d decisions through %llu%s%s\n",
+               (unsigned long long)run_id_, membership_, (unsigned long long)eff, (unsigned long long)s.cur_round,
                (long long)(eff - s.cur_round), req->decisions_size(), (unsigned long long)req->through(),
                req->fresh() ? ", a new log" : "", act ? ": REFUSED" : "");
+        have_eff_ = true;
+        eff_at_ = std::chrono::steady_clock::now() +
+                  std::chrono::nanoseconds(!act && eff > s.cur_round ? (eff - s.cur_round) * dev_->info.round_ns : 0);
         if (act)
             return act == -ETIME ? grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                                 "the effective round is too close: the round before it must open with the activation pending")
@@ -779,7 +994,7 @@ public:
         /* The activation stays pending until the effective round arrives; a
          * halt on the way is not an RPC error, the status carries it. */
         const uint64_t ahead_ms = eff > s.cur_round ? (eff - s.cur_round) * dev_->info.round_ns / 1000000 : 0;
-        ret = ssr_dev_wait_running(dev_, run, (int)ahead_ms + 2000);
+        ret = ssr_dev_wait_running(dev_, (uint32_t)run, (int)ahead_ms + 2000);
         if (ret && ret != -EIO)
             return errno_status("waiting for the run to become active", ret);
         std::scoped_lock lock(mu_);
@@ -854,10 +1069,10 @@ public:
     }
 
 private:
-    static std::string hex(uint32_t v)
+    static std::string hex(uint64_t v)
     {
-        char b[16];
-        snprintf(b, sizeof b, "%x", v);
+        char b[24];
+        snprintf(b, sizeof b, "%llx", (unsigned long long)v);
         return b;
     }
 
@@ -900,7 +1115,7 @@ private:
             out->set_last_event_reason(last_event_.reason);
             out->set_last_event_round(last_event_.round_id);
             out->set_last_event_run(last_event_.run_id);
-            out->set_highest_run(std::max({highest_run_, promised_, s.cur_run_id}));
+            out->set_highest_run(std::max(highest_run_, promised_));
             out->set_kept_halt(kept_halt_);
             out->set_kept_halt_round(kept_halt_round_);
             out->set_kept_halt_row(kept_halt_row_);
@@ -912,7 +1127,12 @@ private:
             out->set_accepted_applied(accepted_applied_);
             out->set_no_state(no_state_);
             out->set_uninformed_round(uninformed_round(s));
+            out->set_applied_through(applied_through_);
+            out->set_log_round_ns(log_round_ns_);
+            out->set_log_round_offset(log_offset_);
         }
+        out->set_phc_ns(phc_ns());
+        out->set_round_offset(conf_.round_offset);
         out->set_held(held_);
         out->set_auto_recover(auto_ && started_);
 
@@ -952,8 +1172,14 @@ private:
             }
         }
         for (;;) {
-            int got;
-            {
+            int got = 0;
+            /* obs_mu_ only when a record is there. Taking it on every turn of
+             * the spin (every 1-2 us, a record coming every round) starved the
+             * RPCs that need it too: std::mutex is not fair, the observer took
+             * it back before a woken Start ran, and Starts were handled 0.4-15
+             * ms after they were sent - past the effective round, so refused
+             * (2% of the bring-backs in the cross-traffic runs, 2026-10-16). */
+            if (ssr_zc_ready(dev_)) {
                 std::scoped_lock lock(obs_mu_);
                 got = drain();
             }
@@ -970,8 +1196,9 @@ private:
     }
 
     /* Every record not yet read, under obs_mu_. Also called by Prepare before
-     * its reboot, so that a halt record is kept even if the observer has not
-     * come round to it. */
+     * it saves the promise, so that a halt record the observer has not come
+     * round to is in the reply and the file (the reboot leaves the ring in host
+     * memory alone). */
     int drain()
     {
         static const char *kind[] = { "commit", "HALT", "LEAVE", "JOIN" };
@@ -991,7 +1218,7 @@ private:
                 commit_seq_[r.round_id] = r.seq;
                 if (commit_seq_.size() > (1u << dev_->info.ver_depth_log2))
                     commit_seq_.erase(commit_seq_.begin());
-                if (r.run_id == accepted_run_ && (!accepted_applied_ || no_state_)) {
+                if (r.run_id == (uint32_t)accepted_run_ && (!accepted_applied_ || no_state_ || applied_through_ < accepted_through_)) {
                     /* a round of the run that carried the decisions is
                      * committed: a quorum of it keeps them, so they
                      * are final - the application applies them now,
@@ -1003,13 +1230,14 @@ private:
                                (unsigned long long)r.round_id, accepted_.size());
                     accepted_applied_ = true;
                     no_state_ = false;
+                    applied_through_ = std::max(applied_through_, accepted_through_);
                     save_state();
                 }
                 continue;
             }
             last_event_ = r;
-            if (r.run_id > highest_run_)
-                highest_run_ = r.run_id;
+            /* (highest_run_ is not raised from records: they carry the run id's
+             * low 32 bits only; Prepare keeps it) */
             if (r.kind == SSR_VERDICT_KIND_HALT) {
                 /* not ready until checked again (start_threads) */
                 const int what = r.reason == HALT_TIME_FAULT ? 2 : 1;
@@ -1124,8 +1352,14 @@ private:
              * running" - restarting over it threw away every manual start
              * once the heartbeat was 1 ms */
             bool starting = false;
+            /* ...but a halted core never takes its activation (S_HALT leaves
+             * only by a reboot): counting it as "on its way" stopped every
+             * coordinator for good (E11 tuned, 2026-10-18: two coordinators'
+             * attempts crossed, two cores halted with ad4 pending, the cluster
+             * sat out the remaining 28 minutes) */
             for (const View &x : v)
-                if (x.ok && (x.st.core_status() & SSR_CORE_STATUS_ACT_PENDING)) starting = true;
+                if (x.ok && (x.st.core_status() & SSR_CORE_STATUS_ACT_PENDING) &&
+                    !(x.st.core_status() & SSR_CORE_STATUS_HALTED)) starting = true;
             if (starting)
                 continue;
             int coord = -1;
@@ -1143,8 +1377,9 @@ private:
         }
     }
 
-    /* May be brought in: answers, its clock has held for a few seconds, and
-     * nobody stopped it on purpose. (Not whether its own coordinator is on: a
+    /* May be brought in: answers, its PTP port is locked and has held within
+     * ptp_max_offset_ns for three samples, its SSR link is up, and nobody
+     * stopped it on purpose. (Not whether its own coordinator is on: a
      * host whose ssrd just restarted has not started anything yet, and that
      * is exactly the node to bring back.) */
     static bool stable(const View &v)
@@ -1173,47 +1408,42 @@ private:
         return link_sock_ >= 0 && ioctl(link_sock_, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_RUNNING);
     }
 
-    /* Exponential backoff per node, so a bad link does not keep the cluster
-     * reconfiguring: 50 ms after the first attempt, doubling to 10 s; a node
-     * that stayed in for 1 s starts again from the first (10 s held back the
-     * next recovery of a node that had been brought back a few seconds
-     * earlier by up to a second; readiness - link, PTP - is checked before an
-     * attempt now, so the backoff is only for a flapping node). */
-    struct Backoff { int attempts = 0; std::chrono::steady_clock::time_point next{}, in_since{}; std::string why; };
-
+    /* A node out of the sound set is brought back as soon as it is ready (it
+     * answers, its PTP is stable, its SSR link is up, it is not held, it is not
+     * running), with no retry backoff. A bring-back costs the running members
+     * almost nothing: a live Prepare neither stops nor reboots them (a status
+     * read and a pwrite of the promise), Start switches their core to the new
+     * run (a new id, from the coordinator's PHC) at E without stopping, and
+     * rounds E-D..E-1 carry no payload (D rounds; one at D = 1). A node that
+     * keeps failing is retried once per reconfiguration: two RPC rounds plus
+     * the join margin (a backoff up to join_margin_max_us is off by default,
+     * see Prepare) - a fraction of a percent of the rounds lost. Until 2026-10-16 there was an exponential backoff (50 ms
+     * doubling to 10 s, reset after 1 s in): it was meant for a flapping link,
+     * but it turned short, memoryless outages - an incast burst halting the
+     * node it congests (docs/xtraffic.md), gone again in ~2 ms - into seconds
+     * out of the cluster, because a node hit every ~100 ms never stays in for
+     * 1 s: 90-95 % of the victim's time was spent waiting it out. */
     void try_rejoin(const std::vector<View> &v)
     {
-        const auto now = std::chrono::steady_clock::now();
         const uint32_t sound = v[dev_->info.node_id].st.sound_set();
         uint32_t join = 0;
         for (uint32_t i = 0; i < v.size(); i++) {
-            Backoff &b = backoff_[i];
-            if (sound >> i & 1) {
-                if (b.in_since == std::chrono::steady_clock::time_point{}) b.in_since = now;
-                if (now - b.in_since > std::chrono::seconds(1)) b.attempts = 0;
+            if (sound >> i & 1)
                 continue;
-            }
-            b.in_since = {};
             std::string why = !v[i].ok ? "no answer" : !v[i].st.ptp_stable() ? "PTP not stable"
                             : !v[i].st.ssr_link_up() ? "SSR link down" : v[i].st.held() ? "held"
-                            : running(v[i]) ? "running" : now < b.next ? "backoff" : "";
-            if (why != b.why) {
+                            : running(v[i]) ? "running" : "";
+            if (why != why_[i]) {
                 /* once a change: why a node out of the sound set is not brought back */
                 printf("coordinator: node %u %s (round %llu)\n", i, why.empty() ? "can be brought back" : ("waits: " + why).c_str(),
                        (unsigned long long)phc_round());
-                b.why = why;
+                why_[i] = why;
             }
             if (why.empty())
                 join |= 1u << i;
         }
         if (!join)
             return;
-        for (uint32_t i = 0; i < v.size(); i++)
-            if (join >> i & 1) {
-                Backoff &b = backoff_[i];
-                b.next = now + std::chrono::milliseconds(std::min(50LL << std::min(b.attempts, 8), 10000LL));
-                b.attempts++;
-            }
         printf("coordinator: bringing back 0x%02x into 0x%02x (round %llu)\n", join, sound, (unsigned long long)phc_round());
         reconfigure(v, sound | join, sound);
     }
@@ -1336,10 +1566,19 @@ private:
      * and a slow Prepare never invalidates it. */
     void reconfigure(const std::vector<View> &v, uint32_t members, uint32_t live)
     {
-        uint32_t run = 0;
+        /* The ballot (docs/run_timebase.md 5, as built in 10): our PHC in us, our node id in the
+         * low RUN_NODE_BITS - unique, ordered by time, never run ahead of the clock.
+         * Only if some node has seen an id at or above it (a clock behind, ids
+         * from the counter of before) the next id above that, ours in the low bits. */
+        uint64_t top = 0;
         for (const View &x : v)
-            if (x.ok) run = std::max(run, (uint32_t)x.st.highest_run());
-        run++;
+            if (x.ok) top = std::max<uint64_t>(top, x.st.highest_run());
+        uint64_t run = (phc_ns() / 1000) << RUN_NODE_BITS | dev_->info.node_id;
+        if (run <= top) {
+            run = ((top >> RUN_NODE_BITS) + 1) << RUN_NODE_BITS | dev_->info.node_id;
+            printf("coordinator: highest run 0x%llx is not below our clock: run 0x%llx\n", (unsigned long long)top,
+                   (unsigned long long)run);
+        }
         std::vector<uint32_t> ids;
         for (uint32_t i = 0; i < v.size(); i++)
             if (members >> i & 1) ids.push_back(i);
@@ -1360,18 +1599,18 @@ private:
         for (uint32_t i : ids) {
             ok[i] = pst[i].ok();
             if (!ok[i])
-                printf("coordinator: prepare 0x%x on node %u: %s\n", run, i, pst[i].error_message().c_str());
+                printf("coordinator: prepare 0x%llx on node %u: %s\n", (unsigned long long)run, i, pst[i].error_message().c_str());
         }
         for (uint32_t i : ids)
             if (!ok[i]) {
-                printf("coordinator: run 0x%x not started\n", run);
-                return;   /* the prepared nodes keep running their current run; a rejoiner waits */
+                printf("coordinator: run 0x%llx not started\n", (unsigned long long)run);
+                return;   /* the live members keep running their current run; rebooted ones wait for the next attempt */
             }
         {
             std::string t;
             for (uint32_t i : ids)
                 t += " " + std::to_string(i) + ":" + std::to_string(us(t_entry, at[i]));
-            printf("coordinator: run 0x%x prepared on every member (round %llu; replies after us:%s)\n", run,
+            printf("coordinator: run 0x%llx prepared on every member (round %llu; replies after us:%s)\n", (unsigned long long)run,
                    (unsigned long long)phc_round(), t.c_str());
         }
         /* The decisions, from the replies: every member is now promised to
@@ -1379,14 +1618,31 @@ private:
          * bring-back only carries the decisions in force forward; if the rule
          * found an open round there, something is off - do not start. */
         std::vector<ssr::Decision> ds;
-        int fresh_rounds = 0;
+        int fresh_rounds = 0, pruned = 0;
         if (!decide(rep, members, ds, &fresh_rounds)) {
-            printf("coordinator: run 0x%x not started (no decision)\n", run);
+            printf("coordinator: run 0x%llx not started (no decision)\n", (unsigned long long)run);
             return;
         }
         if (live && fresh_rounds) {
-            printf("coordinator: run 0x%x is a bring-back but %d rounds are open; not started\n", run, fresh_rounds);
+            printf("coordinator: run 0x%llx is a bring-back but %d rounds are open; not started\n", (unsigned long long)run, fresh_rounds);
             return;
+        }
+        /* Drop what every application already holds (proto applied_through):
+         * only when every node answered the poll - a node we cannot hear may
+         * still need them. The values only grow, so the poll's are safe. */
+        {
+            bool all = true;
+            uint64_t floor = UINT64_MAX;
+            for (uint32_t i = 0; i < v.size(); i++) {
+                if (!v[i].ok) { all = false; break; }
+                floor = std::min<uint64_t>(floor, std::max<uint64_t>(v[i].st.applied_through(),
+                                                                    (members >> i & 1) ? rep[i].applied_through() : 0));
+            }
+            if (all && floor && floor != UINT64_MAX) {
+                const size_t before = ds.size();
+                ds.erase(std::remove_if(ds.begin(), ds.end(), [&](const ssr::Decision &d) { return d.round() <= floor; }), ds.end());
+                pruned = (int)(before - ds.size());
+            }
         }
         /* Every reply's CUR_ROUND carried forward to now from when that reply
          * came: a live member answers at once, a rebooted one milliseconds
@@ -1400,17 +1656,30 @@ private:
             const uint64_t since = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - at[i]).count();
             cur = std::max<uint64_t>(cur, rep[i].cur_round() + since / round_ns);
         }
+        /* ...and our own PHC: a reply's CUR_ROUND was read before the reply
+         * travelled, ~100 rounds (200 us) before it came, which the above
+         * does not see (Starts came 0.2 ms later than the margin meant) */
+        cur = std::max<uint64_t>(cur, phc_round());
+        int margin_us;
+        {
+            std::scoped_lock lock(mu_);
+            margin_us = std::min(join_margin_max_us_, join_margin_us_ << margin_level_);
+        }
         ssr::StartRequest req;
-        req.set_effective_round(cur + (uint64_t)join_margin_us_ * 1000 / round_ns + 3);
+        req.set_effective_round(cur + (uint64_t)margin_us * 1000 / round_ns + 3);
         req.set_run_id(run);
         req.set_through(req.effective_round() - 1);
         for (const ssr::Decision &d : ds)
             *req.add_decisions() = d;
-        printf("coordinator: run 0x%x membership 0x%02x at round %llu, %zu decisions (%d new); Start sent (round %llu)\n",
-               run, members, (unsigned long long)req.effective_round(), ds.size(), fresh_rounds,
+        printf("coordinator: run 0x%llx membership 0x%02x at round %llu (margin %d us), %zu decisions (%d new, %d dropped); Start sent (round %llu)\n",
+               (unsigned long long)run, members, (unsigned long long)req.effective_round(), margin_us, ds.size(), fresh_rounds, pruned,
                (unsigned long long)phc_round());
         std::vector<ssr::Status> o(v.size());
-        const auto sst = fanout(ids, 3000, [&](uint32_t i, grpc::ClientContext *c, grpc::CompletionQueue *cq) {
+        /* Only until shortly after E: a member's Start waits for its run to
+         * begin (for ssrctl), up to 2 s past E when it never does, and the
+         * coordinator held up behind it brought nobody back for 2 s (E11,
+         * 2026-10-19). Late replies are dropped; the handlers finish alone. */
+        const auto sst = fanout(ids, std::max(5, margin_us / 1000 + 5), [&](uint32_t i, grpc::ClientContext *c, grpc::CompletionQueue *cq) {
             return peers_[i].stub->AsyncStart(c, req, cq);
         }, o);
         for (uint32_t i : ids)
@@ -1423,7 +1692,15 @@ private:
     std::vector<Peer> peers_;
     long long ptp_max_offset_;
     uint32_t watchdog_rounds_;
-    int heartbeat_ms_, join_margin_us_;
+    int heartbeat_ms_, join_margin_us_, join_margin_max_us_;
+    /* The join margin backs off (reconfigure()): margin_level_ doublings of
+     * join_margin_us_, up to join_margin_max_us_. Kept by every node, in
+     * Prepare and Start, so a new coordinator knows how the last
+     * configurations fared: eff_at_ is when the last Start's effective round
+     * came (or, refused, when it was refused). */
+    int margin_level_ = 0;
+    bool have_eff_ = false;
+    std::chrono::steady_clock::time_point eff_at_{};
     std::mutex mu_;
     std::mutex ptp_mu_;
     Ptp ptp_;
@@ -1444,7 +1721,8 @@ private:
     }
     int phc_fd_;
     /* The round now, from the card's PHC (round ids are PHC time / round
-     * length; CUR_ROUND reads 0 while the core's timing is off): the stamp on
+     * length + O, CFG_ROUND_OFFSET; CUR_ROUND reads 0 while the core's timing
+     * is off): the stamp on
      * the coordinator's and the readiness lines, so the failure plots
      * (bench/scripts/e5_plot.py) place them on the records' time axis. */
 public:
@@ -1456,20 +1734,28 @@ private:
         timespec t{};
         if (phc_fd_ < 0 || clock_gettime((~(clockid_t)phc_fd_ << 3) | 3, &t))
             return 0;
-        return ((uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec) / dev_->info.round_ns;
+        return ((uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec) / dev_->info.round_ns + conf_.round_offset;
+    }
+    uint64_t phc_ns()
+    {
+        timespec t{};
+        if (phc_fd_ < 0 || clock_gettime((~(clockid_t)phc_fd_ << 3) | 3, &t))
+            return 0;
+        return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
     }
     std::atomic<int> recheck_{0};      /* 1: the link, 2: the link and the clock (a time fault) */
     static constexpr uint8_t HALT_TIME_FAULT = 6;   /* ssr_core.v HALT_TIME_FAULT */
-    uint32_t run_id_ = 0;
+    uint64_t run_id_ = 0;               /* the ballot; the FPGA gets the low 32 bits */
     uint32_t membership_ = 0;
+    ssr_config conf_{};                 /* what CONFIGURE got (round_offset included) */
     bool auto_ = true, started_ = false, held_ = false;
-    std::vector<Backoff> backoff_;
+    std::vector<std::string> why_;      /* per node: the last reason it was not brought back (log on change) */
     /* the record stream, written by observe() */
     std::mutex obs_mu_;
     uint64_t last_commit_round_ = 0;
     uint32_t last_commit_run_ = 0;
     ssr_record last_event_{};
-    uint32_t highest_run_ = 0;
+    uint64_t highest_run_ = 0;
     std::map<uint64_t, uint64_t> commit_seq_;     /* round -> seq, for FetchRounds */
     /* The restart decision's state (phase 1 and 2), under obs_mu_ and on
      * disk at state_path_: written before any reply that depends on it. */
@@ -1481,29 +1767,36 @@ public:
     bool ptp_kept_ = false;             /* ptp4l was running when we started */
 
 private:
-    uint32_t promised_ = 0;
+    uint64_t promised_ = 0;
     bool kept_halt_ = false;
     uint64_t kept_halt_round_ = 0, kept_halt_row_ = 0;
     uint32_t kept_halt_used_ = 0;
-    uint32_t accepted_run_ = 0;
+    uint64_t accepted_run_ = 0;
+    /* The log's mapping (docs/run_timebase.md 6): the round length and offset
+     * its round ids are counted with. 0: no log yet. */
+    uint32_t log_round_ns_ = 0;
+    uint64_t log_offset_ = 0;
     uint64_t accepted_through_ = 0;
+    uint64_t applied_through_ = 0;      /* proto Status.applied_through */
     std::vector<ssr::Decision> accepted_;
     bool accepted_applied_ = true;
     bool no_state_ = true;
     uint32_t last_rec_kind_ = SSR_VERDICT_KIND_LEAVE;   /* the last record drained (none yet: nothing open) */
     uint64_t last_rec_round_ = 0;
 
-    /* One line a field; a decision is "d ROUND OUTCOME COUNT...". Written to
-     * a temporary file, synced, renamed over the old one. */
+    /* One line a field; a decision is "d ROUND OUTCOME COUNT...", the last
+     * line "end" (how it is written: below). */
     void save_state()
     {
         std::string b;
         char line[256];
         auto add = [&](const char *fmt, auto... a) { snprintf(line, sizeof line, fmt, a...); b += line; };
-        add("promised %u\nlast_commit %llu %u\n", promised_, (unsigned long long)last_commit_round_, last_commit_run_);
+        add("promised %llu\nlast_commit %llu %u\n", (unsigned long long)promised_, (unsigned long long)last_commit_round_, last_commit_run_);
+        add("log %u %llu\n", log_round_ns_, (unsigned long long)log_offset_);
         if (kept_halt_)
             add("halt %llu %llu %u\n", (unsigned long long)kept_halt_round_, (unsigned long long)kept_halt_row_, kept_halt_used_);
-        add("accepted %u %llu %d\n", accepted_run_, (unsigned long long)accepted_through_, accepted_applied_ ? 1 : 0);
+        add("accepted %llu %llu %d\n", (unsigned long long)accepted_run_, (unsigned long long)accepted_through_, accepted_applied_ ? 1 : 0);
+        add("applied_through %llu\n", (unsigned long long)applied_through_);
         for (const ssr::Decision &d : accepted_) {
             add("d %llu %d", (unsigned long long)d.round(), (int)d.outcome());
             for (uint32_t c : d.counts()) add(" %u", c);
@@ -1550,6 +1843,8 @@ private:
             else if (k == "halt") { in >> kept_halt_round_ >> kept_halt_row_ >> kept_halt_used_; kept_halt_ = true; }
             else if (k == "accepted") { int a; in >> accepted_run_ >> accepted_through_ >> a; accepted_applied_ = a; }
             else if (k == "no_state") { int a; in >> a; no_state_ = a; }
+            else if (k == "applied_through") in >> applied_through_;
+            else if (k == "log") in >> log_round_ns_ >> log_offset_;
             else if (k == "last_record") in >> last_rec_kind_ >> last_rec_round_;
             else if (k == "d") {
                 uint64_t r; int o; uint32_t c;
@@ -1570,6 +1865,9 @@ private:
             kept_halt_ = false;
             accepted_run_ = 0;
             accepted_through_ = 0;
+            applied_through_ = 0;
+            log_round_ns_ = 0;
+            log_offset_ = 0;
             accepted_.clear();
             accepted_applied_ = true;
             last_rec_kind_ = SSR_VERDICT_KIND_LEAVE;
@@ -1577,10 +1875,10 @@ private:
         }
         no_state_ = !complete || no_state_;
         highest_run_ = std::max(highest_run_, promised_);
-        printf("state: %s: promised 0x%x, last commit %llu, %s, %zu decisions of run 0x%x through %llu%s\n",
-               state_path_.c_str(), promised_, (unsigned long long)last_commit_round_,
+        printf("state: %s: promised 0x%llx, last commit %llu, %s, %zu decisions of run 0x%llx through %llu%s\n",
+               state_path_.c_str(), (unsigned long long)promised_, (unsigned long long)last_commit_round_,
                kept_halt_ ? ("halt record of round " + std::to_string(kept_halt_round_)).c_str() : "no halt record",
-               accepted_.size(), accepted_run_, (unsigned long long)accepted_through_,
+               accepted_.size(), (unsigned long long)accepted_run_, (unsigned long long)accepted_through_,
                accepted_applied_ ? "" : " (not yet applied)");
     }
 };
@@ -1666,7 +1964,8 @@ int main(int argc, char **argv)
     mkdir(state_dir.c_str(), 0755);
     const bool ptp_kept = start_ptp(ctl_iface.c_str(), gm,
               cfg.s.at("cluster").count("phc2sys") && cfg.num("cluster", "phc2sys") != 0,
-              state_dir + "/ptp4l." + ctl_iface + ".log");
+              state_dir + "/ptp4l." + ctl_iface + ".log",
+              cfg.s.at("cluster").count("ptp_log_sync_interval") ? (int)cfg.num("cluster", "ptp_log_sync_interval") : -7);
 
     /* The record stream, read-only, for the coordinator (not the proposal
      * ring: mapping that would tell the driver a zero-copy proposer took over).
@@ -1716,8 +2015,8 @@ int main(int argc, char **argv)
     /* The restart decision's state (promise, halt record, decisions): on a
      * local disk, [cluster] state_dir, default /var/tmp/ssr. */
     Node node(&dev, "/var/run/ptp4l", std::move(peers), opt("ptp_max_offset_ns", 50), watchdog_rounds,
-              (int)opt("heartbeat_ms", 10), (int)opt("join_margin_us", 1000),
-              state_dir + "/ssrd.node" + std::to_string(node_id) + ".state", ssr_netns, ssr_iface, phc_fd);
+              (int)opt("heartbeat_ms", 10), (int)opt("join_margin_us", 500), (int)opt("join_margin_max_us", 0),
+              state_dir + "/ssrd.node" + std::to_string(node_id) + ".state", ssr_netns, ssr_iface, phc_fd, conf);
     grpc::ServerBuilder builder;
     int port = 0;
     builder.AddListeningPort(ctl, grpc::InsecureServerCredentials(), &port);

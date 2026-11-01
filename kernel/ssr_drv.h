@@ -37,9 +37,9 @@
 #define DRV_NAME "mqnic_app_ssr"
 #define SSR_MAX_DEVICES 16
 
-/* The proposal ring is allocated at its largest once (256 x 2 KiB) and
+/* The proposal ring is allocated at its largest once (256 x 1 KiB) and
  * CONFIGURE sets how much of it is in use: two rounds' fragments plus the
- * NIC's slots at the 32 us round (docs/rev104.md 2.3). */
+ * NIC's 32 slots (ssrd), i.e. up to 112 fragments a round (docs/rev104.md 2.3). */
 #define SSR_PROP_DEPTH_LOG2_MAX 8
 /* MiB of contiguous memory for the payload ring, allocated at probe and cut
  * by every CONFIGURE (ssr_main.c's module parameter). */
@@ -109,6 +109,7 @@ struct mqnic_app_ssr {
 	bool producer_stale;        /* the proposal ring was mmap()ed: a zero-copy process may
 	                             * have rung the doorbell, re-read PROP_PRODUCER once */
 	u32 tx_mode;                /* SSR_TX_MODE_*: SSR_IOC_SET_TX_MODE, LAZY after probe */
+	u32 rx_batch;               /* most rounds one read() returns: SSR_IOC_SET_RX_BATCH; 0 (= 1) after probe */
 	struct mutex read_lock ____cacheline_aligned_in_smp;     /* read(): one cursor */
 	u64 next_seq;               /* the record read() waits for */
 	u64 woken_seq;              /* the last seq the poller woke readers for */
@@ -140,7 +141,7 @@ static inline u64 ssr_readq_pair(struct mqnic_app_ssr *ssr, u32 lo_reg)
 	return ((u64)hi << 32) | lo;
 }
 
-/* ---- ring addressing (ring_buffer.md): a record by seq, a page by (round, node, frag) ---- */
+/* ---- ring addressing (rtl/ssr_verdict.vh, WHERE THE PAGES ARE): a record by seq, a page by (round, node, frag) ---- */
 
 static inline u8 *ssr_record_ptr(struct mqnic_app_ssr *ssr, u64 seq)
 {

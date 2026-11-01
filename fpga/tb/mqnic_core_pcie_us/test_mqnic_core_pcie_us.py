@@ -783,7 +783,9 @@ class SSRBench:
         self._watcher = None
         self.skipped = []           # records of other kinds next_record() passed over
 
-    async def bringup(self, *, run_id=SSR_RUN_ID, peer_frags=SSR_PEER_FRAGS, settle_rounds=3, probe=False):
+    async def bringup(self, *, run_id=SSR_RUN_ID, peer_frags=SSR_PEER_FRAGS, settle_rounds=3, probe=False,
+                      pipe_depth=1, frag_delay=0, tx_start_ns=None, ctrl_deadline_ns=None,
+                      pay_pre_end_ns=0, frag_early_ns=None, round_offset=0):
         tb = self.tb
         await tb.init()
         tb.log.info("Init driver")
@@ -795,15 +797,20 @@ class SSRBench:
         tb.log.info("Init SSR driver")
         await self.dev.probe(tb.driver)
         # What ssrd does: the cluster and the round into the 0x040 block. The
-        # numbers are the AU200 build's reset values for 2 KiB frames at 4000
-        # ns (prop 250 in the model: cutoff 4000 - 166 - 250 - 50 - 32, a
-        # fragment every 85 cycles), and the payload ring cut for 5 fragments:
-        # 8 pages a region (shift 14), 64 rounds - a geometry other than the
-        # reset one, so CFG_PAY_GEOMETRY is exercised.
+        # numbers are for 1 KiB frames at 4000 ns (prop 250 in the model: cutoff
+        # 4000 - 84 - 250 - 50 - 32, a fragment every 43 cycles = 2 x 83.84 ns x
+        # 1.02), and the payload ring cut for 5 fragments: 16 pages a region
+        # (shift 14), 64 rounds - a geometry other than the reset one, so
+        # CFG_PAY_GEOMETRY is exercised.
+        # tx_start_ns moves the control frame to offset x (docs/pipeline.md "The
+        # control-frame offset x"), the deadline with it and the peers with it.
+        tx_start = ssr_sim.TX_START_NS if tx_start_ns is None else tx_start_ns
+        deadline = SSR_CTRL_WINDOW_NS if ctrl_deadline_ns is None else ctrl_deadline_ns
         await self.dev.write_config(node_id=SSR_NODE_ID, node_count=3, round_ns=SSR_ROUND_NS,
-                                    tx_start_ns=ssr_sim.TX_START_NS, ctrl_deadline_ns=SSR_CTRL_WINDOW_NS,
-                                    pay_cutoff_ns=3502, pace_period=85, pay_gap=32, frags_per_round=5,
-                                    region_shift=14, pay_depth_log2=6, probe=probe)
+                                    tx_start_ns=tx_start, ctrl_deadline_ns=deadline,
+                                    pay_cutoff_ns=3584, pace_period=43, pay_gap=32, frags_per_round=5,
+                                    region_shift=14, pay_depth_log2=6, probe=probe, pipe_depth=pipe_depth,
+                                    pay_pre_end_ns=pay_pre_end_ns, round_offset=round_offset)
         ident = await self.dev.read_identity()
         tb.log.info("SSR identity: %s", ident)
         assert ident.node_id == SSR_NODE_ID and ident.node_count == 3 and ident.round_ns == SSR_ROUND_NS
@@ -822,9 +829,13 @@ class SSRBench:
             run_id=self.dp.core_rx_run_id,
             sound_set=self.dp.core_rx_sound_set,
             cluster_config=ssr_sim.ClusterConfig(num_nodes=3, mac_addresses=SSR_MACS,
-                                                 rtl_node_id=SSR_NODE_ID))
+                                                 rtl_node_id=SSR_NODE_ID),
+            tx_offset_ns=tx_start)
         for node in SSR_PEERS:
             self.harness.peer_payload[node] = ssr_peer_stream(node, 0, peer_frags)
+        self.harness.pipe_depth = pipe_depth
+        self.harness.frag_delay = frag_delay
+        self.harness.frag_early_ns = frag_early_ns
         self.harness.start()
         self._watcher = cocotb.start_soon(self._watch_arrivals())
 
@@ -861,13 +872,14 @@ class SSRBench:
         for _ in range(n):
             await RisingEdge(self.dp.round_start_pulse)
 
-    async def quiet(self):
+    async def quiet(self, at_ns=2200):
         """A quiet point in the next round: the peers' frames have all arrived
         (by ~1.8 us), the next boundary is 1.8 us away - long enough for a
         batch of register reads, so a counter snapshot is not taken with a
-        frame in flight."""
+        frame in flight. A test that moves the peers (the control frame at
+        offset x) moves the point."""
         await RisingEdge(self.dp.round_start_pulse)
-        await Timer(2200, units="ns")
+        await Timer(at_ns, units="ns")
 
     def round_id(self) -> int:
         return int(self.dp.current_round_id.value)
@@ -1404,3 +1416,203 @@ async def run_test_ssr_nic_coexist(dut):
     assert all(r.kind == ssr_verdict.KIND_JOIN for r in b.skipped)
     assert not await dev.consensus.read_halt()
     await b.finish()
+
+
+@cocotb.test()
+async def run_test_ssr_round_offset(dut):
+    """CFG_ROUND_OFFSET (docs/run_timebase.md 6): every round id the dataplane
+    produces is PHC ns / round_ns + O - the core's round, the frames on the wire,
+    the verdict records - and the cluster runs on it exactly as with O = 0. O is
+    large enough to set bit 33 and wrap the low word, so a 32-bit slip shows."""
+    O = (5 << 32) | 0x8000_1234
+    b = await SSRBench(dut).bringup(round_offset=O)
+    dev, harness, tb = b.dev, b.harness, b.tb
+    dp = b.dp
+
+    # The core's round against the PHC it reads, at a quiet point mid-round.
+    await b.quiet()
+    sec, ns = int(dp.core_ptp_tod_sec.value), int(dp.core_ptp_tod_ns.value)
+    rid = b.round_id()
+    phc_round = (sec * 1_000_000_000 + ns) // SSR_ROUND_NS
+    assert rid == phc_round + O, f"round {rid} != PHC round {phc_round} + O"
+    assert await dev.consensus.read_round_id() in (rid, rid + 1)
+
+    # Steady state, unchanged: nothing dropped, every round decided and delivered.
+    rx0 = await b.rx_counters()
+    await b.rounds(3)
+    await b.quiet()
+    d = b.delta(await b.rx_counters(), rx0)
+    tb.log.info("rx counters with O = 0x%x: %s", O, d)
+    for k in ("rx_malformed", "rx_ctrl_late", "rx_round_drop", "rx_run_drop", "rx_ack_disagree", "rx_sound_drop"):
+        assert d[k] == 0, f"{k} moved with a round offset: {d}"
+    prev = None
+    for _ in range(4):
+        delivered = await b.next_record()
+        rec = delivered.record
+        assert rec.round_id >= O, f"record round {rec.round_id} does not carry O"
+        assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
+        for node in SSR_PEERS:
+            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+        if prev is not None:
+            assert rec.round_id == prev + 1, "the count steps by one"
+        prev = rec.round_id
+
+    # Our fragments carry the offset round ids on the wire.
+    pieces = [bytes((0xC0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(2)]
+    await dev.proposal.propose(pieces)
+    frags = await b.collect_fragments(2)
+    for i, (frid, _, payload) in enumerate(frags):
+        assert payload == pieces[i]
+        assert frid >= O and abs(frid - b.round_id()) <= 2, f"fragment round {frid} vs core {b.round_id()}"
+    assert not await dev.consensus.read_halt()
+    await b.finish()
+
+
+@cocotb.test(skip=os.environ.get("SSR_PIPELINE") != "1")
+async def run_test_ssr_pipeline(dut):
+    """The pipeline at D = 2 (docs/pipeline.md; needs a dataplane built with
+    `define SSR_PIPELINE, make PIPE=1). The peers' fragments of round R arrive in
+    R+1, after R+1's control frames: they are taken (one round back is inside D)
+    and counted for R; every node's ack about R goes out in R+2 and R is decided
+    at R+2's control deadline, so its record arrives two rounds on. A fragment
+    two rounds late is past D: dropped, and the node whose ack lacks it halts."""
+    depth = int(os.environ.get("SSR_PIPE_D", "2"))                    # D = 3: SSR_PIPE_D=3
+    b = await SSRBench(dut).bringup(pipe_depth=depth, frag_delay=depth - 1, settle_rounds=depth + 3)
+    dev, harness, tb = b.dev, b.harness, b.tb
+
+    await b.quiet()
+    rx0 = await b.rx_counters()
+    await b.rounds(4)
+    await b.quiet()
+    d = b.delta(await b.rx_counters(), rx0)
+    tb.log.info("rx counters over 5 pipelined rounds: %s", d)
+    assert d["rx_ctrl"] == 10 and d["rx_accept"] == 10 + 10 * SSR_PEER_FRAGS, d
+    for k in ("rx_malformed", "rx_ctrl_late", "rx_round_drop", "rx_ack_disagree", "rx_sound_drop"):
+        assert d[k] == 0, f"{k} moved with fragments one round late at D = 2: {d}"
+
+    # Decided two rounds on, with the late pages.
+    for _ in range(4):
+        delivered = await b.next_record()
+        rec = delivered.record
+        now = b.round_id()
+        assert now >= rec.round_id + depth, f"round {rec.round_id} delivered in round {now}: decided before R+{depth}"
+        assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
+        for node in SSR_PEERS:
+            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+    seq0 = rec.seq
+    nxt = await b.next_record()
+    assert nxt.record.seq == seq0 + 1 and nxt.record.round_id == rec.round_id + 1, "one record per round, in order"
+
+    # Our own proposals go out in their round and are committed two rounds on.
+    pieces = [bytes((0xB0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(3)]
+    res = await dev.proposal.propose(pieces)
+    assert res.count == 3
+    frags = await b.collect_fragments(3)
+    for i, (_, _, payload) in enumerate(frags):
+        assert payload == pieces[i], f"fragment {i} carried the wrong bytes"
+    ours = 0
+    for _ in range(10):
+        delivered = await b.next_record()
+        ours += delivered.record.frag_counts[SSR_NODE_ID]
+        if ours >= 3:
+            break
+    assert ours == 3, f"the records committed {ours} of our fragments, expected 3"
+    assert harness.late_rtl_fragments == 0
+
+    # Past D: fragments two rounds late are dropped as late, our ack lacks
+    # them, the peers' acks claim them - no agreed row, the node halts.
+    await harness.midround()
+    harness.frag_delay = depth
+    await b.rounds(6 + depth)
+    d = b.delta(await b.rx_counters(), rx0)
+    assert d["rx_round_drop"] > 0, f"fragments D rounds late must be dropped: {d}"
+    assert await dev.consensus.read_halt(), "a node whose ack lacks fragments its peers count must halt"
+    harness.frag_delay = 0
+    assert await dev.delivery.read_fault() == 0, "an internal contract broke (FAULT)"
+    harness.stop()
+    if b._watcher:
+        b._watcher.cancel()
+    await dev.close()
+
+
+@cocotb.test(skip=os.environ.get("SSR_PIPELINE") != "1")
+async def run_test_ssr_ctrl_offset(dut):
+    """The control frame at offset x mid-round, D = 1 (docs/pipeline.md "The
+    control-frame offset x"; needs make PIPE=1): the two-stage pipeline send |
+    flight + ack. With x = 2000 ns the peers' fragments of round R arrive early in
+    R+1, before the control frames at x: they are taken for R while its ack is
+    still open (until x - settle), every node's ack about R goes out at x in R+1,
+    and R is decided at R+1's deadline. Our own fragments may go out before our
+    control frame (the pre-window [16, 1500)), carrying the round's id and
+    numbering. A peer whose fragments of R arrive after x in R+1 is past the ack:
+    they are dropped, and the node whose ack lacks them halts."""
+    x, pre_end = 2000, 1500
+    deadline = x + (SSR_CTRL_WINDOW_NS - ssr_sim.TX_START_NS)
+    quiet_at = deadline + 100
+    b = await SSRBench(dut).bringup(pipe_depth=1, frag_delay=1, tx_start_ns=x, ctrl_deadline_ns=deadline,
+                                    pay_pre_end_ns=pre_end, frag_early_ns=600, settle_rounds=5)
+    dev, harness, tb = b.dev, b.harness, b.tb
+
+    await b.quiet(quiet_at)
+    rx0 = await b.rx_counters()
+    await b.rounds(4)
+    await b.quiet(quiet_at)
+    d = b.delta(await b.rx_counters(), rx0)
+    tb.log.info("rx counters over 5 rounds, control frames at %d ns: %s", x, d)
+    assert d["rx_ctrl"] == 10 and d["rx_accept"] == 10 + 10 * SSR_PEER_FRAGS, d
+    for k in ("rx_malformed", "rx_ctrl_late", "rx_round_drop", "rx_ack_disagree", "rx_sound_drop"):
+        assert d[k] == 0, f"{k} moved with fragments landing before x in the next round: {d}"
+
+    for _ in range(4):
+        delivered = await b.next_record()
+        rec = delivered.record
+        assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
+        for node in SSR_PEERS:
+            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+    assert b.round_id() >= rec.round_id + 1, "a round decided before the round after it"
+
+    # The pre-window: proposals posted just after a boundary go out before the
+    # round's own control frame, with the round's id, numbered from 0.
+    await RisingEdge(b.dp.round_start_pulse)
+    while not harness._received.empty():
+        harness._received.get_nowait()
+    pieces = [bytes((0xC0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(3)]
+    res = await dev.proposal.propose(pieces)
+    assert res.count == 3
+    ctrl_seen, pre, got = set(), 0, 0
+    for _ in range(200):
+        f = await harness.recv()
+        if f.is_ctrl:
+            ctrl_seen.add(f.round_id)
+            continue
+        assert f.payload == pieces[got], f"fragment {got} carried the wrong bytes"
+        if f.round_id not in ctrl_seen:
+            pre += 1
+            assert f.frag_idx == pre - 1, "pre-window fragments are numbered from 0"
+        got += 1
+        if got == 3:
+            break
+    assert got == 3 and pre >= 1, f"no fragment went out before its round's control frame (pre-window): {pre} of {got}"
+    ours = 0
+    for _ in range(10):
+        delivered = await b.next_record()
+        ours += delivered.record.frag_counts[SSR_NODE_ID]
+        if ours >= 3:
+            break
+    assert ours == 3, f"the records committed {ours} of our fragments, expected 3"
+    assert harness.late_rtl_fragments == 0
+
+    # Past the ack: the peers' fragments of R in R+1's batch AFTER the control
+    # frames at x. Age 1 with the ack closed: dropped, our ack lacks them, the
+    # peers' claim them - no agreed row, the node halts.
+    await harness.midround()
+    harness.frag_early_ns = None
+    await b.rounds(8)
+    d = b.delta(await b.rx_counters(), rx0)
+    assert d["rx_round_drop"] > 0, f"fragments of R after x in R+1 must be dropped: {d}"
+    assert await dev.consensus.read_halt(), "a node whose ack lacks fragments its peers count must halt"
+    assert await dev.delivery.read_fault() == 0, "an internal contract broke (FAULT)"
+    harness.stop()
+    if b._watcher:
+        b._watcher.cancel()
+    await dev.close()

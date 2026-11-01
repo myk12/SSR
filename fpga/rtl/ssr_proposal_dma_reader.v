@@ -9,7 +9,7 @@
  *   The proposal path is the commit path run backwards. The host owns a ring
  *   of 2^DEPTH_LOG2 entries of one page each, configured once (base and
  *   depth). An entry has the same shape as the frame it becomes: 64 empty
- *   bytes for ssr_tx_engine's header, then one piece of at most 4032 bytes
+ *   bytes for ssr_tx_engine's header, then one piece of at most 960 bytes
  *   (ssr_packet.vh). To propose, the host writes entries at its producer index
  *   and then writes the new producer index here - ONE posted MMIO write, the
  *   doorbell. That is the whole fast path; there is no per-entry descriptor,
@@ -25,7 +25,7 @@
  *   buffer has a free slot, and fewer than MAX_INFLIGHT reads are out. The
  *   address is a shift, as on the commit path:
  *
- *       dma_addr = ring_base + ((fetch mod 2^DEPTH_LOG2) << 11)
+ *       dma_addr = ring_base + ((fetch mod 2^DEPTH_LOG2) << 10)
  *
  *   consumer is what the host needs for flow control - an entry below it may
  *   be overwritten - and it goes back to the host two ways: this block's
@@ -34,8 +34,8 @@
  *   never has to read an MMIO register on the fast path.
  *
  * SEVERAL READS IN FLIGHT, COMPLETING IN ANY ORDER
- *   A 4 KiB read from host memory takes a microsecond or more; a round wants
- *   up to five entries every four. One read at a time cannot keep up, so up
+ *   A read from host memory takes about a microsecond; a 4 us round wants up
+ *   to nine entries, an 8 us one dozens. One read at a time cannot keep up, so up
  *   to MAX_INFLIGHT are outstanding. Each goes into its own buffer slot, and
  *   its tag is DMA_TAG_PROP with the slot number in the low bits - so a
  *   completion names its slot with no table here. ssr_proposal_buffer commits
@@ -56,9 +56,9 @@
  *   then PROP_STATUS.pending reads 1, no new slot starts streaming (o_hold), and an
  *   entry the host posts is flushed too - so the host waits for pending to
  *   clear before it posts again. A flush
- *   while the node is running can cost it the round in progress - the
- *   fragments it announced are gone - so do it with the core stopped, or
- *   accept that.
+ *   while the node is running is safe for the protocol - ack[self] counts
+ *   only fragments that started - but the entries it drops are gone without
+ *   a commit, so do it with the core stopped, or accept that.
  *
  * REGISTERS
  *   None of its own. The ring's settings (enable, base, depth, the producer
@@ -76,7 +76,7 @@ module ssr_proposal_dma_reader #
     parameter RAM_ADDR_WIDTH = 17,
     parameter RAM_SEL_PROP = 0,
     parameter DMA_TAG_PROP = 0,
-    parameter PROPOSAL_SLOT_BYTES = 2048,
+    parameter PROPOSAL_SLOT_BYTES = 1024,
     parameter PROPOSAL_SLOT_COUNT = 8,
     parameter MAX_INFLIGHT = 4,
     // Doorbells remembered for ts_db: as many as the deepest proposal ring

@@ -45,6 +45,9 @@ reg         open = 0;        reg [63:0] open_round = 0;
 reg         loc_sent = 0;    reg [63:0] loc_round = 0;
 reg         pl_sof = 0;      reg [7:0] pl_node = 0;   reg [63:0] pl_round = 0; reg [15:0] pl_idx = 0;
 reg         pl_commit = 0;
+reg  [31:0] late0 = 0;
+reg  [1:0]  pipe_depth = 2'd1;  // D (docs/pipeline.md); the T-pipe tests set it
+reg         ack_open   = 1'b0;  // ssr_core's o_ack_open (the control frame mid-round); P12 sets it
 reg         err_valid = 0;   reg [63:0] err_round = 0; reg [7:0] err_node = 0;
 reg  [63:0] qb_round = 0;
 wire [63:0] prev_ack;
@@ -59,7 +62,7 @@ ssr_presence_tracker #(
     .P_ROUND_DEPTH(DEPTH)
 ) dut (
     .clk(clk), .rst(rst),
-    .i_cfg_node_id(SELF), .i_cfg_node_count(N),
+    .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_cfg_pipe_depth(pipe_depth), .i_ack_open(ack_open),
     .i_open(open), .i_open_round_id(open_round),
     .i_local_sent(loc_sent), .i_local_round_id(loc_round),
     .i_pl_sof(pl_sof), .i_pl_node_id(pl_node), .i_pl_round_id(pl_round), .i_pl_frag_idx(pl_idx),
@@ -232,6 +235,83 @@ initial begin
     open_round_t(64'd20);                            // reuses 16's slot
     query(64'd20);
     check(qb_last == 32'd0, "a reused slot starts unstamped");
+
+    $display("---- P10 pipeline D = 2: a round counts until the boundary into R+2; the ack is R-2's");
+    pipe_depth = 2'd2;
+    late0 = late_count;
+    open_round_t(64'd30);
+    self_sent(64'd30);
+    fragment(1, 64'd30, 0);
+    open_round_t(64'd31);
+    fragment(1, 64'd30, 1);                          // one round late: still R's
+    fragment(2, 64'd30, 0);
+    fragment(2, 64'd31, 0);                          // and R+1's own, in its own slot
+    self_sent(64'd30);                               // our own count is the open round's only
+    query(64'd30);
+    check(cnt(0) == 1 && cnt(1) == 2 && cnt(2) == 1, "round 30 counts its late fragments, not our late send");
+    query(64'd31);
+    check(cnt(0) == 0 && cnt(1) == 0 && cnt(2) == 1, "round 31 counts only its own");
+    check(late_count == late0 + 32'd1, "the late own send is the only late one");
+    open_round_t(64'd32);
+    check(prev_ack == ack3(8'd1, 8'd2, 8'd1), "at the boundary into 32 the ack is round 30's");
+    fragment(1, 64'd30, 2);                          // two rounds late: past D
+    check(late_count == late0 + 32'd2, "a fragment of R after the boundary into R+D is late");
+    query(64'd30);
+    check(cnt(1) == 2, "and is not counted");
+    fragment(2, 64'd31, 1);                          // R+1 still counts at R+2
+    query(64'd31);
+    check(cnt(2) == 2, "round 31 still counts in 32");
+    open_round_t(64'd33);
+    check(prev_ack == ack3(8'd0, 8'd0, 8'd2), "at 33 the ack is round 31's");
+
+    $display("---- P11 pipeline D = 3: four slots hold R..R+3; R is read in R+3 and evicted at R+4");
+    pipe_depth = 2'd3;
+    open_round_t(64'd40);
+    fragment(1, 64'd40, 0);
+    open_round_t(64'd41);
+    open_round_t(64'd42);
+    fragment(1, 64'd40, 1);                          // two rounds late: inside D = 3
+    fragment(2, 64'd42, 0);
+    open_round_t(64'd43);
+    check(prev_ack == ack3(8'd0, 8'd2, 8'd0), "at 43 the ack is round 40's, with its late fragment");
+    query(64'd40);
+    check(qb_hit && cnt(1) == 2, "query B still holds round 40 in 43 (the verdict reads it there)");
+    fragment(1, 64'd40, 2);
+    query(64'd40);
+    check(cnt(1) == 2 && late_count == late0 + 32'd3, "three rounds late is past D = 3");
+    open_round_t(64'd44);                            // reuses 40's slot
+    query(64'd40);
+    check(!qb_hit, "round 40 is gone once 44 opens");
+    check(prev_ack == ack3(8'd0, 8'd0, 8'd0), "at 44 the ack is round 41's (nothing)");
+    query(64'd42);
+    check(qb_hit && cnt(2) == 1, "round 42 is still held");
+    pipe_depth = 2'd1;
+
+    $display("---- P12 the control frame at offset x, D = 1: round R counts into R+1 until x - settle, then freezes");
+    late0 = late_count;
+    open_round_t(64'd50);
+    fragment(1, 64'd50, 0);
+    open_round_t(64'd51);
+    ack_open = 1'b1;                                 // R+1, before x - settle
+    fragment(1, 64'd50, 1);                          // D rounds old: still R's
+    fragment(2, 64'd50, 0);
+    fragment(2, 64'd51, 0);                          // R+1's own, in its own slot
+    @(negedge clk);
+    check(prev_ack == ack3(8'd0, 8'd2, 8'd1), "while the ack is open it includes R's fragments landing in R+1");
+    query(64'd50);
+    check(cnt(1) == 2 && cnt(2) == 1 && late_count == late0, "round 50 counts its fragments landing in 51 before x");
+    ack_open = 1'b0;                                 // x - settle: the ack about 50 is final
+    fragment(1, 64'd50, 2);
+    check(late_count == late0 + 32'd1, "a fragment of R after x - settle in R+1 is late");
+    @(negedge clk);
+    check(prev_ack == ack3(8'd0, 8'd2, 8'd1), "and the ack does not move");
+    query(64'd51);
+    check(cnt(2) == 1, "round 51 counted its own fragment");
+    open_round_t(64'd52);
+    ack_open = 1'b1;
+    fragment(2, 64'd50, 1);                          // two rounds old: past D even while the ack is open
+    check(late_count == late0 + 32'd2, "the ack-open window extends D by part of a round, not more");
+    ack_open = 1'b0;
 
     $display("---- P9  reset forgets every round");
     @(negedge clk); rst = 1; @(negedge clk); rst = 0;

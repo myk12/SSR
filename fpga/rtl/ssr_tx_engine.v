@@ -10,10 +10,10 @@
  *   round out from that:
  *
  *     i_tx_start_pulse     one control frame        always, unconditionally
- *     + P_PAY_GAP_CYCLES   a skew gap (see below)
+ *     + i_cfg_pay_gap      a skew gap (see below)
  *     then                 a fragment whenever the proposal buffer offers a
  *                          whole slot, while i_tx_pay_open,
- *     + P_PACE_GAP_CYCLES  paced between them
+ *     i_cfg_pace_period    paced between them, start to start
  *
  *   NOTHING IS PLANNED. A proposal the host posts halfway through the round
  *   goes out in that round, as soon as the pacing allows. What this node sent
@@ -30,7 +30,13 @@
  *   pulse from the core. That is what makes the order structural rather than
  *   arranged: there is no instant at which a fragment could be admitted before
  *   the round's ack vector has left, and no second pulse that could be missed
- *   while the FSM was busy.
+ *   while the FSM was busy. The one exception is the pre-window (rev107): with
+ *   the control frame mid-round, ssr_core's i_tx_pay_pre_open lets fragments go
+ *   out from the round's start until (prop - ctrl_prop) before it. Nothing about
+ *   a round's ack depends on the order of its own frames; what the order kept
+ *   was a fragment from queueing ahead of a peer's control frame, and the
+ *   pre-window ends early enough for that. A round's id and fragment numbers
+ *   therefore start at the boundary (i_round_open), not at the control frame.
  *
  * THE PACING GAP IS WHAT REPLACED TDMA
  *   Every node now transmits over the whole round instead of in a slot of its
@@ -41,9 +47,9 @@
  *   The cap is a PERIOD, counted from one fragment's admission (its start)
  *   to the next one's:
  *
- *     i_cfg_pace_period = (N-1) x 165.76 ns x 1.02 / 4 ns = 85   at N = 3
+ *     i_cfg_pace_period = (N-1) x 83.84 ns x 1.02 / 4 ns = 43   at N = 3
  *
- *   (ssrd's derive_round; 2072 bytes on the wire for a 2048-byte frame), so a
+ *   (ssrd's derive_round; 1048 bytes on the wire for a 1024-byte frame), so a
  *   receiver taking from N-1 peers sees at most 98 % of its line. Until rev104
  *   the counter was a GAP loaded when the frame's last beat left this engine,
  *   so the period was the bus time plus the gap, and the bus hands a frame
@@ -56,7 +62,7 @@
  *
  *   The switch still sees a transient - all (N-1) senders are PTP-aligned, so
  *   their frames start together and the egress queue grows to (N-2) frames
- *   before the pacing gaps let it drain. At N = 3 that is one frame, 2072 B.
+ *   before the pacing gaps let it drain. At N = 3 that is one frame, 1048 B.
  *   Bounded, and small, because the pacing is per FRAGMENT and not per round;
  *   an unpaced sender would queue a whole round's payload instead.
  *
@@ -70,13 +76,13 @@
  *   If A began its payload the moment its own control frame was out, it would
  *   be transmitting a whole fragment before B had even started its control
  *   frame - and at a switch egress port those bytes can queue AHEAD of B's
- *   control frame, which then lands ~335 ns late at a third node and eats most
- *   of that node's Tc.
+ *   control frame, which then lands a frame time late (~84 ns at 1 KiB) at a
+ *   third node and eats into that node's control deadline.
  *
  *   So the gap has to cover the whole skew spread, 2g + t_ctrl, not just g.
- *   At 100 ns of spread that is 32 cycles: 128 ns, a percent of a round. The
- *   alternative is sizing Tc to absorb a whole frame, which costs about 0.7 us
- *   of commit latency every round instead.
+ *   At guard 50 that is 27 cycles: 108 ns (ssrd's pay_gap). The alternative is
+ *   sizing the deadline to absorb a whole frame, which costs commit latency
+ *   every round instead (about 0.7 us at the 4 KiB frames this was written for).
  *
  * WHAT MUST GO OUT EVERY ROUND
  *   The control frame, and only the control frame. It carries the ack vector, so
@@ -85,22 +91,23 @@
  *   sent at all.
  *
  * THE CONTROL FRAME LOOKS BACK ONLY
- *   It carries i_tx_ack - ssr_presence_tracker's counts for the round just
- *   ended: how many fragments we hold from each peer, and how many we sent.
- *   Nothing in it is about the round it opens. The last payload frame of the
- *   previous round left before that round's cutoff, so by the time this frame
- *   goes out the count it reports cannot change. Next to it, i_tx_sound_set:
+ *   It carries i_tx_ack - ssr_presence_tracker's counts for round cur - D (the
+ *   round just ended without a pipeline, docs/pipeline.md): how many fragments
+ *   we hold from each peer, and how many we sent. Nothing in it is about the
+ *   round it opens. That round's last payload frame left before its cutoff,
+ *   which ssrd sizes so it is counted by x - settle into cur, so by the time
+ *   this frame goes out the count it reports cannot change. Next to it, i_tx_sound_set:
  *   ssr_core's sound set in force, the set a receiver compares the ack over
  *   and must itself hold (docs/count_ack.md section 11).
  *
  * FRAGMENTS
- *   A frame is one page: 64 bytes of header and 4032 of payload. One
+ *   A frame is one page: 64 bytes of header and 960 of payload. One
  *   ssr_proposal_buffer slot is one page too, with the host's payload at offset
  *   64 and the first 64 bytes left for this module - the buffer streams rows
- *   1..63 of a slot and this module puts the header it composes in front.
+ *   1..15 of a slot and this module puts the header it composes in front.
  *   Fragments of a round are numbered 0, 1, 2 ... in the order they leave, at
- *   most P_FRAGS_PER_ROUND of them: that is how many pages each (round, node)
- *   region of the host's payload ring holds.
+ *   most i_cfg_frags_per_round of them: no more than the pages each (round,
+ *   node) region of the host's payload ring holds.
  *
  * A FRAGMENT IS ADMITTED ON ITS FIRST BEAT
  *   A fragment starts only when the buffer is already offering the slot's first
@@ -132,8 +139,7 @@
  *   later with no counter moving anywhere. Taking both facts from the buffer
  *   removes the class of bug rather than detecting it.
  *
- *   It also makes variable-length slots work without touching this file, which
- *   is the first item on ring_buffer.md's future-extensions list.
+ *   It also makes variable-length slots work without touching this file.
  *
  * WHY THE PAYLOAD BEAT IS REGISTERED RATHER THAN PASSED THROUGH
  *   AXI-Stream forbids deasserting TVALID before the handshake completes, and
@@ -141,24 +147,24 @@
  *   one-deep holding register below decouples the two: it accepts a beat
  *   whenever it is free, and holds it on the wire until the MAC takes it.
  *
- *   The register takes the frame's FIRST beat while the header beat is still on
- *   the wire (S_HDR), so the first payload beat follows the header with no gap.
- *   ssr_proposal_buffer streams one beat per cycle, so a fragment is 64 back-to-back
- *   beats - which is what the round's timing budget assumes.
+ *   The register takes the frame's FIRST beat at admission (S_IDLE), before the
+ *   header beat goes out, so the first payload beat follows the header with no gap.
+ *   ssr_proposal_buffer streams one beat per cycle, so a fragment is 16 back-to-back
+ *   beats - well inside the pace period between two starts.
  */
 
 module ssr_tx_engine #(
-    // Broadcast by default. One frame reaches every peer, which is what makes a
-    // round exactly one frame; set it to a multicast group if the segment is
-    // shared with anything else.
+    // Broadcast by default. One frame reaches every peer (the switch replicates
+    // it), so each frame is sent once, not N-1 times; set it to a multicast
+    // group if the segment is shared with anything else.
     parameter [47:0]  P_DST_MAC       = 48'hFF_FF_FF_FF_FF_FF,
 
     // Upper bound on a fragment's PAYLOAD, for counter widths and for spotting
     // a buffer that offers more than a frame holds. NOT the length of a frame -
     // that is i_buf_tx_len, decided per slot by ssr_proposal_buffer. Must equal
-    // SSR_FRAG_BYTES (4032: a page less the header), checked below. Defaulted
+    // SSR_FRAG_BYTES (960: a page less the header), checked below. Defaulted
     // to match so the module elaborates standalone.
-    parameter integer P_MAX_PAYLOAD_BYTES = 1984,
+    parameter integer P_MAX_PAYLOAD_BYTES = 960,
 
     parameter integer AXIS_DATA_WIDTH = 512,
     parameter integer AXIS_KEEP_WIDTH = AXIS_DATA_WIDTH/8,
@@ -187,14 +193,14 @@ module ssr_tx_engine #(
     // serves the cluster and ssrd tells each card who it is.
     input  wire [7:0]                       i_cfg_node_id,
     input  wire [47:0]                      i_cfg_src_mac,
-    // Most fragments this node sends in one round: the pages each (round, node)
-    // region of the host's payload ring holds. ssr_rx_engine refuses a
+    // Most fragments this node sends in one round: at most the pages each (round,
+    // node) region of the host's payload ring holds. ssr_rx_engine refuses a
     // frag_idx at or past it, so every node in the cluster runs one value.
     input  wire [7:0]                       i_cfg_frags_per_round,
     // Cycles to wait after our own control frame before starting the payload.
     // Must cover 2g + t_ctrl - the full clock-skew spread plus one control
     // frame - or our payload can queue ahead of a late peer's control frame at
-    // a switch egress. See the banner. 32 cycles = 128 ns at 250 MHz.
+    // a switch egress. See the banner. 27 cycles = 108 ns at 250 MHz, guard 50.
     input  wire [15:0]                      i_cfg_pay_gap,
     // The rate cap: cycles from one fragment's admission to the next one's,
     // so this node's transmit rate stays at or below R/(N-1). See the banner.
@@ -218,9 +224,17 @@ module ssr_tx_engine #(
     input  wire [63:0]                      i_tx_round_id,
     input  wire [31:0]                      i_tx_run_id,
     input  wire                             i_tx_pay_open,
+    // The round boundary (ssr_core's o_round_start_pulse, pure timing): a round's
+    // fragments are numbered from here and carry its id, which i_tx_round_id /
+    // i_tx_run_id hold from the cycle after it. And the pre-window: a fragment may
+    // also start while i_tx_pay_pre_open is high, BEFORE our control frame (the
+    // control frame at offset x mid-round, docs/pipeline.md "The control-frame
+    // offset x"); never high when the pre-window is off.
+    input  wire                             i_round_open,
+    input  wire                             i_tx_pay_pre_open,
 
     // ---- from ssr_presence_tracker ------------------------------------------
-    // Our ack vector about the previous round, node k at [8k +: 8]. Latched
+    // Our ack vector about round cur - D, node k at [8k +: 8]. Latched
     // with the start pulse.
     input  wire [63:0]                      i_tx_ack,
     // ---- from ssr_core: our sound set in force, latched with the ack ---------
@@ -288,10 +302,10 @@ initial begin
                BUF_BEAT_BITS, AXIS_DATA_WIDTH);
         $finish;
     end
-    // One proposal slot is one fragment. If these drift apart the fragment
-    // offsets this module stamps into the header stop describing where the
-    // bytes actually are, and the receiver scatters them to the wrong places in
-    // host memory - silently, because every frame is still well formed.
+    // One proposal slot is one fragment. If these drift apart a fragment stops
+    // fitting the page its frag_idx names, and the receiver scatters the
+    // bytes to the wrong places in host memory - silently, because every
+    // frame is still well formed.
     if (P_MAX_PAYLOAD_BYTES != SSR_FRAG_BYTES) begin
         $error("a fragment is a page less its header: P_MAX_PAYLOAD_BYTES %0d, SSR_FRAG_BYTES %0d",
                P_MAX_PAYLOAD_BYTES, SSR_FRAG_BYTES);
@@ -322,8 +336,14 @@ localparam [1:0] S_IDLE    = 2'd0,
 
 reg [1:0]  state_reg = S_IDLE;
 
-reg [63:0] round_id_reg = 64'd0;
+reg [63:0] round_id_reg = 64'd0;     // the frame on the wire's
 reg [31:0] run_id_reg   = 32'd0;
+// The round in progress, taken the cycle after its boundary (when ssr_core's
+// i_tx_round_id / i_tx_run_id hold it): every fragment admitted in the round
+// carries it, whether it goes before or after our control frame.
+reg        round_open_d_reg   = 1'b0;
+reg [63:0] data_round_id_reg  = 64'd0;
+reg [31:0] data_run_id_reg    = 32'd0;
 reg [63:0] ack_reg      = 64'd0;
 reg [7:0]  sound_reg    = 8'd0;
 reg [15:0] length_reg   = 16'd0;      // 0 for a header-only frame
@@ -335,8 +355,9 @@ reg        is_ctrl_reg  = 1'b0;
 // This round's fragments so far, and whether the round has started its payload.
 reg [FRAG_CNT_W-1:0]  frag_idx_reg  = {FRAG_CNT_W{1'b0}};
 reg                   pay_run_reg   = 1'b0;   // our control frame is out: payload may follow
-reg                   had_round_reg = 1'b0;   // a round has begun since reset (for o_empty_count)
-reg [15:0]            gap_cnt_reg   = 16'd0;  // counts down the skew gap and the pacing gap
+reg                   had_round_reg = 1'b0;   // our control frame went out this round (for o_empty_count)
+reg                   prev_empty_reg = 1'b0;  // ... and the round before it sent nothing, counted at our next one
+reg [15:0]            gap_cnt_reg   = 16'd0;  // counts down the skew gap and the pace period
 
 wire [15:0] frag_idx_16 = {{(16-FRAG_CNT_W){1'b0}}, frag_idx_reg};
 
@@ -360,20 +381,21 @@ reg                       beat_last_reg  = 1'b0;
 reg [15:0]                beat_index_reg = 16'd0;
 
 // The control frame is unconditional. The only thing that can stop it is this
-// module still being busy with the previous round - which, with the cutoff
-// sized against the round length at elaboration, means something upstream has
+// module still being busy with a frame - which, with the cutoff and the
+// pre-window sized against the round by ssrd, means something upstream has
 // stalled and is worth counting.
 wire ctrl_accepted = i_tx_start_pulse && (state_reg == S_IDLE);
 wire ctrl_dropped  = i_tx_start_pulse && (state_reg != S_IDLE);
 
 // A fragment starts when everything lines up: our control frame is out and
 // the round has not reached its cutoff (pay_run_reg, cleared at the cutoff -
-// the i_tx_pay_open term only covers the cycle before it follows), the gap has
-// run down, the round's budget is not spent, and the buffer is offering a
-// slot's first beat right now.
+// the i_tx_pay_open term only covers the cycle before it follows) or the
+// pre-window is open, the gap has run down, the round's budget is not spent,
+// and the buffer is offering a slot's first beat right now.
 wire pay_budget   = ({{(8-FRAG_CNT_W){1'b0}}, frag_idx_reg} < i_cfg_frags_per_round);
 wire gap_done     = (gap_cnt_reg == 16'd0);
-wire pay_accepted = pay_run_reg && gap_done && i_tx_pay_open && pay_budget
+wire pay_accepted = ((pay_run_reg && i_tx_pay_open) || i_tx_pay_pre_open)
+                 && gap_done && pay_budget
                  && (state_reg == S_IDLE) && !i_tx_start_pulse && i_buf_rd_valid;
 
 // The holding register may take a beat whenever it is free, or is being emptied
@@ -459,7 +481,7 @@ always @* begin
     header_bits[SSR_OFF_KIND     *8 +:  8] = is_ctrl_reg ? SSR_KIND_CTRL : SSR_KIND_PAYLOAD;
     header_bits[SSR_OFF_FLAGS    *8 +:  8] = 8'd0;
     header_bits[SSR_OFF_FRAG_IDX *8 +: 16] = be16(is_ctrl_reg ? 16'd0 : frag_idx_16);
-    // The ack is evidence about the previous round and rides only in the
+    // The ack is evidence about round cur - D and rides only in the
     // control frame. Eight single bytes, node k at SSR_OFF_ACK + k.
     header_bits[SSR_OFF_ACK      *8 +: 64] = is_ctrl_reg ? ack_reg : 64'd0;
 end
@@ -501,9 +523,9 @@ always @(posedge clk) begin
     if (i_tx_start_pulse) pay_run_reg <= 1'b0;
 
     // ...and the cutoff ends it first. This one is not a backstop: pay_open
-    // rises again at the next BOUNDARY, a whole dead zone before the next start
-    // pulse, and a payload still marked running would admit a fragment there -
-    // stamped with the round that has just ended, which every receiver drops.
+    // rises again at the next BOUNDARY, x before the next start pulse, and a
+    // payload still marked running would admit a fragment there - ahead of our
+    // control frame, outside the pre-window, at first still with the old round's id.
     if (!i_tx_pay_open) pay_run_reg <= 1'b0;
 
     // The skew gap runs down whatever the FSM is doing, so the control frame's
@@ -525,9 +547,9 @@ always @(posedge clk) begin
     case (state_reg)
         S_IDLE: begin
             // Control first. With one pulse this is no longer a priority
-            // question at all: pay_run_reg is only ever set by our own control
-            // frame leaving, so on the cycle the round starts there is nothing
-            // to prioritise against.
+            // question: pay_run_reg is only set by our own control frame leaving
+            // and the pre-window ends a frame before it, so on the cycle the
+            // control frame starts there is nothing to prioritise against.
             if (ctrl_accepted) begin
                 round_id_reg <= i_tx_round_id;
                 run_id_reg   <= i_tx_run_id;
@@ -541,12 +563,15 @@ always @(posedge clk) begin
                 tx_tod_reg      <= i_ptp_tod;
                 o_tx_ctrl_tod   <= i_ptp_tod;
 
+                had_round_reg   <= 1'b1;    // for o_empty_count
                 // The round before this one is over: did it send anything?
-                if (had_round_reg && frag_idx_reg == {FRAG_CNT_W{1'b0}})
+                // Counted here, with our control frame, as before rev107; the
+                // boundary only noted it (the numbering restarts there).
+                if (prev_empty_reg)
                     empty_count_reg <= empty_count_reg + 32'd1;
-                had_round_reg <= 1'b1;
-
-                frag_idx_reg    <= {FRAG_CNT_W{1'b0}};
+                // The fragment numbering is the round's, from its boundary
+                // (below), not the control frame's: with the control frame
+                // mid-round some of the round's fragments went out before it.
                 gap_cnt_reg     <= i_cfg_pay_gap;
 
                 beat_index_reg <= 16'd0;
@@ -554,10 +579,12 @@ always @(posedge clk) begin
             end else if (pay_accepted) begin
                 is_ctrl_reg <= 1'b0;
 
-                // round_id and run_id stay as the control frame latched them:
+                // round_id and run_id are the round's, taken at its boundary:
                 // every frame of a round carries the same pair, and re-reading
                 // ssr_core here would let a boundary crossing mid-period
                 // split one round's fragments across two round ids.
+                round_id_reg      <= data_round_id_reg;
+                run_id_reg        <= data_run_id_reg;
                 has_payload_reg   <= offered_valid;
                 length_reg        <= offered_len;
                 payload_beats_reg <= offered_beats;
@@ -579,7 +606,7 @@ always @(posedge clk) begin
                 // fragment goes out whatever the MAC does, and it carries
                 // this index.
                 o_local_sent       <= 1'b1;
-                o_local_sent_round <= round_id_reg;
+                o_local_sent_round <= data_round_id_reg;
 
                 beat_index_reg <= 16'd0;
                 state_reg      <= S_HDR;
@@ -633,8 +660,23 @@ always @(posedge clk) begin
         default: state_reg <= S_IDLE;
     endcase
 
-    // Accept the next beat into the holding register (in S_HDR: the frame's
-    // first beat). Written after the pop above so that a pop and a load in the
+    // A new round, the cycle after its boundary: take its id and start its
+    // fragment numbering. Written after the FSM so it wins over a fragment's
+    // last-beat increment on the same cycle - which the cutoff (a frame before
+    // the round's end) rules out anyway. The round before is over: did it send
+    // anything?
+    round_open_d_reg <= i_round_open;
+    if (round_open_d_reg) begin
+        data_round_id_reg <= i_tx_round_id;
+        data_run_id_reg   <= i_tx_run_id;
+        // (only a round we took part in: one whose control frame we sent)
+        prev_empty_reg <= had_round_reg && (frag_idx_reg == {FRAG_CNT_W{1'b0}});
+        had_round_reg  <= 1'b0;
+        frag_idx_reg  <= {FRAG_CNT_W{1'b0}};
+    end
+
+    // Accept the next beat into the holding register (at admission, in S_IDLE:
+    // the frame's first beat). Written after the pop above so that a pop and a load in the
     // same cycle leave the register loaded, which is what keeps the stream
     // gapless.
     if (payload_space && i_buf_rd_valid) begin
@@ -648,6 +690,9 @@ always @(posedge clk) begin
         state_reg              <= S_IDLE;
         round_id_reg           <= 64'd0;
         run_id_reg             <= 32'd0;
+        round_open_d_reg       <= 1'b0;
+        data_round_id_reg      <= 64'd0;
+        data_run_id_reg        <= 32'd0;
         ack_reg                <= 64'd0;
         sound_reg              <= 8'd0;
         length_reg             <= 16'd0;
@@ -657,6 +702,7 @@ always @(posedge clk) begin
         pay_run_reg            <= 1'b0;
         first_pl_reg           <= 1'b0;
         had_round_reg          <= 1'b0;
+        prev_empty_reg         <= 1'b0;
         gap_cnt_reg            <= 16'd0;
         o_local_sent           <= 1'b0;
         o_local_sent_round     <= 64'd0;

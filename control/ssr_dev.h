@@ -2,10 +2,11 @@
 /*
  * ssr_dev - user-space access to /dev/ssrN (kernel/ssr_uapi.h), both ways.
  *
- *   control        ssr_dev_open / info / activate / reboot / status / counters
+ *   control        ssr_dev_open / configure / enable / activate / disable /
+ *                  reboot / set_watchdog / kick / status / counters (d->info: the identity)
  *   kernel path    ssr_dev_propose_copy() = write(), ssr_dev_recv_copy() = read()
- *   zero-copy path ssr_dev_map(), then ssr_zc_propose() writes the ring entry and
- *                  the doorbell from user space, ssr_zc_poll() finds the next
+ *   zero-copy path ssr_dev_map(), then ssr_zc_propose() (= ssr_zc_post() +
+ *                  ssr_zc_doorbell()) writes the ring entry and the doorbell from user space, ssr_zc_poll() finds the next
  *                  record in the mapped verdict ring, ssr_zc_page() addresses a
  *                  page in the mapped payload ring. No syscall on the fast path.
  *
@@ -34,19 +35,28 @@ struct ssr_dev {
 	uint8_t *pay_ring;
 	uint8_t *ver_ring;
 	volatile uint32_t *regs;    /* the SSR register page, 4 KiB, uncached */
-	uint32_t zc_producer;       /* entries written (ssr_zc_post) */
-	uint32_t zc_rung;           /* what the doorbell last told the NIC: PROP_PRODUCER */
-	uint32_t zc_consumer;       /* last CONSUMER seen (from a record or the register) */
-	uint64_t zc_next_seq;       /* the record ssr_zc_poll() waits for */
-	uint64_t zc_lapped;         /* records the ring overwrote before we read them (ssr_zc_poll) */
 	int zc_room_from_records;   /* 1: a full ring is judged from the records' consumer, and
 	                             * PROP_CONSUMER (a PCIe read, 1-2 us) is read only on every 16th
 	                             * consecutive full: an open-loop producer rejecting at 1 us
 	                             * intervals fell behind its schedule on the register reads */
+
+	/* The producer's fields and the consumer's on cache lines of their own: in
+	 * one line (with the ring pointers the poller reads), a consumer spinning
+	 * in ssr_zc_poll pulled the line away after every post and each post's
+	 * write missed: ~250 ns a request, a producer ceiling of ~4 M requests/s
+	 * (perf on -12, 2026-10-12), which was taken for the NIC's. */
+	uint32_t zc_producer __attribute__((aligned(64)));  /* entries written (ssr_zc_post) */
+	uint32_t zc_rung;           /* what the doorbell last told the NIC: PROP_PRODUCER */
 	uint32_t zc_full_streak;
+
+	/* the consumer's (ssr_zc_poll); zc_consumer is also read by the producer,
+	 * written once a record */
+	uint32_t zc_consumer __attribute__((aligned(64)));  /* last CONSUMER seen (from a record or the register) */
+	uint64_t zc_next_seq;       /* the record ssr_zc_poll() waits for */
+	uint64_t zc_lapped;         /* records the ring overwrote before we read them (ssr_zc_poll) */
 	uint32_t zc_torn_streak;    /* polls of one record judged torn; past 1000 it is taken as is */
 	uint64_t zc_last_round;     /* round_id of the last record returned: the next must be +1 (torn-read check) */
-	uint32_t zc_last_run;       /* ... within one run; a new run_id starts the count again */
+	uint32_t zc_last_run;       /* ... within one run (the low 32 bits); a new run_id starts the count again */
 	uint8_t zc_last_kind;       /* ... and only from one commit to the next (a halt, leave or join breaks it) */
 	uint64_t zc_torn;           /* records seen with the new seq but the old body, re-read later */
 };
@@ -55,7 +65,7 @@ struct ssr_dev {
 struct ssr_record {
 	uint64_t round_id;
 	uint64_t seq;
-	uint32_t run_id;
+	uint32_t run_id;            /* the low 32 bits of the control plane's run id */
 	uint8_t commit_set;
 	uint8_t present_set;
 	uint8_t node_count;
@@ -102,9 +112,11 @@ int ssr_dev_propose_copy(struct ssr_dev *d, const void *piece, size_t len);
  * SSR_TX_MODE_REG_READS (three register reads a call, the old write()). A
  * setting of the device, not of this file: it holds until changed or reloaded. */
 int ssr_dev_set_tx_mode(struct ssr_dev *d, uint32_t mode);
+/* read() returns up to n decided rounds a call (1..64), each SSR_DLV_SIZE(d) bytes. */
+int ssr_dev_set_rx_batch(struct ssr_dev *d, uint32_t n);
 /* buf must hold sizeof(struct ssr_delivery) + the payload: node_count x
- * region_pages x 1984 covers any round (3 x 128 pages = 744 KiB on the
- * 2026-10 bitstream). Returns the number of bytes filled. */
+ * region_pages x 960 covers any round (3 x 128 pages = 360 KiB with 1 KiB
+ * pages, rev106). Returns the number of bytes filled. */
 int ssr_dev_recv_copy(struct ssr_dev *d, void *buf, size_t cap);
 
 /* ---- the zero-copy path ---- */
@@ -118,7 +130,7 @@ int ssr_dev_map_observer(struct ssr_dev *d);
 void ssr_dev_unmap(struct ssr_dev *d);
 /* Entries free in the proposal ring right now (reads the CONSUMER register). */
 uint32_t ssr_zc_room(struct ssr_dev *d);
-/* Write one piece (1..1984 bytes) into the next entry and ring the doorbell.
+/* Write one piece (1..SSR_PROPOSAL_PIECE_BYTES, 960) into the next entry and ring the doorbell.
  * -EAGAIN if the ring is full. */
 int ssr_zc_propose(struct ssr_dev *d, const void *piece, size_t len);
 /* The same in two halves, for a producer with several requests at hand:
@@ -132,6 +144,10 @@ void ssr_zc_doorbell(struct ssr_dev *d);
 /* The next record, if it has landed: fills *r, advances the cursor, returns 1;
  * returns 0 if not yet. raw, if not NULL, receives a pointer to the 64 bytes. */
 int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw);
+/* Whether ssr_zc_poll() would find a record now (its seq field has landed), without
+ * consuming it or touching the cursor: for a poller that takes a lock only when there
+ * is something to read (ssrd's observer). */
+int ssr_zc_ready(const struct ssr_dev *d);
 /* One page of the payload ring: 64 bytes of frame header, then the payload.
  * *len receives the payload length the header carries. */
 const uint8_t *ssr_zc_page(struct ssr_dev *d, uint64_t round_id, uint32_t node,

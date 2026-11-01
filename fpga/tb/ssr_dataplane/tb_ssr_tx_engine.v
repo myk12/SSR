@@ -77,6 +77,8 @@ reg [31:0]  run_id     = 32'd7;
 reg [63:0]  ack        = 64'h0000_0000_0003_0207;
 reg  [7:0]  sound = 8'b0000_0101;   // our sound set in force: node 1 dropped, say   // node 0: 7, node 1: 2, node 2: 3
 reg         pay_open   = 1'b0;
+reg         round_open = 1'b0;     // the boundary (ssr_core's o_round_start_pulse)
+reg         pre_open   = 1'b0;     // the pre-window (ssr_core's o_tx_pay_pre_open)
 reg         probe_on   = 1'b0;
 reg  [47:0] ptp_tod    = 48'h0012_1234_5678;
 reg  [47:0] slot_tod   = 48'h0012_0000_1111;
@@ -113,6 +115,7 @@ ssr_tx_engine #(
     .i_buf_tx_db(slot_db), .i_buf_tx_issue(slot_issue),
     .i_tx_start_pulse(start_pulse),
     .i_tx_round_id(round_id), .i_tx_run_id(run_id), .i_tx_pay_open(pay_open),
+    .i_round_open(round_open), .i_tx_pay_pre_open(pre_open),
     .i_tx_ack(ack),
     .i_tx_sound_set(sound),
 
@@ -247,14 +250,17 @@ begin @(negedge clk); posted = posted + n; end
 endtask
 
 // ---------------------------------------------------------------- drivers
-// A round as ssr_core plays it: pay_open rises at the boundary, the start pulse
-// follows (here: at once), and pay_open falls at the cutoff - end_round - after
+// A round as ssr_core plays it: the boundary (round_open, which also gives the
+// round its id), pay_open rises, the start pulse follows (here: a few cycles
+// later), and pay_open falls at the cutoff - end_round - after
 // which the engine finishes the fragment it is on and goes idle before the next
 // boundary. A test that wants a slot to wait for the NEXT round posts it after
 // end_round.
 task start_round(input [63:0] r);
 begin
-    @(negedge clk); round_id = r; pay_open = 1'b1; start_pulse = 1'b1;
+    @(negedge clk); round_id = r; pay_open = 1'b1; round_open = 1'b1;
+    @(posedge clk); @(negedge clk); round_open = 1'b0;
+    @(posedge clk); @(posedge clk); @(negedge clk); start_pulse = 1'b1;
     @(posedge clk); @(negedge clk); start_pulse = 1'b0;
 end
 endtask
@@ -278,7 +284,7 @@ initial begin
 end
 
 // ---------------------------------------------------------------- tests
-integer base_f, sent_count;
+integer base_f, sent_count, n_pre;
 reg [63:0] last_sent_round;
 
 // R7's probe: cycle stamps for "our control frame left" and "our first fragment
@@ -403,10 +409,11 @@ initial begin : main
     end_round;
     post(1);
     base_f = frames_seen;
-    @(negedge clk); pay_open = 1'b1;   // the boundary, no start pulse yet
+    @(negedge clk); round_id = 64'd200; pay_open = 1'b1; round_open = 1'b1;   // the boundary, no start pulse yet
+    @(posedge clk); @(negedge clk); round_open = 1'b0;
     settle(round_cycles(1) + 200);
     check(frames_seen == base_f, "a fragment went out between the boundary and the control frame");
-    @(negedge clk); round_id = 64'd200; start_pulse = 1'b1;
+    @(negedge clk); start_pulse = 1'b1;
     @(posedge clk); @(negedge clk); start_pulse = 1'b0;
     settle(round_cycles(1));
     check(frames_seen == base_f + 2 && log_kind[base_f] == SSR_KIND_CTRL && log_round[base_f+1] == 64'd200,
@@ -526,6 +533,33 @@ initial begin : main
     check(rd32(first_pl, SSR_PROBE_OFF_TS_TX)     == {2'b10, ptp_tod[29:0]},  "ts_tx is not the PHC at admission, as a stamp");
     check(rd32(first_pl, 0) == 32'd0 && rd32(first_pl, SSR_PROBE_OFF_TS_MAC_RX) == 32'd0,
           "the probe wrote outside the sender's stamps");
+    settle(4);
+
+    banner("R10 the pre-window: fragments before the control frame carry the round's id, numbered from 0, and the numbering goes on after it");
+    post(3);
+    base_f = frames_seen;
+    @(negedge clk); round_id = 64'd120; round_open = 1'b1;
+    @(posedge clk); @(negedge clk); round_open = 1'b0;
+    // ssr_core opens the pre-window at 16 ns, by when the engine holds the round's id
+    @(posedge clk); @(posedge clk); @(negedge clk); pre_open = 1'b1;
+    settle(PACE_PERIOD + 20);              // room for one or two, not three
+    @(negedge clk); pre_open = 1'b0;
+    while (dut.state_reg != 2'd0) @(negedge clk);
+    n_pre = frames_seen - base_f;
+    check(n_pre >= 1 && n_pre <= 2, "the pre-window did not send one or two fragments");
+    check(log_kind[base_f] == SSR_KIND_PAYLOAD && log_round[base_f] == 64'd120 && log_frag[base_f] == 16'd0,
+          "the first fragment of the pre-window is not round 120's fragment 0");
+    settle(40);
+    check(frames_seen == base_f + n_pre, "a fragment went out between the pre-window and the control frame");
+    @(negedge clk); pay_open = 1'b1; start_pulse = 1'b1;
+    @(posedge clk); @(negedge clk); start_pulse = 1'b0;
+    settle(round_cycles(3));
+    end_round;
+    check(log_kind[base_f + n_pre] == SSR_KIND_CTRL && log_round[base_f + n_pre] == 64'd120,
+          "the control frame did not follow the pre-window's fragments, with the round's id");
+    check(frames_seen == base_f + 4 && log_kind[base_f + 3] == SSR_KIND_PAYLOAD && log_round[base_f + 3] == 64'd120
+          && log_frag[base_f + 3] == 16'd2,
+          "after the control frame the round's numbering did not go on (the third fragment is not idx 2)");
     settle(4);
 
     // ------------------------------------------------------------------ report

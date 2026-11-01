@@ -61,7 +61,7 @@ module ssr_dma_tag_pool #
     parameter integer UNIT_COUNT  = 4,
 
     // Caller payload carried with each tag and handed back on completion.
-    // For the payload path this is the sending node id.
+    // For the payload path this is {round_id, node_id, stage slot}.
     parameter integer META_WIDTH  = 8,
 
     // ---- derived; do not override -----------------------------------------

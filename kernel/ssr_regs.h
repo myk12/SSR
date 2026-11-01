@@ -4,20 +4,23 @@
 
 #define SSR_APP_ID 0x53535201
 #define SSR_RB_TYPE 0x53535201
-#define SSR_RB_VERSION 0x00000500   /* the sound set in the control frame, the stop at a round
-                                     * boundary, HALT_SELF_ACK (rtl/ssr_csr.v, docs/count_ack.md 11);
-                                     * 0x400 was rev104: 2 KiB pages, run-time ring geometry */
+#define SSR_RB_VERSION 0x00000800   /* CFG_ROUND_OFFSET (docs/run_timebase.md 6);
+                                     * 0x700: the control frame at any offset, CFG_PAY_PRE_END_NS (rtl/ssr_csr.v,
+                                     * docs/pipeline.md "The control-frame offset x");
+                                     * 0x600: 1 KiB pages, CFG_PIPE_DEPTH;
+                                     * 0x500: the sound set in the control frame, the stop at a round
+                                     * boundary, HALT_SELF_ACK (docs/count_ack.md 11);
+                                     * 0x400: 2 KiB pages, run-time ring geometry */
 
 #define SSR_AUXILIARY_NAME "mqnic.app_53535201"
 
 /*
- * The register map: rtl/ssr_csr.v, one 4 KiB page at the bottom of the
- * application BAR. Its header is the reference; this file and
- * tb/mqnic_core_pcie_us/ssr_dataplane.py are copies of it.
+ * The register map: refer to rtl/ssr_csr.v
  */
 
 /* identity and build geometry (all read-only but SCRATCH; NODE, ROUND_NS and
- * GEOMETRY's node count read back what CFG_* was set to) */
+ * GEOMETRY [23:0] read back what CFG_* was set to; GEOMETRY [31:24], the verdict
+ * ring depth, is a build constant) */
 #define SSR_REG_TYPE            0x000
 #define SSR_REG_VERSION         0x004
 #define SSR_REG_NEXTPTR         0x008
@@ -37,17 +40,18 @@
 #define SSR_BUILD_CLK_MHZ(b)          (((b) >> 16) & 0xff)
 #define SSR_BUILD_LINE_RATE_GBPS(b)   (((b) >> 24) & 0xff)
 /* What the configuration must stay within. */
-#define SSR_LIMITS_STAGE_SLOTS(l)     ((l) & 0xffff)        /* (N-1) * frags_per_round must fit */
+#define SSR_LIMITS_STAGE_SLOTS(l)     ((l) & 0xffff)        /* (N-1) x frags x the rounds still arriving (D, +1 with x past the settle) must fit */
 #define SSR_LIMITS_PROP_SLOTS(l)      (((l) >> 16) & 0xff)
 #define SSR_LIMITS_MAX_FRAGS(l)       (((l) >> 24) & 0xff)  /* the ceiling on CFG_FRAGS_PER_ROUND */
 #define SSR_LIMITS2_REGION_SHIFT_MAX(l)  ((l) & 0xff)       /* the largest region CFG_PAY_GEOMETRY may name */
 #define SSR_LIMITS2_PAY_DEPTH_MAX(l)     (((l) >> 8) & 0xff)  /* the deepest payload ring, log2 rounds */
+#define SSR_LIMITS2_PIPE_MAX(l)          (((l) >> 16) & 0xff) /* the deepest pipeline CFG_PIPE_DEPTH may name (1: none) */
 
 /*
  * The cluster and the round (rtl/ssr_csr.v, 0x040). The FPGA derives nothing:
  * ssrd computes every instant from ssr.cfg and BUILD, and writes them here
- * before the first activation. Writable only while CORE_CONTROL.enable is 0.
- * They reset to the AU200 build's values: node 0 of 3, 4000 ns.
+ * before the first activation. Writable only while CORE_CONTROL.enable is 0 and
+ * CORE_STATUS.running has dropped (the run ends at the next round boundary).
  */
 #define SSR_REG_CFG_NODE            0x040   /* [7:0] node id, [15:8] node count */
 #define SSR_REG_CFG_QUORUM          0x044   /* [3:0] witnesses needed to commit */
@@ -56,12 +60,16 @@
 #define SSR_REG_CFG_ROUND_NS        0x050
 #define SSR_REG_CFG_ROUNDS_PER_SEC  0x054   /* 1e9 / round_ns, must divide */
 #define SSR_REG_CFG_TX_START_NS     0x058   /* our control frame leaves here */
-#define SSR_REG_CFG_CTRL_DEADLINE_NS 0x05c  /* peers' control frames in by; R is decided here in R+1 */
+#define SSR_REG_CFG_CTRL_DEADLINE_NS 0x05c  /* peers' control frames in by; R is decided here in R+D (CFG_PIPE_DEPTH) */
 #define SSR_REG_CFG_PAY_CUTOFF_NS   0x060   /* no fragment starts at or after */
 #define SSR_REG_CFG_PACE_PERIOD     0x064   /* [15:0] cycles from one fragment's start to the next (the rate cap) */
 #define SSR_REG_CFG_PAY_GAP         0x068   /* [15:0] cycles from our control frame to our first fragment */
 #define SSR_REG_CFG_FRAGS_PER_ROUND 0x06c   /* [7:0] <= the region's pages */
 #define SSR_REG_CFG_PROBE           0x070   /* bit 0: stamp the latency probe into every fragment */
+#define SSR_REG_CFG_PIPE_DEPTH      0x078   /* [1:0] D, the pipeline depth: R decided at R+D's deadline (docs/pipeline.md) */
+#define SSR_REG_CFG_PAY_PRE_END_NS  0x07C   /* fragments may also start in [16, this) before our control frame; 0 = off */
+#define SSR_REG_CFG_ROUND_OFFSET_LO 0x080   /* O: round_id = PHC ns / round_ns + O; 0 = the absolute mapping */
+#define SSR_REG_CFG_ROUND_OFFSET_HI 0x084   /* (docs/run_timebase.md 6; ssrd keeps it per log) */
 #define SSR_REG_CFG_PAY_GEOMETRY    0x074   /* [4:0] region shift, [12:8] payload ring depth log2; written
                                              * only while the core and payload delivery are off */
 
@@ -97,7 +105,7 @@
 #define SSR_REG_HALT_WITNESS    0x14c   /* who agreed with us in that evaluation */
 #define SSR_REG_HALT_MEMBERSHIP 0x150
 #define SSR_REG_HALT_SOUND_SET  0x154   /* [7:0] produced, [15:8] held before (compared under) */
-#define SSR_REG_HALT_SELF_ACK_LO 0x158  /* our ack vector at the halt, node k at [8k +: 8], k = 0..3 */
+#define SSR_REG_HALT_SELF_ACK_LO 0x158  /* our ack vector at the halt (about HALT_ROUND, or HALT_ROUND - D for a time fault), node k at [8k +: 8], k = 0..3 */
 #define SSR_REG_HALT_SELF_ACK_HI 0x15c  /* k = 4..7 */
 
 #define SSR_CORE_CTRL_ENABLE    (1u << 0)   /* a level */
@@ -118,7 +126,7 @@
  * (base, depth, PROP_CONTROL.enable). To propose: write entries at the producer
  * index, then write the new producer index to PROP_PRODUCER - one posted MMIO
  * write, the doorbell. Indices are free-running u32 counts of entries; entry i
- * lives at base + ((i mod depth) << 11).
+ * lives at base + ((i mod depth) << 10) (SSR_PROPOSAL_ENTRY_BYTES).
  *
  * Flow control: an entry below PROP_CONSUMER is whole on the NIC and may be
  * overwritten; post only while producer - consumer < depth. PROP_CONSUMER is also
@@ -128,7 +136,7 @@
  * AN ENTRY HAS THE SAME SHAPE AS A FRAME (rtl/ssr_packet.vh): bytes 0..63 are
  * left empty - ssr_tx_engine writes the frame header there - and the payload
  * piece, at most SSR_PROPOSAL_PIECE_BYTES, starts at SSR_PROPOSAL_PAYLOAD_OFF.
- * Cut the application's byte stream at 1984, not 2048; one entry becomes one
+ * Cut the application's byte stream at 960, not 1024; one entry becomes one
  * fragment, one wire frame, one page at the peers.
  *
  * A failed read sets PROP_STATUS.error and PROP_CONSUMER stops on the failed entry;
@@ -137,9 +145,9 @@
  * jumps to PRODUCER). Both are carried out once no read is in flight: wait
  * for PROP_STATUS.pending to clear before posting again.
  */
-#define SSR_PROPOSAL_ENTRY_BYTES        2048    /* one slot, one frame, one page */
+#define SSR_PROPOSAL_ENTRY_BYTES        1024    /* one slot, one frame, one page */
 #define SSR_PROPOSAL_PAYLOAD_OFF        64      /* the header row belongs to the FPGA */
-#define SSR_PROPOSAL_PIECE_BYTES        (SSR_PROPOSAL_ENTRY_BYTES - SSR_PROPOSAL_PAYLOAD_OFF)   /* 1984 */
+#define SSR_PROPOSAL_PIECE_BYTES        (SSR_PROPOSAL_ENTRY_BYTES - SSR_PROPOSAL_PAYLOAD_OFF)   /* 960 */
 
 #define SSR_REG_PROP_CONTROL    0x200
 #define SSR_REG_PROP_STATUS     0x204
@@ -162,10 +170,11 @@
 #define SSR_PROP_STATUS_PENDING         (1u << 3)   /* flush / clear_error not yet done */
 
 /*
- * Delivery: speculative delivery to the host (docs/commit_path.md §9).
+ * Delivery: speculative delivery to the host (docs/speculative_delivery.md).
  * Two rings in host memory, programmed by base address. A fragment is DMA'd
- * to its page as it arrives; a 64-byte verdict record follows when the round
- * is decided, after every page of that round has landed.
+ * to its page as it arrives; a commit's 64-byte verdict record follows when the
+ * round is decided, after every page of that round has landed; events (HALT /
+ * LEAVE / JOIN) wait for no fence.
  */
 #define SSR_REG_DLV_CONTROL     0x300
 #define SSR_REG_DLV_STATUS      0x304   /* [7:0] fence units idle, [15:8] tag high water */
@@ -221,7 +230,7 @@
 #define SSR_REG_PAY_CPL             0x50c
 #define SSR_REG_PAY_ERR             0x510
 #define SSR_REG_PAY_STARVE          0x514
-#define SSR_REG_PRES_LATE           0x51c   /* a fragment counted after its round closed */
+#define SSR_REG_PRES_LATE           0x51c   /* a fragment for a round no longer counting (past the boundary into R+D, or x - settle into it): not counted */
 #define SSR_REG_PRES_ERR            0x520
 #define SSR_REG_PRES_ERR_MISS       0x524
 #define SSR_REG_VERDICT_RECORDS     0x528
@@ -255,12 +264,12 @@
 /*
  * Where the pages are (rtl/ssr_verdict.vh):
  *   region(R, k) = payload_base + (((R mod 2^pay_depth_log2) * N + k) << region_shift)
- *   page(R, k, f) = region(R, k) + (f << 11)
+ *   page(R, k, f) = region(R, k) + (f << 10)
  * region_shift and pay_depth_log2 are set at CONFIGURE (CFG_PAY_GEOMETRY) and
  * read back from GEOMETRY. Every page carries the frame header it arrived with
  * in its first 64 bytes.
  */
-#define SSR_PAGE_SHIFT              11
+#define SSR_PAGE_SHIFT              10
 #define SSR_PAGE_PAYLOAD_OFFSET     64
 
 /*

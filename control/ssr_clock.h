@@ -11,9 +11,10 @@
  * phc = p_ref + (raw - m_ref) x rate over the last 100 ms; readers take the
  * fit through a seqlock.
  *
- * Users: bench/ssr_bench.c (the PHC of the SSR card it measures) and
- * swssr/swssr.c (the same PHC: the software dataplane's round clock is the
- * clock the hardware dataplane runs on, synchronised by the same ptp4l).
+ * Users: bench/ssr_bench.c (the PHC of the SSR card it measures),
+ * bench/baselines/swssr/{swssr,selfint}.c (the ConnectX port's PHC, synchronised
+ * by that baseline's own ptp4l, ptp.sh), bench/wvr_bench.c, bench/wvr_raft.c and
+ * bench/xburst.c.
  */
 #ifndef SSR_CLOCK_H
 #define SSR_CLOCK_H

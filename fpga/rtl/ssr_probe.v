@@ -10,8 +10,10 @@
  * the synchronised PHC so a host can subtract across cards:
  *
  *   TX_CTRL_TOD     our last control frame left ssr_tx_engine
- *   TX_MAC_TOD      the MAC finished sending it (Corundum's transmit
- *                   completion carries the MAC's timestamp)
+ *   TX_MAC_TOD      the MAC finished sending our last SSR frame (Corundum's
+ *                   transmit completion carries the MAC's timestamp): the
+ *                   control frame only if no fragment followed it, since
+ *                   fragments carry the same transmit tag
  *   RX_MAC_TOD_k    the MAC finished receiving peer k's last accepted
  *                   control frame (the frame's receive timestamp)
  *   RX_LADDER_TOD_k it reached ssr_rx_engine's ladder
@@ -24,7 +26,8 @@
  * where the ToD and the relative clock are both in hand on the same cycle,
  * a MAC timestamp is turned into ToD as tod_now - (rel_now - stamp). The
  * ns field borrows from the seconds. A ToD is {sec[15:0], ns[31:0]}: 18
- * hours without ambiguity, the same six-byte form the frame headers carry.
+ * hours without ambiguity (the payload stamps since rev104 are 4 bytes, ns
+ * only: ssr_packet.vh).
  *
  * Off every path: written on the side when a frame is accepted or a
  * completion returns, read only by ssr_csr (0x540).
@@ -39,7 +42,7 @@ module ssr_probe (
 
     // ssr_tx_engine: our last control frame's departure
     input  wire [47:0]  i_tx_ctrl_tod,
-    // ssr_tx_mux: an SSR transmit completion, with the MAC timestamp's ns
+    // ssr_tx_mux: an SSR transmit completion (any SSR frame), with the MAC timestamp's ns
     input  wire         i_cpl_pulse,
     input  wire [31:0]  i_cpl_ns,
 

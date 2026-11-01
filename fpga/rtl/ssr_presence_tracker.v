@@ -6,12 +6,13 @@
  * ssr_presence_tracker - how many of each node's fragments we hold, per round.
  *
  * WHAT IT IS FOR
- *   Every node's control frame at the top of round R+1 carries an ACK VECTOR
+ *   Every node's control frame of round R+D (at offset x) carries an ACK VECTOR
  *   about round R: for each peer k, how many of k's fragments it holds, and
  *   for itself, how many it sent (docs/count_ack.md). This module keeps those
  *   counts. It is the only place in the design that knows a count:
  *
- *     o_prev_ack    our vector about the round before the open one. It goes
+ *     o_prev_ack    our vector about the round D before the open one (D =
+ *                   i_cfg_pipe_depth, 1 without a pipeline). It goes
  *                   out in our control frame (ssr_tx_engine) and is what a
  *                   peer's vector must equal to be trusted (ssr_rx_engine's
  *                   last rung).
@@ -32,18 +33,24 @@
  *   Our own fragments count when ssr_tx_engine starts them (o_local_sent): our
  *   bytes are in our own host memory already, nothing has to land.
  *
- * ONLY THE OPEN ROUND COUNTS
+ * ONLY THE D NEWEST ROUNDS COUNT
  *   A round opens at its boundary (ssr_core's o_round_start_pulse, ungated -
- *   pure timing) and stays open until the next one. Anything that arrives for
- *   another round is not counted and is charged to o_late_count. That is what
- *   freezes round R's counts at the boundary into R+1: our ack about R goes out
- *   ~330 ns later, peers compare against it through R+1's control period, and
+ *   pure timing) and keeps counting peers' fragments until D boundaries later
+ *   (D = i_cfg_pipe_depth: its fragments may still be on the way, docs/
+ *   pipeline.md; our own count only while it is the open round, which is
+ *   when we send it). Anything that arrives for an older round is not counted
+ *   and is charged to o_late_count - unless it is D rounds old and our control
+ *   frame, at offset x in the round, has not left yet (i_ack_open, ssr_core;
+ *   docs/pipeline.md "The control-frame offset x"). That is what freezes round
+ *   R's counts at the boundary into R+D (x - settle into it with i_ack_open):
+ *   our ack about R goes out at x, peers compare against it through R+D's
+ *   control period, and
  *   the verdict for R is written after that - all three must see one value.
- *   ssr_rx_engine already refuses a payload frame from another round; what can
- *   still be late here is a fragment admitted just before the boundary whose
- *   last beat is stored just after it. The transmit cutoff (TX_PAY_CUTOFF_NS in
- *   ssr_dataplane) is sized so that does not happen; this counter is how you
- *   would see that it did.
+ *   ssr_rx_engine already refuses a payload frame from a round outside that
+ *   window; what can still be late here is a fragment admitted just before the
+ *   window closes whose last beat is stored just after it. The transmit cutoff
+ *   (CFG_PAY_CUTOFF_NS, ssrd's derive_round) is sized so that does not happen;
+ *   this counter is how you would see that it did.
  *
  * DMA ERRORS
  *   ssr_payload_dma_writer reports a completion error as (round, node): the bytes
@@ -56,9 +63,10 @@
  * ROUND SLOTS
  *   P_ROUND_DEPTH slots, a power of two, indexed by the low bits of the round id
  *   and holding the full id to tell a hit from a wrap. Round R is still needed
- *   in R+1 (the ack, and its decision) and by the verdict writer after that,
- *   possibly late if its pages are still draining; four leaves two rounds of
- *   slack. Opening a round clears its slot, which is the only eviction.
+ *   in R+D (the ack, and its decision) and by the verdict writer after that,
+ *   possibly late if its pages are still draining. Opening a round clears its
+ *   slot, which is the only eviction, so D <= P_ROUND_DEPTH - 1: with four
+ *   slots, D = 3 holds R..R+3 and R is read in R+3 (ssr_csr clamps D).
  */
 
 module ssr_presence_tracker #
@@ -76,6 +84,11 @@ module ssr_presence_tracker #
      */
     input  wire [7:0]               i_cfg_node_id,
     input  wire [7:0]               i_cfg_node_count,
+    input  wire [1:0]               i_cfg_pipe_depth,     // D, 1..3
+    // ssr_core's o_ack_open: high from a boundary until our control frame's offset
+    // x less the settle. While it is, round open - D still counts (its ack leaves
+    // at x). Never high with the control frame at the round's start.
+    input  wire                     i_ack_open,
 
     /*
      * A round begins: ssr_core's o_round_start_pulse and o_round_id.
@@ -109,7 +122,7 @@ module ssr_presence_tracker #
     input  wire [7:0]               i_err_node,
 
     /*
-     * Our ack vector about the round before the open one, node k at [8k +: 8].
+     * Our ack vector about round open - D, node k at [8k +: 8].
      * Registered; zero until that round has been held.
      */
     output reg  [63:0]              o_prev_ack,
@@ -123,11 +136,12 @@ module ssr_presence_tracker #
     output wire [8*16-1:0]          o_qb_frag_count,   // node k at [16k +: 16]
     // last_frag_ts: when the latest peer fragment of the queried round was
     // counted (4-byte stamp, ssr_packet.vh), 0 if none was. Its margin to the
-    // next boundary is the margin prop leaves (docs/rev104.md 4.4).
+    // boundary into R+D (x - settle into it with i_ack_open) is the margin
+    // prop leaves (docs/rev104.md 4.4).
     output wire [31:0]              o_qb_last_frag_ts,
     input  wire [47:0]              i_ptp_tod,
 
-    output wire [31:0]              o_late_count,      // fragments for a round not open
+    output wire [31:0]              o_late_count,      // fragments for a round no longer counting
     output wire [31:0]              o_err_count,       // present bits withdrawn by a DMA error
     output wire [31:0]              o_err_miss_count   // DMA errors for a round no longer held
 );
@@ -150,7 +164,7 @@ end
 // ---------------------------------------------------------------- the slots
 // One entry per (slot, node), addressed as {slot, node}. Counts are 8 bits:
 // ssr_rx_engine refuses a frag_idx at or past the fragments-per-round setting
-// (<= 64), and ssr_tx_engine never sends more than that. A node at or past
+// (<= 128, SSR_MAX_FRAGS), and ssr_tx_engine never sends more than that. A node at or past
 // the node count never counts - ssr_rx_engine refuses its frames - so its
 // entries stay zero.
 reg              slot_valid [0:DEPTH-1];
@@ -188,8 +202,17 @@ always @(posedge clk) begin
     end
 end
 
-wire       pl_open  = open_valid_reg && (pl_round_reg == open_round_reg);
-wire [7:0] pl_have  = count[open_slot*8 + pl_node_reg[2:0]];
+// A peer's fragment counts into its own round's slot while that round is one of
+// the D newest (open - pl_round < D), or the round D back before our control
+// frame's offset closes it (i_ack_open), the slot still holding it. With D = 1
+// and the control frame at the round's start this is the open round alone.
+wire [63:0]       pl_age   = open_round_reg - pl_round_reg;
+wire [SLOT_W-1:0] pl_slot  = pl_round_reg[SLOT_W-1:0];
+wire       pl_open  = open_valid_reg
+                   && ((pl_age < {62'd0, i_cfg_pipe_depth})
+                       || (i_ack_open && (pl_age == {62'd0, i_cfg_pipe_depth})))
+                   && slot_valid[pl_slot] && (slot_round[pl_slot] == pl_round_reg);
+wire [7:0] pl_have  = count[pl_slot*8 + pl_node_reg[2:0]];
 // The next fragment in order, and only that one.
 wire       pl_count = i_pl_commit && pl_open && (pl_idx_reg == {8'd0, pl_have});
 wire       pl_late  = i_pl_commit && !pl_open;
@@ -224,9 +247,9 @@ end
 integer k;
 always @(posedge clk) begin
     if (pl_count) begin
-        count[open_slot*8 + pl_node_reg[2:0]] <= pl_have + 8'd1;
-        slot_last_ns[open_slot]  <= i_ptp_tod[29:0];
-        slot_last_any[open_slot] <= 1'b1;
+        count[pl_slot*8 + pl_node_reg[2:0]] <= pl_have + 8'd1;
+        slot_last_ns[pl_slot]  <= i_ptp_tod[29:0];
+        slot_last_any[pl_slot] <= 1'b1;
     end
     if (self_count)
         count[open_slot*8 + SELF] <= count[open_slot*8 + SELF] + 8'd1;
@@ -261,10 +284,12 @@ always @(posedge clk) begin
 end
 
 // ---------------------------------------------------------------- our ack
-// The round before the open one. Re-read every cycle rather than snapshotted
-// at the boundary, so a fragment counted on the boundary cycle itself is in it
-// - the same value query B will report for that round.
-wire [63:0]       prev_round = open_round_reg - 64'd1;
+// The round D before the open one: its counts are final once i_ack_open has
+// fallen (at the boundary into the open round when the control frame leaves at
+// the round's start), its last fragments due before then. Re-read every cycle rather
+// than snapshotted at the boundary, so a fragment counted on the boundary cycle
+// itself is in it - the same value query B will report for that round.
+wire [63:0]       prev_round = open_round_reg - {62'd0, i_cfg_pipe_depth};
 wire [SLOT_W-1:0] prev_slot  = prev_round[SLOT_W-1:0];
 wire              prev_hit   = open_valid_reg && slot_valid[prev_slot] && (slot_round[prev_slot] == prev_round);
 

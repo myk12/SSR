@@ -2,7 +2,7 @@
 /*
  * ssr_rings.c - the three rings in host memory, and pointing the NIC at them.
  *
- *   proposal ring   host -> NIC   2^prop_depth_log2 entries of 2 KiB (256 allocated)
+ *   proposal ring   host -> NIC   2^prop_depth_log2 entries of 1 KiB (256 allocated)
  *   payload ring    NIC -> host   2^pay_depth_log2 rounds x N nodes x 2^region_shift
  *   verdict ring    NIC -> host   2^ver_depth_log2 records of 64 B
  *
@@ -10,7 +10,7 @@
  * the NIC writes them, the CPU reads them, nobody flushes anything); pages
  * because they have to outlive the device, see LIFETIME in ssr_drv.h. The verdict ring is primed with seq = ~0 in every
  * slot, so "the record with seq s has landed" is exactly "slot s holds seq s"
- * (ring_buffer.md). The hardware consumes nothing; records age out.
+ * (docs/host_driver.md 2). The hardware consumes nothing; records age out.
  */
 
 #include <linux/delay.h>
@@ -32,7 +32,7 @@ static void ssr_prime_verdict_ring(struct mqnic_app_ssr *ssr)
 		put_unaligned_be64(~0ULL, (u8 *)ssr->ver_ring + i * SSR_VERDICT_RECORD_BYTES + SSR_VERDICT_OFF_SEQ);
 }
 
-/* ---- the payload ring: 24 MiB, physically contiguous ----
+/* ---- the payload ring: pay_ring_mib (48 MiB), physically contiguous ----
  *
  * The buddy allocator stops at 4 MiB (MAX_ORDER), so dma_alloc_coherent() can
  * only give us this much from a CMA area or behind an IOMMU. The testbed's
@@ -148,7 +148,6 @@ static int ssr_ring_map(struct mqnic_app_ssr *ssr, struct page *page, u64 bytes,
 }
 
 /* ---- all three ---- */
-
 int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 {
 	struct ssr_info *inf = &ssr->info;
@@ -164,6 +163,7 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 	}
 	inf->ver_ring_bytes = (u64)SSR_VERDICT_RECORD_BYTES << inf->ver_depth_log2;
 
+	// apply for the pages
 	ssr->prop_page = ssr_ring_pages(ssr, inf->prop_ring_bytes, &small);
 	ssr->pay_page = ssr_ring_pages(ssr, inf->pay_ring_bytes, &ssr->pay_contig);
 	ssr->ver_page = ssr_ring_pages(ssr, inf->ver_ring_bytes, &small);
@@ -173,6 +173,8 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 				PAGE_ALIGN(inf->pay_ring_bytes) >> PAGE_SHIFT);
 		goto fail_pages;
 	}
+
+	// map them for DMA
 	if (ssr_ring_map(ssr, ssr->prop_page, inf->prop_ring_bytes, &ssr->prop_dma) ||
 	    ssr_ring_map(ssr, ssr->pay_page, inf->pay_ring_bytes, &ssr->pay_dma) ||
 	    ssr_ring_map(ssr, ssr->ver_page, inf->ver_ring_bytes, &ssr->ver_dma)) {
@@ -180,6 +182,8 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 		goto fail_map;
 	}
 	ssr->rings_mapped = true;
+
+	// get the CPU pointers to the pages
 	ssr->prop_ring = page_address(ssr->prop_page);
 	ssr->pay_ring = page_address(ssr->pay_page);
 	ssr->ver_ring = page_address(ssr->ver_page);
@@ -199,12 +203,13 @@ fail_map:
 		dma_unmap_page(ssr->dma_dev, ssr->pay_dma, PAGE_ALIGN(inf->pay_ring_bytes), DMA_BIDIRECTIONAL);
 	ssr->prop_dma = ssr->pay_dma = ssr->ver_dma = 0;
 fail_pages:
+	/* free the pages */
 	ssr_rings_free_pages(ssr);
 	return -ENOMEM;
 }
 
 /* The DMA mappings go while the device is still there (remove(), or a
- * reconfiguration that resizes the payload ring). */
+ * failed probe). */
 void ssr_rings_unmap(struct mqnic_app_ssr *ssr)
 {
 	struct ssr_info *inf = &ssr->info;

@@ -288,15 +288,15 @@ localparam integer RAM_SEG_BE_WIDTH   = RAM_SEG_DATA_WIDTH/8;
 localparam integer RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH - $clog2(RAM_SEG_COUNT*RAM_SEG_BE_WIDTH);
 
 // A proposal slot IS a frame IS a page.
-localparam integer SLOT_BYTES = 2048;
-localparam integer PAGE_SHIFT = 11;
+localparam integer SLOT_BYTES = 1024;
+localparam integer PAGE_SHIFT = 10;
 localparam integer SLOT_COUNT = 16;
 localparam integer BEAT_BYTES = RAM_SEG_BE_WIDTH;                 // 64: a beat is a segment
 localparam integer ROW_BYTES  = RAM_SEG_COUNT*RAM_SEG_BE_WIDTH;   // 128
-localparam integer SLOT_BEATS = SLOT_BYTES/BEAT_BYTES;            // 32
-localparam integer SLOT_ROWS  = SLOT_BYTES/ROW_BYTES;             // 16
-localparam integer FRAG_BYTES = SLOT_BYTES - BEAT_BYTES;          // 1984
-localparam integer FRAG_BEATS = SLOT_BEATS - 1;                   // 31
+localparam integer SLOT_BEATS = SLOT_BYTES/BEAT_BYTES;            // 16
+localparam integer SLOT_ROWS  = SLOT_BYTES/ROW_BYTES;             // 8
+localparam integer FRAG_BYTES = SLOT_BYTES - BEAT_BYTES;          // 960
+localparam integer FRAG_BEATS = SLOT_BEATS - 1;                   // 15
 
 // Speculative delivery geometry, mirroring the wrapper's own arithmetic.
 // Recomputed here rather than read out of the DUT so that a change to either
@@ -305,7 +305,7 @@ localparam integer PAY_SLOT_COUNT    = 256;
 localparam integer ROUND_DEPTH       = 4;
 localparam integer HOST_DEPTH_LOG2   = 6;
 localparam integer VERDICT_DEPTH_LOG2= 8;
-localparam integer REGION_SHIFT      = 18;                                    // 128 pages = SSR_MAX_FRAGS
+localparam integer REGION_SHIFT      = 17;                                    // 128 pages = SSR_MAX_FRAGS
 localparam integer REGION_PAGES      = (1 << REGION_SHIFT) / SLOT_BYTES;      // 128
 
 // Transmit tags. Corundum's tx_engine tags every host frame {1, descriptor
@@ -2487,7 +2487,7 @@ begin
     csr_read(REG_TYPE, rd);
     check(rd == 32'h53535201, $sformatf("TYPE %08h, expected 53535201", rd));
     csr_read(REG_VERSION, rd);
-    check(rd == 32'h00000500, $sformatf("VERSION %08h, expected 00000500", rd));
+    check(rd == 32'h00000800, $sformatf("VERSION %08h, expected 00000800", rd));
 
     csr_write(REG_SCRATCH, 32'hA5A5_1234);
     csr_read(REG_SCRATCH, rd);
@@ -2523,8 +2523,8 @@ begin
     check(rd[15:0] == PAY_SLOT_COUNT[15:0] && rd[23:16] == SLOT_COUNT[7:0] && rd[31:24] == 8'd128,
           $sformatf("LIMITS %08h: %0d staging slots, %0d proposal slots, 128 fragments a round at most", rd, PAY_SLOT_COUNT, SLOT_COUNT));
     csr_read(24'h02C, rd);
-    check(rd[7:0] == 8'd18 && rd[15:8] == 8'd12,
-          $sformatf("LIMITS2 %08h: region shift up to 18, payload ring up to 2^12 rounds", rd));
+    check(rd[7:0] == 8'd17 && rd[15:8] == 8'd12,
+          $sformatf("LIMITS2 %08h: region shift up to 17 (128 pages of 1 KiB), payload ring up to 2^12 rounds", rd));
 
     // While the core is disabled the block takes writes: give this node the
     // source MAC ssrd would, and the identity it already has (both read back

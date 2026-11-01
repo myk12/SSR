@@ -33,7 +33,7 @@ localparam integer RAM_SEL_WIDTH  = 1;
 localparam integer RAM_ADDR_WIDTH = 17;
 localparam [0:0]   RAM_SEL        = 1'b0;
 localparam integer N              = 3;
-localparam integer PAGE_SHIFT     = 11;     // 2 KiB pages
+localparam integer PAGE_SHIFT     = 10;     // 1 KiB pages
 // The geometry is a run-time input now (CFG_PAY_GEOMETRY); W1-W8 run at a
 // region of 16 pages and a ring of 256 rounds, W9 at another.
 reg [4:0]  region_shift = 5'd15;
@@ -97,7 +97,7 @@ wire [2:0]  c_hw;
 ssr_payload_dma_writer #(
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH), .DMA_LEN_WIDTH(DMA_LEN_WIDTH), .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
     .RAM_SEL_WIDTH(RAM_SEL_WIDTH), .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH), .P_RAM_SEL(RAM_SEL),
-    .P_PAGE_SHIFT(PAGE_SHIFT), .P_REGION_SHIFT_MAX(18), .P_HOST_DEPTH_LOG2_MAX(12),
+    .P_PAGE_SHIFT(PAGE_SHIFT), .P_REGION_SHIFT_MAX(17), .P_HOST_DEPTH_LOG2_MAX(12),
     .TAG_COUNT(TAG_COUNT), .TAG_BASE(TAG_BASE), .UNIT_COUNT(UNIT_COUNT), .SLOT_PTR_W(SLOT_PTR_W)
 ) dut (
     .clk(clk), .rst(rst),
@@ -222,11 +222,11 @@ initial begin
     settle(4);
 
     // ============================================================ W1
-    banner("W1  the address: ring_base + ((round mod D) * N + node) << 15 + (frag << 11)");
-    stage_frame(64'd100, 8'd0, 16'd0, 16'd2048);
-    stage_frame(64'd100, 8'd2, 16'd3, 16'd2048);
+    banner("W1  the address: ring_base + ((round mod D) * N + node) << 15 + (frag << 10)");
+    stage_frame(64'd100, 8'd0, 16'd0, 16'd1024);
+    stage_frame(64'd100, 8'd2, 16'd3, 16'd1024);
     stage_frame(64'd100 + 64'd256, 8'd1, 16'd1, 16'd164);     // round wraps D_HOST
-    stage_frame(64'hFFFF_FFFF_FFFF_FF05, 8'd1, 16'd0, 16'd2048);
+    stage_frame(64'hFFFF_FFFF_FFFF_FF05, 8'd1, 16'd0, 16'd1024);
     settle(12);
     check(eq_wr == 4, "four descriptors should have reached the engine");
     check(eq_addr[0] == expect_addr(64'd100, 8'd0, 16'd0), "W1 addr of (100, 0, 0)");
@@ -256,8 +256,8 @@ initial begin
     banner("W3  the engine says not-ready: nothing is issued, nothing is lost");
     d_ready = 1'b0;
     base = eq_wr;
-    stage_frame(64'd200, 8'd0, 16'd0, 16'd2048);
-    stage_frame(64'd200, 8'd0, 16'd1, 16'd2048);
+    stage_frame(64'd200, 8'd0, 16'd0, 16'd1024);
+    stage_frame(64'd200, 8'd0, 16'd1, 16'd1024);
     settle(10);
     check(eq_wr == base, "W3 no descriptor may be taken while ready is low");
     check(d_valid, "W3 but one must be offered, and held");
@@ -273,7 +273,7 @@ initial begin
     // ============================================================ W4
     banner("W4  no tag: the head is held, not popped, and the wait is counted");
     base = eq_wr;
-    for (i = 0; i < TAG_COUNT + 2; i = i + 1) stage_frame(64'd300, 8'd1, i[15:0], 16'd2048);
+    for (i = 0; i < TAG_COUNT + 2; i = i + 1) stage_frame(64'd300, 8'd1, i[15:0], 16'd1024);
     settle(20);
     check(eq_wr == base + TAG_COUNT, "W4 exactly TAG_COUNT descriptors may be out at once");
     check(hq_wr - hq_rd == 2, "W4 the two that could not get a tag are still in the stage");
@@ -288,9 +288,9 @@ initial begin
     // ============================================================ W5
     banner("W5  the fence: a unit is idle only when ALL its descriptors have completed");
     base = eq_wr;
-    stage_frame(64'd404, 8'd0, 16'd0, 16'd2048);           // unit 0
-    stage_frame(64'd404, 8'd2, 16'd0, 16'd2048);           // unit 0
-    stage_frame(64'd405, 8'd0, 16'd0, 16'd2048);           // unit 1
+    stage_frame(64'd404, 8'd0, 16'd0, 16'd1024);           // unit 0
+    stage_frame(64'd404, 8'd2, 16'd0, 16'd1024);           // unit 0
+    stage_frame(64'd405, 8'd0, 16'd0, 16'd1024);           // unit 1
     settle(8);
     check(unit_idle[0] == 1'b0 && unit_idle[1] == 1'b0, "W5 units 0 and 1 busy");
     check(unit_idle[2] == 1'b1 && unit_idle[3] == 1'b1, "W5 units 2 and 3 idle");
@@ -309,7 +309,7 @@ initial begin
     // ============================================================ W6
     banner("W6  a failed DMA: the slot is still released, and the failure is reported by (round, node)");
     base = eq_wr;
-    stage_frame(64'd500, 8'd2, 16'd0, 16'd2048);
+    stage_frame(64'd500, 8'd2, 16'd0, 16'd1024);
     settle(6);
     k = n_done;
     complete(base, 4'd3);                                  // error code 3
@@ -338,7 +338,7 @@ initial begin
     banner("W8  disabled: the head is held");
     enable = 1'b0;
     base = eq_wr;
-    stage_frame(64'd600, 8'd0, 16'd0, 16'd2048);
+    stage_frame(64'd600, 8'd0, 16'd0, 16'd1024);
     settle(8);
     check(eq_wr == base && hq_rd == hq_wr - 1, "W8 nothing issues while disabled");
     enable = 1'b1;
@@ -348,24 +348,24 @@ initial begin
 
     // ============================================================ W9
     banner("W9  another geometry: one-page regions, a ring of 4096 rounds");
-    region_shift = 5'd11; depth_log2 = 5'd12;
+    region_shift = 5'd10; depth_log2 = 5'd12;
     base = eq_wr;
-    stage_frame(64'd5000,          8'd2, 16'd0, 16'd2048);
-    stage_frame(64'd5000 + 64'd4096, 8'd1, 16'd0, 16'd2048);  // wraps the 4096-round ring
-    stage_frame(64'd4095,          8'd0, 16'd0, 16'd2048);    // the ring's last round
+    stage_frame(64'd5000,          8'd2, 16'd0, 16'd1024);
+    stage_frame(64'd5000 + 64'd4096, 8'd1, 16'd0, 16'd1024);  // wraps the 4096-round ring
+    stage_frame(64'd4095,          8'd0, 16'd0, 16'd1024);    // the ring's last round
     settle(10);
     check(eq_addr[base]   == expect_addr(64'd5000, 8'd2, 16'd0), "W9 addr of (5000, 2, 0)");
-    check(eq_addr[base]   == RING_BASE + ((64'd904 * 3 + 2) << 11), "W9 and by hand: 5000 mod 4096 = 904, one page a region");
-    check(eq_addr[base+1] == eq_addr[base] - (64'd1 << 11), "W9 round 9096 lands at round 5000's slot, one region (node) down");
-    check(eq_addr[base+2] == RING_BASE + ((64'd4095 * 3) << 11), "W9 the ring's last round");
+    check(eq_addr[base]   == RING_BASE + ((64'd904 * 3 + 2) << 10), "W9 and by hand: 5000 mod 4096 = 904, one page a region");
+    check(eq_addr[base+1] == eq_addr[base] - (64'd1 << 10), "W9 round 9096 lands at round 5000's slot, one region (node) down");
+    check(eq_addr[base+2] == RING_BASE + ((64'd4095 * 3) << 10), "W9 the ring's last round");
     complete_all(1'b0); settle(3);
     region_shift = 5'd15; depth_log2 = 5'd8;
 
     // ============================================================ W10
     banner("W10 landed_ts: the time of a round's LAST page completion, 0 for a round with none");
     base = eq_wr;
-    stage_frame(64'd700, 8'd0, 16'd0, 16'd2048);
-    stage_frame(64'd700, 8'd2, 16'd0, 16'd2048);
+    stage_frame(64'd700, 8'd0, 16'd0, 16'd1024);
+    stage_frame(64'd700, 8'd2, 16'd0, 16'd1024);
     settle(8);
     @(negedge clk); ptp_tod = {16'd7, 32'd111_000};
     complete(base + 1, 4'd0);
@@ -379,7 +379,7 @@ initial begin
     check(q_landed == 32'd0, "W10 round 701 had no page: 0");
     // round 704 takes 700's unit: 700 is no longer known
     base = eq_wr;
-    stage_frame(64'd704, 8'd1, 16'd0, 16'd2048);
+    stage_frame(64'd704, 8'd1, 16'd0, 16'd1024);
     settle(6);
     q_round = 64'd700; settle(1);
     check(q_landed == 32'd0, "W10 a unit that moved on answers 0 for its old round");

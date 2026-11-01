@@ -9,11 +9,24 @@
  *                           the piece into the next proposal ring entry and
  *                           rings the doorbell. Blocks while the ring is full
  *                           (EAGAIN with O_NONBLOCK).
+ *                           n = k x SSR_PROPOSAL_PIECE_BYTES, k > 1: a batch of
+ *                           k whole pieces, one doorbell (SSR_TX_MODE_LAZY only).
+ *                           Takes as many as the ring has room for and returns
+ *                           their bytes (a short write); blocks only while the
+ *                           ring is full.
  *     read(fd, buf, cap)    the next decided round: a struct ssr_delivery
  *                           followed by the payload of every readable node,
  *                           copied out of the payload ring. Blocks until a
  *                           record arrives (EAGAIN with O_NONBLOCK; EMSGSIZE if
  *                           cap is too small - nothing is consumed then).
+ *                           With SSR_IOC_SET_RX_BATCH n > 1 it returns up to n
+ *                           rounds that are already decided, each a delivery
+ *                           at an 8-byte-aligned offset (SSR_DLV_SIZE), as many
+ *                           as fit in cap; it waits only for the first.
+ *                           An event record (HALT / LEAVE / JOIN,
+ *                           record[SSR_VERDICT_OFF_KIND] != 0) comes back the
+ *                           same way with every node_len 0; a halt's frag_count
+ *                           is its row, not pages.
  *     poll()                POLLIN when read() would not block.
  *
  *   THE ZERO-COPY PATH              mmap() + SSR_IOC_GET_INFO
@@ -24,8 +37,8 @@
  *
  * Both paths share the driver's rings. The kernel path keeps its own cursor
  * into the verdict ring; a zero-copy application keeps its own. Nothing in the
- * hardware is "consumed", records simply age out of the ring after 2^depth
- * rounds, so the two may coexist, but a process should pick one.
+ * hardware is "consumed", records simply age out after 2^ver_depth_log2
+ * records, and pages after 2^pay_depth_log2 rounds (usually first), so the two may coexist, but a process should pick one.
  *
  * Every multi-byte field IN THE RINGS is big-endian (the wire and record
  * formats, rtl/ssr_packet.vh and rtl/ssr_verdict.vh). Every field in the
@@ -40,7 +53,7 @@
 #define SSR_DEV_NAME_FMT        "ssr%d"
 
 /* The rings and registers in the mmap() address space of the device. */
-#define SSR_MMAP_PROP_RING      0x00000000ULL   /* 2^prop_depth_log2_max entries of 2 KiB (2^prop_depth_log2 in use) */
+#define SSR_MMAP_PROP_RING      0x00000000ULL   /* 2^prop_depth_log2_max entries of 1 KiB (2^prop_depth_log2 in use) */
 #define SSR_MMAP_PAY_RING       0x10000000ULL   /* pay_ring_bytes; in use 2^pay_depth_log2 * N regions of 2^region_shift */
 #define SSR_MMAP_VER_RING       0x20000000ULL   /* 2^ver_depth_log2 records of 64 B */
 #define SSR_MMAP_REGS           0x30000000ULL   /* the SSR register page, 4 KiB, uncached */
@@ -49,7 +62,7 @@ struct ssr_info {
 	__u32 node_id;
 	__u32 node_count;
 	__u32 round_ns;
-	__u32 page_bytes;           /* 2048: an entry, a frame, a page */
+	__u32 page_bytes;           /* 1024: an entry, a frame, a page */
 	__u32 region_shift;         /* a node's pages for one round: 2^region_shift bytes */
 	__u32 pay_depth_log2;       /* payload ring: 2^n rounds */
 	__u32 ver_depth_log2;       /* verdict ring: 2^n records */
@@ -58,14 +71,15 @@ struct ssr_info {
 	__u64 pay_ring_bytes;       /* allocated once at probe (pay_ring_mib); CONFIGURE cuts it */
 	__u64 ver_ring_bytes;
 	__u32 regs_bytes;           /* 4096 */
-	__u32 reserved;
+	__u32 pipe_depth;           /* D as configured (CFG_PIPE_DEPTH): R is decided at R+D's deadline */
+	__u64 round_offset;         /* O as configured: the time of round r starts at (r - O) * round_ns */
 	/* the bitstream's constants that ssrd's derivation of the round needs
 	 * (the BUILD and LIMITS registers) */
 	__u32 settle_ns;            /* the presence tracker's settle after the last arrival */
 	__u32 eval_settle_cycles;   /* from the control deadline to the evaluation */
 	__u32 clk_mhz;
 	__u32 line_rate_gbps;
-	__u32 stage_slots;          /* (node_count - 1) * frags_per_round must fit */
+	__u32 stage_slots;          /* (N-1) x frags x the rounds still arriving (D, +1 with x past the settle) must fit */
 	__u32 region_pages;         /* the ceiling on frags_per_round (LIMITS: the largest region's pages) */
 	__u32 prop_slots;
 	/* how far CONFIGURE may cut the rings (LIMITS2, and the proposal ring as
@@ -73,7 +87,7 @@ struct ssr_info {
 	__u32 region_shift_max;
 	__u32 pay_depth_log2_max;
 	__u32 prop_depth_log2_max;
-	__u32 reserved2;
+	__u32 pipe_depth_max;       /* LIMITS2: the deepest pipeline the bitstream supports (1: none) */
 };
 
 /*
@@ -93,8 +107,9 @@ struct ssr_config {
 	__u16 pad;
 	__u32 round_ns;
 	__u32 rounds_per_sec;       /* 1e9 / round_ns, which must divide */
-	__u32 tx_start_ns;          /* our control frame leaves here */
-	__u32 ctrl_deadline_ns;     /* peers' control frames in by; R is decided here in R+1 */
+	__u32 tx_start_ns;          /* our control frame leaves here: x, any offset; round cur - D's
+				     * counts freeze at x - settle (docs/pipeline.md) */
+	__u32 ctrl_deadline_ns;     /* peers' control frames in by; R is decided here in R+D */
 	__u32 pay_cutoff_ns;        /* no fragment starts at or after */
 	__u32 pace_period;          /* cycles from one fragment's start to the next one's */
 	__u32 pay_gap;              /* cycles from our control frame to our first fragment */
@@ -104,17 +119,23 @@ struct ssr_config {
 	__u32 region_shift;         /* log2 bytes of one (round, node) region: >= frags_per_round pages */
 	__u32 pay_depth_log2;       /* payload ring: 2^n rounds; 2^n * N * region <= pay_ring_bytes */
 	__u32 prop_depth_log2;      /* proposal ring: 2^n entries <= 2^prop_depth_log2_max */
+	__u32 pipe_depth;           /* D, 1..pipe_depth_max: R decided at R+D's deadline (docs/pipeline.md) */
+	__u32 pay_pre_end_ns;       /* fragments may also start before our control frame, in [16, this);
+				     * 0 = only after it (rev107: the control frame mid-round) */
+	__u32 pad2;
+	__u64 round_offset;         /* O: round_id = PHC ns / round_ns + O (docs/run_timebase.md 6);
+				     * 0 = the absolute mapping; changes only with the round length */
 };
 
 struct ssr_activate {
-	__u32 run_id;               /* fresh, never reused within a cluster */
+	__u32 run_id;               /* the low 32 bits of the control plane's run id (PHC us << 4 | proposer, docs/run_timebase.md 10): tested for equality only, repeats every 268 s */
 	__u32 membership;           /* bitmap of nodes */
 	__u64 effective_round;      /* join at the first boundary >= this; 0 = now + rounds_ahead
 				     * (the driver enables the core first: a disabled core's
 				     * CUR_ROUND reads 0). Refused with -ETIME unless it is at
-				     * least 3 rounds ahead: the round before it must carry no
-				     * payload (count_ack.md 12), so the activation has to be
-				     * pending before that round opens */
+				     * least D+2 rounds ahead: the D rounds before it must carry
+				     * no payload (count_ack.md 12, docs/pipeline.md), so the
+				     * activation has to be pending before the first opens */
 	__u32 rounds_ahead;         /* used when effective_round is 0 */
 	__u32 reserved;
 };
@@ -145,7 +166,7 @@ struct ssr_status {
 	__u64 tx_mac_tod;           /* the MAC finished sending our last frame */
 	__u64 rx_mac_tod[8];        /* the MAC finished receiving peer k's last control frame */
 	__u64 rx_ladder_tod[8];     /* it reached the receive ladder */
-	/* our ack vector about the halted round (node k at [8k +: 8]), with
+	/* our ack vector about HALT_ROUND, or the round before it for a time fault (node k at [8k +: 8]), with
 	 * halt_sound_set[15:8] the row the control plane's recovery reads */
 	__u64 halt_self_ack;
 };
@@ -164,6 +185,9 @@ struct ssr_counters {
  * concatenated, each cut at the length its frame header carried). Our own
  * node has len 0: the host proposed those bytes itself.
  */
+/* One delivery's bytes in a batched read(): the next starts at the next multiple of 8. */
+#define SSR_DLV_SIZE(d)         ((sizeof(struct ssr_delivery) + (d)->total_len + 7) & ~(size_t)7)
+
 struct ssr_delivery {
 	__u8  record[64];           /* the verdict record as written (big-endian fields) */
 	__u64 round_id;
@@ -184,7 +208,7 @@ struct ssr_delivery {
 #define SSR_IOC_GET_INFO        _IOR(SSR_IOC_MAGIC, 0x01, struct ssr_info)
 #define SSR_IOC_ACTIVATE        _IOW(SSR_IOC_MAGIC, 0x02, struct ssr_activate)
 #define SSR_IOC_REBOOT          _IO(SSR_IOC_MAGIC, 0x03)     /* clears a halt; then ACTIVATE with a fresh run id */
-#define SSR_IOC_DISABLE         _IO(SSR_IOC_MAGIC, 0x04)     /* CORE_CONTROL = 0 */
+#define SSR_IOC_DISABLE         _IO(SSR_IOC_MAGIC, 0x04)     /* enable off, then wait until the run ends at the next boundary (-ETIMEDOUT after 10 ms) */
 #define SSR_IOC_GET_STATUS      _IOR(SSR_IOC_MAGIC, 0x05, struct ssr_status)
 #define SSR_IOC_GET_COUNTERS    _IOR(SSR_IOC_MAGIC, 0x06, struct ssr_counters)
 #define SSR_IOC_PROP_FLUSH      _IO(SSR_IOC_MAGIC, 0x07)     /* drop every entry not yet on the wire */
@@ -197,12 +221,14 @@ struct ssr_delivery {
 #define SSR_IOC_SET_WATCHDOG    _IOW(SSR_IOC_MAGIC, 0x0e, __u32)   /* rounds without a kick before a running
 								    * node leaves at a boundary; 0 off */
 #define SSR_IOC_KICK            _IO(SSR_IOC_MAGIC, 0x0f)     /* restart the watchdog (the control plane, periodically) */
+#define SSR_IOC_SET_RX_BATCH    _IOW(SSR_IOC_MAGIC, 0x10, __u32)   /* read() returns up to this many rounds (1..64) */
 
 /* How write() finds room in the proposal ring. Both stay, so the two kernel
  * paths can be measured side by side (the bench's --mode copy / copyfast):
  *   LAZY       (default) our own producer copy, the consumer register read
- *              only when the ring looks full: a syscall, a 2 KiB copy and a
- *              posted doorbell per piece.
+ *              only when the ring looks full: a syscall, a copy of up to 960 B
+ *              and a posted doorbell per piece (one per batch of k pieces, n = k x
+ *              SSR_PROPOSAL_PIECE_BYTES).
  *   REG_READS  PROP_PRODUCER, PROP_CONSUMER and PROP_STATUS read on every
  *              call, as write() did until 2026-10-06: three non-posted PCIe
  *              round trips, ~2.5 of its 3.2 us, a single writer capped at

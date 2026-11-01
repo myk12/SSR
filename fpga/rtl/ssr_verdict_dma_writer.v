@@ -11,9 +11,9 @@
  *   (rtl/ssr_verdict.vh) saying which of those pages the host may read.
  *
  * WHY THE WAIT
- *   The pages went to the host speculatively, as they arrived, a round and a
- *   control period before the decision (round R is decided at round R+1's
- *   control deadline). The record is the host's permission to read them, so
+ *   The pages went to the host speculatively, as they arrived, up to D rounds
+ *   and a control period before the decision (round R is decided at round
+ *   R+D's control deadline). The record is the host's permission to read them, so
  *   it must not overtake them: a record that lands before the last page does
  *   would have the host read a page that is still on its way. PCIe keeps
  *   writes from one requester in order only within a stream; two descriptors

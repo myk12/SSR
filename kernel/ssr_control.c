@@ -2,14 +2,15 @@
 /*
  * ssr_control.c - the core's registers on behalf of user space.
  *
- *   ioctls   what a program does: activate a run, reboot after a halt,
- *            disable, read the status and the counters, recover the
- *            proposal ring, move the read() cursor (ssr_uapi.h)
+ *   ioctls   what a program does: configure the cluster and the round,
+ *            enable / activate / disable / reboot the core, the watchdog,
+ *            read the status and the counters, recover the proposal ring,
+ *            delivery and read() / write() modes, the read() cursor (ssr_uapi.h)
  *   sysfs    what a person does at the shell: identity, core_status, fault,
  *            counters, scratch
  *
  * Nothing here decides anything. Run ids and membership come from the
- * control plane (host/); this file writes them into the registers.
+ * control plane (control/); this file writes them into the registers.
  */
 
 #include <linux/delay.h>
@@ -101,7 +102,8 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	    c.pay_depth_log2 > inf->pay_depth_log2_max ||
 	    (((u64)c.node_count << c.region_shift) << c.pay_depth_log2) > inf->pay_ring_bytes ||
 	    c.frags_per_round > (1u << (c.region_shift - SSR_PAGE_SHIFT)) ||
-	    c.prop_depth_log2 < 1 || c.prop_depth_log2 > inf->prop_depth_log2_max)
+	    c.prop_depth_log2 < 1 || c.prop_depth_log2 > inf->prop_depth_log2_max ||
+	    c.pipe_depth < 1 || c.pipe_depth > inf->pipe_depth_max)
 		return -EINVAL;
 
 	mutex_lock(&ssr->prop_lock);
@@ -125,6 +127,10 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	ssr_writel(ssr, SSR_REG_CFG_PAY_GAP, c.pay_gap);
 	ssr_writel(ssr, SSR_REG_CFG_FRAGS_PER_ROUND, c.frags_per_round);
 	ssr_writel(ssr, SSR_REG_CFG_PROBE, c.probe);
+	ssr_writel(ssr, SSR_REG_CFG_PIPE_DEPTH, c.pipe_depth);
+	ssr_writel(ssr, SSR_REG_CFG_PAY_PRE_END_NS, c.pay_pre_end_ns);
+	ssr_writel(ssr, SSR_REG_CFG_ROUND_OFFSET_LO, lower_32_bits(c.round_offset));
+	ssr_writel(ssr, SSR_REG_CFG_ROUND_OFFSET_HI, upper_32_bits(c.round_offset));
 	ssr_writel(ssr, SSR_REG_CFG_PAY_GEOMETRY, c.region_shift | (c.pay_depth_log2 << 8));
 
 	/* The proposal ring's depth moves every entry's address too: empty it
@@ -146,6 +152,10 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	ssr_writel(ssr, SSR_REG_DLV_CONTROL, dlv);
 	if (!ret)
 		ret = ssr_read_identity(ssr);
+	if (!ret && inf->round_offset != c.round_offset) {
+		dev_err(ssr->dev, "CFG_ROUND_OFFSET did not take: reads %llu\n", inf->round_offset);
+		ret = -EIO;
+	}
 	if (!ret && (inf->region_shift != c.region_shift || inf->pay_depth_log2 != c.pay_depth_log2)) {
 		dev_err(ssr->dev, "CFG_PAY_GEOMETRY did not take: GEOMETRY says 2^%u / 2^%u\n",
 			inf->region_shift, inf->pay_depth_log2);
@@ -156,10 +166,10 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 	mutex_unlock(&ssr->prop_lock);
 	if (!ret)
 		dev_info(ssr->dev, "configured: node %u of %u, quorum %u, round %u ns, ctrl %u..%u ns, cutoff %u ns, %u frags, "
-			 "region 2^%u x 2^%u rounds, proposal ring 2^%u\n",
+			 "region 2^%u x 2^%u rounds, proposal ring 2^%u, round offset %llu\n",
 			 c.node_id, c.node_count, c.quorum, c.round_ns, c.tx_start_ns,
 			 c.ctrl_deadline_ns, c.pay_cutoff_ns, c.frags_per_round,
-			 c.region_shift, c.pay_depth_log2, c.prop_depth_log2);
+			 c.region_shift, c.pay_depth_log2, c.prop_depth_log2, c.round_offset);
 	return ret;
 }
 
@@ -174,14 +184,14 @@ static int ssr_ioc_activate(struct mqnic_app_ssr *ssr, void __user *uarg)
 	mutex_lock(&ssr->lock);
 	eff = a.effective_round;
 	if (eff) {
-		/* The round before E is kept free of payload only if the activation
-		 * is pending when it opens; one more round of margin for the writes
-		 * below. A control plane whose commit arrived this late retries with
+		/* The D rounds before E are kept free of payload only if the activation
+		 * is pending when the first of them opens; one more round of margin for
+		 * the writes below (D = CFG_PIPE_DEPTH, docs/pipeline.md). A control plane whose commit arrived this late retries with
 		 * a later E (count_ack.md 12). CUR_ROUND reads 0 while the core is
 		 * disabled, which passes: nothing is on the wire then. */
 		u64 cur = ssr_readq_pair(ssr, SSR_REG_CUR_ROUND_LO);
 
-		if (cur + 3 > eff) {
+		if (cur + ssr_readl(ssr, SSR_REG_CFG_PIPE_DEPTH) + 2 > eff) {
 			mutex_unlock(&ssr->lock);
 			return -ETIME;
 		}
@@ -369,6 +379,18 @@ long ssr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		ssr->tx_mode = mode;
 		WRITE_ONCE(ssr->producer_stale, true);      /* LAZY resumes from the registers */
 		mutex_unlock(&ssr->prop_lock);
+		return 0;
+	}
+	case SSR_IOC_SET_RX_BATCH: {
+		u32 n;
+
+		if (get_user(n, (u32 __user *)uarg))
+			return -EFAULT;
+		if (n < 1 || n > 64)
+			return -EINVAL;
+		mutex_lock(&ssr->read_lock);
+		ssr->rx_batch = n;
+		mutex_unlock(&ssr->read_lock);
 		return 0;
 	}
 	default:

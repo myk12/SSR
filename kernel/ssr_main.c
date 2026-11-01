@@ -12,7 +12,7 @@
  *
  * and leaves the core disabled. Nothing joins a cluster until user space
  * says so through SSR_IOC_ACTIVATE. The driver does not own the protocol;
- * run ids and membership are the control plane's (host/).
+ * run ids and membership are the control plane's (control/).
  */
 
 #include <linux/auxiliary_bus.h>
@@ -27,8 +27,9 @@
 
 /* The payload ring, allocated once at probe: ssrd cuts it for the round length
  * (region size x rounds x N within it), so every round length keeps the same
- * memory and a span of 2 ms or more (docs/rev104.md 2). 48 MiB fits N = 3 at
- * every rung of the ladder; E9's N = 6 wants more (a reload, not a CONFIGURE). */
+ * memory; ssrd takes as many rounds as fit (at least 16): ~2 ms or more at N = 3,
+ * less at N >= 5 with short rounds (docs/rev104.md 2). A larger size is a reload,
+ * not a CONFIGURE. */
 unsigned int ssr_pay_ring_mib = 48;
 module_param_named(pay_ring_mib, ssr_pay_ring_mib, uint, 0444);
 MODULE_PARM_DESC(pay_ring_mib, "payload ring, MiB of contiguous memory");
@@ -55,9 +56,10 @@ static int ssr_self_test(struct mqnic_app_ssr *ssr)
 	return 0;
 }
 
-/* Node id, cluster size and round length are the 0x040 block as it stands:
- * the bitstream's defaults at probe, ssrd's numbers after SSR_IOC_CONFIGURE.
- * The ring geometry and the build constants are the bitstream's. Caller
+/* Node id, cluster size, round length, D, O and the payload geometry are the
+ * 0x040 block as it stands: the bitstream's defaults at probe, ssrd's numbers
+ * after SSR_IOC_CONFIGURE. The verdict ring depth and the BUILD / LIMITS
+ * constants are the bitstream's. Caller
  * holds ssr->lock, or is probe. */
 int ssr_read_identity(struct mqnic_app_ssr *ssr)
 {
@@ -80,6 +82,10 @@ int ssr_read_identity(struct mqnic_app_ssr *ssr)
 	inf->prop_depth_log2_max = SSR_PROP_DEPTH_LOG2_MAX;
 	inf->region_shift_max = SSR_LIMITS2_REGION_SHIFT_MAX(lim2);
 	inf->pay_depth_log2_max = SSR_LIMITS2_PAY_DEPTH_MAX(lim2);
+	inf->pipe_depth_max = SSR_LIMITS2_PIPE_MAX(lim2);
+	inf->pipe_depth = ssr_readl(ssr, SSR_REG_CFG_PIPE_DEPTH);
+	inf->round_offset = (u64)ssr_readl(ssr, SSR_REG_CFG_ROUND_OFFSET_HI) << 32 |
+			    ssr_readl(ssr, SSR_REG_CFG_ROUND_OFFSET_LO);
 	inf->regs_bytes = PAGE_SIZE;
 	inf->settle_ns = SSR_BUILD_SETTLE_NS(build);
 	inf->eval_settle_cycles = SSR_BUILD_EVAL_SETTLE_CYC(build);
@@ -164,6 +170,7 @@ static int mqnic_app_ssr_probe(struct auxiliary_device *adev, const struct auxil
 	if (ret)
 		goto fail_rb;
 
+	// allocate the rings and map them for DMA
 	ret = ssr_rings_alloc(ssr);
 	if (ret) {
 		dev_err(dev, "ring allocation failed (payload ring needs %llu KiB contiguous)\n",
@@ -279,6 +286,6 @@ module_init(mqnic_app_ssr_init);
 module_exit(mqnic_app_ssr_exit);
 
 MODULE_DESCRIPTION("mqnic SSR application driver");
-MODULE_AUTHOR("SSR");
+MODULE_AUTHOR("Yuke Ma <mayuke803@gmail.com>");
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_VERSION("0.2");

@@ -118,6 +118,17 @@ class SSRSimHarness:
         self.rounds_sent = 0
         self.frames_sent = 0
         self.late_rtl_fragments = 0     # RTL fragments seen after their round's acks were built
+        # The pipeline (docs/pipeline.md): a peer's control frame of round R carries
+        # its ack about R - pipe_depth, and with frag_delay = 1 its fragments of R go
+        # out in R+1's batch, after the control frames - what a pipelined wire does.
+        self.pipe_depth = 1
+        self.frag_delay = 0
+        self._held: dict[int, list[bytes]] = {}
+        # The control frame at offset x (docs/pipeline.md "The control-frame offset
+        # x"): with frag_early_ns set and frag_delay = 1, a peer's fragments of R go
+        # out this far into R+1 - before the control frames at x - instead of in
+        # R+1's batch after them. They are taken for R while its ack is still open.
+        self.frag_early_ns: int | None = None
 
     def start(self) -> None:
         if self._running:
@@ -167,7 +178,7 @@ class SSRSimHarness:
             rid = run_id if self.peer_run_id[node] is None else self.peer_run_id[node]
             ctrl.append(ssr_packet.encode_ctrl_frame(
                 dst_mac=dst, src_mac=src, node_id=node, run_id=rid, round_id=round_id,
-                ack=self.ack_for(node, round_id - 1), sound_set=sound_set))
+                ack=self.ack_for(node, round_id - self.pipe_depth), sound_set=sound_set))
             pieces = ssr_packet.fragment(self.peer_payload[node])
             send = len(pieces) if self.peer_short[node] is None else self.peer_short[node]
             log[node] = (len(pieces), send)
@@ -177,6 +188,9 @@ class SSRSimHarness:
                     frag_idx=idx, payload=pieces[idx]))
         self._peer_log[round_id] = log
         self._built_round = round_id
+        if self.frag_delay:
+            self._held[round_id + self.frag_delay] = frags
+            frags = [] if self.frag_early_ns is not None else self._held.pop(round_id, [])
         # Rounds far behind are no longer anyone's ack.
         for old in [r for r in self._peer_log if r < round_id - 8]:
             del self._peer_log[old]
@@ -194,13 +208,22 @@ class SSRSimHarness:
     async def _round_monitor(self) -> None:
         while self._running:
             await RisingEdge(self._round_start_pulse)
+            waited = 0
+            if self.frag_early_ns is not None:
+                # the fragments held from the round before, early in this one
+                await Timer(self.frag_early_ns, units="ns")
+                waited = self.frag_early_ns
+                await ReadOnly()
+                early = self._held.pop(int(self._round_id.value), [])
+                if early:
+                    await self._batches.put(early)
             # Build at the transmit instant, not on the pulse: on the activation
             # boundary the core installs the new run id on that same edge, and
             # a peer that reads the old one sends a whole round the RTL drops
             # for its run. Every fragment the RTL admitted before the previous
             # round's cutoff has also long left the port by now, so the acks
             # about that round see all of them.
-            await Timer(self._tx_offset_ns, units="ns")
+            await Timer(self._tx_offset_ns - waited, units="ns")
             await ReadOnly()
             round_id = int(self._round_id.value)
             run_id = int(self._run_id.value)
@@ -232,7 +255,7 @@ class SSRSimHarness:
                 continue
             if not decoded.is_ctrl:
                 self._rtl_sent[decoded.round_id] = self._rtl_sent.get(decoded.round_id, 0) + 1
-                if decoded.round_id <= self._built_round - 1:
+                if decoded.round_id <= self._built_round - self.pipe_depth:
                     # The peers' acks about that round are already on the wire
                     # without this fragment: the RTL will find them short.
                     self.late_rtl_fragments += 1
