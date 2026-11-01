@@ -51,6 +51,8 @@ localparam [23:0] REG_CURRENT_ROUND_ID_LOW       = 24'h118;
 localparam [23:0] REG_TIME_FAULT_COUNT           = 24'h414;
 localparam [23:0] REG_UNMAPPED                   = 24'h0F0;
 localparam [23:0] REG_NODE                       = 24'h010;
+localparam [23:0] REG_ROUND_OFFSET_LO            = 24'h080;
+localparam [23:0] REG_ROUND_OFFSET_HI            = 24'h084;
 
 // -------------------------------------------------------------------------
 // clock / reset
@@ -103,6 +105,7 @@ wire [31:0] csr_read_data [0:NODE_COUNT-1];
 wire [63:0] round_id         [0:NODE_COUNT-1];
 wire        round_start      [0:NODE_COUNT-1];
 wire        tx_start         [0:NODE_COUNT-1];
+wire        ack_open         [0:NODE_COUNT-1];
 wire        ctrl_window      [0:NODE_COUNT-1];
 wire        tx_window        [0:NODE_COUNT-1];
 
@@ -132,6 +135,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
 
     // the 0x040 block, from the csr to the core: what the wrapper wires too
     wire [7:0]  cfg_node_id_w, cfg_node_count_w, cfg_frags_w;
+    wire [63:0] cfg_round_offset_w;
     wire [3:0]  cfg_quorum_w;
     wire [47:0] cfg_mac_w;
     wire [31:0] cfg_round_ns_w, cfg_rps_w, cfg_tx_start_w, cfg_deadline_w, cfg_cutoff_w;
@@ -155,7 +159,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .o_cfg_src_mac(cfg_mac_w), .o_cfg_round_ns(cfg_round_ns_w), .o_cfg_rounds_per_sec(cfg_rps_w),
         .o_cfg_tx_start_ns(cfg_tx_start_w), .o_cfg_ctrl_deadline_ns(cfg_deadline_w),
         .o_cfg_pay_cutoff_ns(cfg_cutoff_w), .o_cfg_pace_period(cfg_pace_w), .o_cfg_pay_gap(cfg_paygap_w),
-        .o_cfg_frags_per_round(cfg_frags_w),
+        .o_cfg_frags_per_round(cfg_frags_w), .o_cfg_round_offset(cfg_round_offset_w),
         .o_core_enable(csr_enable), .o_core_reboot(csr_reboot),
         .o_activate_pending(csr_pending), .i_activate_taken(activate_taken),
         .o_cfg_run_id(cfg_run_id), .o_cfg_membership(cfg_membership),
@@ -195,7 +199,8 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_cfg_node_id(cfg_node_id_w), .i_cfg_node_count(cfg_node_count_w), .i_cfg_quorum(cfg_quorum_w),
         .i_cfg_round_ns(cfg_round_ns_w), .i_cfg_rounds_per_sec(cfg_rps_w),
         .i_cfg_tx_start_ns(cfg_tx_start_w), .i_cfg_ctrl_deadline_ns(cfg_deadline_w),
-        .i_cfg_pay_cutoff_ns(cfg_cutoff_w),
+        .i_cfg_pay_cutoff_ns(cfg_cutoff_w), .i_cfg_pay_pre_end_ns(32'd0), .i_cfg_pipe_depth(2'd1),
+        .i_cfg_round_offset(cfg_round_offset_w),
 
         .i_ptp_tod_sec(time_seconds), .i_ptp_tod_ns(time_nanoseconds),
         .i_ptp_time_valid(time_valid), .i_ptp_step(time_step),
@@ -232,6 +237,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     // Ungated SECTION 2 taps: the module ports are ANDed with protocol_active,
     // which is low here because these nodes are never activated.
     assign tx_start[node_index]  = dut.tx_start_pulse_reg;
+    assign ack_open[node_index]  = dut.o_ack_open;
     assign tx_window[node_index]   = dut.tx_active_previous_reg;
     assign ctrl_window[node_index] = dut.rx_ctrl_window_previous_reg;
 end
@@ -394,7 +400,7 @@ initial begin
     check(csr_last_acked && csr_read_value == 32'h53535201,
           $sformatf("TYPE = %08h, expected 53535201", csr_read_value));
     csr_read(REG_VERSION);
-    check(csr_last_acked && csr_read_value == 32'h00000500,
+    check(csr_last_acked && csr_read_value == 32'h00000800,
           $sformatf("VERSION = %08h", csr_read_value));
     csr_read(REG_ROUND_LENGTH_NS);
     check(csr_last_acked && csr_read_value == ROUND_LENGTH_NS,
@@ -476,6 +482,15 @@ initial begin
     // ---------------------- Test 2: cross the second boundary ------------
     $display("[%0t] Test 2: cross the second rollover", $realtime);
     // The always-block monitor checks width and continuity through the rollover.
+    // The round opening a new second is the other way a round starts
+    // (second_advanced, not round_boundary_hit): o_ack_open must be high on its
+    // first cycle too. rev107p_r3 had it low there - the offset wraps - and halted
+    // once a second under load (2026-10-13).
+    wait (time_seconds == 48'd7 && time_nanoseconds > 32'd1_000_000_000 - ROUND_LENGTH_NS / 2);
+    @(posedge round_start[0]);
+    #0.1;
+    check(time_seconds == 48'd8, "the round start after the wait is not the one opening second 8");
+    check(ack_open[0] === 1'b1, "o_ack_open is low on the first cycle of the round opening a new second");
     wait (time_seconds == 48'd8);
     repeat (3 * ROUND_LENGTH_NS / CLK_PERIOD_NS) @(posedge clk);
 
@@ -546,6 +561,31 @@ initial begin
     check(round_offset_ns < CTRL_PERIOD_NS,
           "this check is only meaningful inside the control period");
 
+    // THE ACK STAYS OPEN UNTIL x - settle (rev107). Round cur - D's counts close
+    // a settle before our control frame leaves at x = CFG_TX_START_NS; here x is
+    // TX_OPEN_NS, so the level falls at TX_OPEN_NS - PRESENT_SETTLE_NS and rises
+    // again at the next boundary.
+    @(negedge ack_open[0]);
+    #0.1;
+    round_offset_ns = time_nanoseconds % ROUND_LENGTH_NS;
+    check(round_offset_ns >= TX_OPEN_NS - PRESENT_SETTLE_NS &&
+          round_offset_ns <  TX_OPEN_NS - PRESENT_SETTLE_NS + LEVEL_LATENCY_NS,
+          $sformatf("o_ack_open fell at offset %0d, expected ~%0d (x - settle)",
+                    round_offset_ns, TX_OPEN_NS - PRESENT_SETTLE_NS));
+    @(posedge ack_open[0]);
+    #0.1;
+    round_offset_ns = time_nanoseconds % ROUND_LENGTH_NS;
+    check(round_offset_ns < LEVEL_LATENCY_NS,
+          $sformatf("o_ack_open rose at offset %0d; it must rise at the boundary", round_offset_ns));
+    // ... and it must already be high on the first cycle of the new round, the one
+    // in which the round id has moved on: a fragment of the round before landing
+    // then is one round old with its ack still open. rev107p's first boards had it
+    // low there for a cycle (the offset still read the old round's end), dropped
+    // such a fragment, and halted under load (2026-10-12).
+    @(posedge round_start[0]);
+    #0.1;
+    check(ack_open[0] === 1'b1, "o_ack_open is low on the new round's first cycle");
+
     // ---------------------- Test 4: PTP step -----------------------------
     $display("[%0t] Test 4: PTP step is treated as a fault", $realtime);
 
@@ -602,6 +642,41 @@ initial begin
     previous_round_valid = 1'b0;
 
     repeat (4 * ROUND_LENGTH_NS / CLK_PERIOD_NS) @(posedge clk);
+
+    // ---------------------- Test 6: round offset O ----------------------
+    // round_id = PHC / round_ns + O (docs/run_timebase.md 6). O is written only
+    // while disabled, every round id carries it (arming, +1 at a boundary, the
+    // realignment at a second rollover), and it is locked while armed.
+    $display("[%0t] Test 6: CFG_ROUND_OFFSET", $realtime);
+    csr_write(REG_CONTROL, 32'h0000_0000);
+    repeat (6) @(posedge clk);
+    csr_write(REG_ROUND_OFFSET_LO, 32'h8000_1234);
+    csr_write(REG_ROUND_OFFSET_HI, 32'h0000_0005);
+    csr_read(REG_ROUND_OFFSET_LO);
+    check(csr_last_acked && csr_read_value == 32'h8000_1234, $sformatf("ROUND_OFFSET_LO readback %08h", csr_read_value));
+    csr_read(REG_ROUND_OFFSET_HI);
+    check(csr_read_value == 32'h0000_0005, $sformatf("ROUND_OFFSET_HI readback %08h", csr_read_value));
+    set_time(48'd30, 32'd999_960_000);              // 10 rounds before a rollover
+    previous_round_valid = 1'b0;
+    csr_write(REG_CONTROL, 32'h0000_0001);
+    repeat (ARM_CYCLES) @(posedge clk);
+    expected_round_id = 64'd30 * ROUNDS_PER_SECOND + (32'd999_960_000 / ROUND_LENGTH_NS) + 64'h0000_0005_8000_1234;
+    check(round_id[0] == expected_round_id,
+          $sformatf("armed round_id with O %0d, expected %0d", round_id[0], expected_round_id));
+    csr_read(REG_CURRENT_ROUND_ID_LOW);
+    check(csr_read_value == round_id[0][31:0], "CURRENT_ROUND_ID_LOW carries O");
+    csr_write(REG_ROUND_OFFSET_LO, 32'h0000_0000);   // locked while armed
+    csr_read(REG_ROUND_OFFSET_LO);
+    check(csr_read_value == 32'h8000_1234, "ROUND_OFFSET must be write-locked while enabled");
+    // across the rollover: the monitor checks +1 and the round width every round
+    repeat (14 * ROUND_LENGTH_NS / CLK_PERIOD_NS) @(posedge clk);
+    check(round_id[0] >= 64'd31 * ROUNDS_PER_SECOND + 64'h0000_0005_8000_1234 &&
+          round_id[0] <  64'd31 * ROUNDS_PER_SECOND + 64'h0000_0005_8000_1234 + 64'd10,
+          $sformatf("after the rollover round_id %0d, expected second 31's first rounds + O", round_id[0]));
+    csr_write(REG_CONTROL, 32'h0000_0000);           // back to O = 0 for anything after
+    repeat (6) @(posedge clk);
+    csr_write(REG_ROUND_OFFSET_LO, 32'h0000_0000);
+    csr_write(REG_ROUND_OFFSET_HI, 32'h0000_0000);
 
     // ---------------------------- summary --------------------------------
     $display("--------------------------------------------------");

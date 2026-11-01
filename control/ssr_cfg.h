@@ -59,3 +59,10 @@ struct Cfg {
         return strtoll(get(sec, key).c_str(), nullptr, 0);
     }
 };
+
+/* The ballot's layout (docs/run_timebase.md 5): run_id = PHC us << RUN_NODE_BITS
+ * | who proposed it - a node id (0..7) for a coordinator, RUN_OPERATOR for ssrctl.
+ * The FPGA sees the low 32 bits, which repeat every 2^28 us (268 s): far longer
+ * than any frame or record lives, so its equality tests still fence runs. */
+static const unsigned RUN_NODE_BITS = 4;
+static const unsigned RUN_OPERATOR = 15;

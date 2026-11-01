@@ -39,12 +39,30 @@
  *
  *   That bug went unnoticed for a long time because the old consensus_rx parsed
  *   a single-beat frame, so there was never a second beat to misroute. With
- *   fragmentation a frame is now 65 beats, so 64 of them depend on this latch.
+ *   fragmentation a frame is 16 beats (1 KiB), so 15 of them depend on this latch.
  *
- * NO REGISTERS ON THE DATA PATH
- *   Frames pass combinationally, tready included. A register here would add a
- *   cycle to the receive path for no benefit - ssr_rx_engine is the thing that has
- *   to decide quickly, and it wants the header as early as it can get it.
+ * NO REGISTERS ON SSR'S PATH
+ *   SSR's frames pass combinationally, tready included. A register here would add
+ *   a cycle to the receive path for no benefit - ssr_rx_engine is the thing that
+ *   has to decide quickly, and it wants the header as early as it can get it.
+ *
+ * THE HOST NEVER HOLDS SSR UP (2026-10-16)
+ *   Upstream of this module sit Corundum's interface rx_fifo (128 KiB, store and
+ *   forward, DROP_WHEN_FULL=0: it back-pressures) and, before that, the port's
+ *   clock-crossing FIFO (2 KiB, MARK_WHEN_FULL: once it is full every arriving
+ *   frame is marked bad and dropped). Until this date the host side's tready came
+ *   straight back here, so a host path slower than the wire (line-rate cross
+ *   traffic to this port: one RX queue, one core, PCIe) stopped the stream at a
+ *   host frame: SSR's frames behind it waited in the rx_fifo (up to 128 KiB = 10.5
+ *   us at 100 Gb/s) and, once both FIFOs were full, were dropped with everything
+ *   else. Node 0 halted with SSR idle while the switch's SSR queue lost nothing
+ *   (docs/xtraffic.md 4.1). Now the host side has its own frame FIFO
+ *   (P_HOST_FIFO_BYTES) that DROPS a frame that does not fit instead of pushing
+ *   back: s_axis_rx_tready no longer depends on the host at all, the rx_fifo
+ *   always drains at the bus rate (128 Gb/s, more than the wire), and a slow host
+ *   loses host frames only - what a NIC port shared by SSR and the host must do.
+ *   The cost is one store-and-forward of each HOST frame. Frames larger than the
+ *   FIFO are dropped too (16 KiB holds a 9000-B jumbo frame).
  */
 
 module ssr_rx_demux #(
@@ -59,7 +77,10 @@ module ssr_rx_demux #(
     parameter integer P_ETHERTYPE_OFFSET_BYTES = 12,
 
     // Keep equal to ssr_rx_engine's P_ETHERTYPE and ssr_packet.vh's SSR_ETHERTYPE.
-    parameter [15:0]  P_SSR_ETHERTYPE = 16'h88B5
+    parameter [15:0]  P_SSR_ETHERTYPE = 16'h88B5,
+
+    // The host side's drop-when-full frame FIFO, bytes (see THE HOST NEVER HOLDS SSR UP).
+    parameter integer P_HOST_FIFO_BYTES = 16384
 ) (
     input  wire                                     clk,
     input  wire                                     rst,
@@ -84,19 +105,20 @@ module ssr_rx_demux #(
     output reg  [AXIS_IF_RX_DEST_WIDTH-1:0]         m_axis_ssr_tdest,
     output reg  [AXIS_IF_RX_USER_WIDTH-1:0]         m_axis_ssr_tuser,
 
-    // ---- everything else, to the host ------------------------------------
-    output reg  [AXIS_IF_DATA_WIDTH-1:0]            m_axis_dma_tdata,
-    output reg  [AXIS_IF_KEEP_WIDTH-1:0]            m_axis_dma_tkeep,
-    output reg                                      m_axis_dma_tvalid,
+    // ---- everything else, to the host (through the drop-when-full FIFO) ----
+    output wire [AXIS_IF_DATA_WIDTH-1:0]            m_axis_dma_tdata,
+    output wire [AXIS_IF_KEEP_WIDTH-1:0]            m_axis_dma_tkeep,
+    output wire                                     m_axis_dma_tvalid,
     input  wire                                     m_axis_dma_tready,
-    output reg                                      m_axis_dma_tlast,
-    output reg  [AXIS_IF_RX_ID_WIDTH-1:0]           m_axis_dma_tid,
-    output reg  [AXIS_IF_RX_DEST_WIDTH-1:0]         m_axis_dma_tdest,
-    output reg  [AXIS_IF_RX_USER_WIDTH-1:0]         m_axis_dma_tuser,
+    output wire                                     m_axis_dma_tlast,
+    output wire [AXIS_IF_RX_ID_WIDTH-1:0]           m_axis_dma_tid,
+    output wire [AXIS_IF_RX_DEST_WIDTH-1:0]         m_axis_dma_tdest,
+    output wire [AXIS_IF_RX_USER_WIDTH-1:0]         m_axis_dma_tuser,
 
     // ---- counters ---------------------------------------------------------
     output wire [31:0]                              o_ssr_frame_count,
-    output wire [31:0]                              o_dma_frame_count
+    output wire [31:0]                              o_dma_frame_count,    // host frames taken (dropped ones included)
+    output wire [31:0]                              o_host_drop_count     // host frames the FIFO dropped
 );
 
 // ---------------------------------------------------------------- classify
@@ -151,6 +173,9 @@ always @(posedge clk) begin
 end
 
 // ---------------------------------------------------------------- steer
+reg host_tvalid;
+wire host_tready;
+
 always @(*) begin
     m_axis_ssr_tdata  = s_axis_rx_tdata;
     m_axis_ssr_tkeep  = s_axis_rx_tkeep;
@@ -159,20 +184,68 @@ always @(*) begin
     m_axis_ssr_tdest  = s_axis_rx_tdest;
     m_axis_ssr_tuser  = s_axis_rx_tuser;
 
-    m_axis_dma_tdata  = s_axis_rx_tdata;
-    m_axis_dma_tkeep  = s_axis_rx_tkeep;
-    m_axis_dma_tlast  = s_axis_rx_tlast;
-    m_axis_dma_tid    = s_axis_rx_tid;
-    m_axis_dma_tdest  = s_axis_rx_tdest;
-    m_axis_dma_tuser  = s_axis_rx_tuser;
-
     // Only the chosen side sees tvalid, and tready comes back from that same
     // side. Driving both valids and OR-ing the readys would hand every frame to
     // both consumers, which is how the old module lost payload beats.
+    // host_tready is 1 always (DROP_WHEN_FULL): only SSR's own side can stall the stream.
     m_axis_ssr_tvalid = s_axis_rx_tvalid &&  route_ssr;
-    m_axis_dma_tvalid = s_axis_rx_tvalid && !route_ssr;
-    s_axis_rx_tready  = route_ssr ? m_axis_ssr_tready : m_axis_dma_tready;
+    host_tvalid       = s_axis_rx_tvalid && !route_ssr;
+    s_axis_rx_tready  = route_ssr ? m_axis_ssr_tready : host_tready;
 end
+
+// ---------------------------------------------------------------- the host's FIFO
+wire host_overflow;
+reg [31:0] host_drop_count_reg = 32'd0;
+assign o_host_drop_count = host_drop_count_reg;
+always @(posedge clk) begin
+    if (rst) host_drop_count_reg <= 32'd0;
+    else if (host_overflow) host_drop_count_reg <= host_drop_count_reg + 32'd1;
+end
+
+axis_fifo #(
+    .DEPTH(P_HOST_FIFO_BYTES),
+    .DATA_WIDTH(AXIS_IF_DATA_WIDTH),
+    .KEEP_ENABLE(1),
+    .KEEP_WIDTH(AXIS_IF_KEEP_WIDTH),
+    .LAST_ENABLE(1),
+    .ID_ENABLE(1),
+    .ID_WIDTH(AXIS_IF_RX_ID_WIDTH),
+    .DEST_ENABLE(1),
+    .DEST_WIDTH(AXIS_IF_RX_DEST_WIDTH),
+    .USER_ENABLE(1),
+    .USER_WIDTH(AXIS_IF_RX_USER_WIDTH),
+    .RAM_PIPELINE(1),
+    .FRAME_FIFO(1),
+    .DROP_OVERSIZE_FRAME(1),
+    .DROP_BAD_FRAME(0),            // Corundum's rx_fifo upstream has dropped bad frames already
+    .DROP_WHEN_FULL(1)
+) host_fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_axis_rx_tdata),
+    .s_axis_tkeep(s_axis_rx_tkeep),
+    .s_axis_tvalid(host_tvalid),
+    .s_axis_tready(host_tready),
+    .s_axis_tlast(s_axis_rx_tlast),
+    .s_axis_tid(s_axis_rx_tid),
+    .s_axis_tdest(s_axis_rx_tdest),
+    .s_axis_tuser(s_axis_rx_tuser),
+    .m_axis_tdata(m_axis_dma_tdata),
+    .m_axis_tkeep(m_axis_dma_tkeep),
+    .m_axis_tvalid(m_axis_dma_tvalid),
+    .m_axis_tready(m_axis_dma_tready),
+    .m_axis_tlast(m_axis_dma_tlast),
+    .m_axis_tid(m_axis_dma_tid),
+    .m_axis_tdest(m_axis_dma_tdest),
+    .m_axis_tuser(m_axis_dma_tuser),
+    .pause_req(1'b0),
+    .pause_ack(),
+    .status_depth(),
+    .status_depth_commit(),
+    .status_overflow(host_overflow),
+    .status_bad_frame(),
+    .status_good_frame()
+);
 
 endmodule
 

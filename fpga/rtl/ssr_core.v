@@ -3,7 +3,7 @@
 `default_nettype none
 
 /*
- * ssr_core - time, the two-round pipeline, the evaluation and the halt.
+ * ssr_core - time, the round pipeline (D+1 rounds), the evaluation and the halt.
  *
  * It never sees a count. ssr_rx_engine tells it, per peer per round, only
  * whether that peer is TRUSTED - its control frame cleared every rung,
@@ -17,16 +17,21 @@
  * halt counters at 0x400).
  *
  * NOTHING ABOUT THE CLUSTER OR THE ROUND IS A PARAMETER HERE. Node id, node
- * count, quorum, round length and the three instants of a round (control
- * frame out, control deadline, payload cutoff) arrive on i_cfg_* ports from
+ * count, quorum, round length, round offset, pipeline depth and the instants
+ * of a round (control frame out, control deadline, payload cutoff, pre-window
+ * end) arrive on i_cfg_* ports from
  * ssr_csr's 0x040 block, final numbers that ssrd derived from ssr.cfg. The
  * FPGA derives nothing and checks nothing about them; the elaboration
  * checks that used to live here are ssrd's now. They must be still while
- * the core is enabled - ssr_csr refuses writes then - because the timing
+ * the core is enabled or running - ssr_csr refuses writes then - because the timing
  * below reads them every cycle.
  */
 
-module ssr_core (
+module ssr_core #(
+    // The tracker's settle (ssr_dataplane P_PRESENT_SETTLE_NS): round cur - D's
+    // counts close this long before our control frame leaves (o_ack_open).
+    parameter integer P_SETTLE_NS = 32
+) (
     input wire                              clk,
     input wire                              rst,
     // ---- the control plane (ssr_csr) -----------------------------------
@@ -50,9 +55,16 @@ module ssr_core (
     input wire [3:0]                        i_cfg_quorum,
     input wire [31:0]                       i_cfg_round_ns,
     input wire [31:0]                       i_cfg_rounds_per_sec,   // 1e9 / i_cfg_round_ns
-    input wire [31:0]                       i_cfg_tx_start_ns,      // control frame out
+    input wire [31:0]                       i_cfg_tx_start_ns,      // control frame out: x, any offset
     input wire [31:0]                       i_cfg_ctrl_deadline_ns, // control frames in by; evaluate
     input wire [31:0]                       i_cfg_pay_cutoff_ns,    // no fragment starts after
+    input wire [31:0]                       i_cfg_pay_pre_end_ns,   // fragments before the control frame until; 0 = none
+    // O, added to every round id (ssr_csr CFG_ROUND_OFFSET, docs/run_timebase.md 6):
+    // round_id = PHC ns / round_ns + O. 0 is the absolute mapping.
+    input wire [63:0]                       i_cfg_round_offset,
+    // D, the pipeline depth (ssr_csr CFG_PIPE_DEPTH, 1..3, docs/pipeline.md): round R
+    // is decided at round R+D's control deadline. 1 is the round without a pipeline.
+    input wire [1:0]                        i_cfg_pipe_depth,
 
     // ---- the host watchdog (ssr_csr 0x12C, 0x130) ------------------------
     // Rounds without a kick after which a running node leaves at the next
@@ -76,7 +88,7 @@ module ssr_core (
     output wire                             o_tx_start_pulse,
     // The evaluation instant: a few cycles after the control deadline, once
     // the last control frame admitted under it has landed its trust. Round R is
-    // decided here, in round R+1 - not at the boundary into R+2.
+    // decided here, in round R+D - not at the boundary into R+D+1.
     output wire                             o_ctrl_end_pulse,
 
     // One window and one enable, selected by the frame's own KIND field in
@@ -86,9 +98,20 @@ module ssr_core (
 
     output reg [63:0]                       o_tx_round_id,
     output reg [31:0]                       o_tx_run_id,
-    // High from the round boundary to TX_PAY_CUTOFF_NS: ssr_tx_engine may start
-    // a fragment only while it is. Gated like every protocol output.
+    // High from the round boundary to CFG_PAY_CUTOFF_NS: ssr_tx_engine may start
+    // a fragment only while it is. Gated like every protocol output, and low in
+    // the quiet rounds before an activation.
     output wire                             o_tx_pay_open,
+    // High in [16 ns, CFG_PAY_PRE_END_NS) of a round: a fragment may start BEFORE
+    // our control frame (the control frame mid-round, docs/pipeline.md "The
+    // control-frame offset x"). Never high with the pre-window off (0).
+    output wire                             o_tx_pay_pre_open,
+    // High while round cur - D's counts are still open: from the boundary until
+    // x - settle (x = CFG_TX_START_NS). ssr_rx_engine takes, and
+    // ssr_presence_tracker counts, a fragment D rounds old only while it is. With
+    // x = settle (the control frame at the round's start) it is never high, and a
+    // round's counts close at the boundary into R+D as before. Pure timing.
+    output wire                             o_ack_open,
 
     // ---- the receive filter's state, exported for ssr_rx_engine --------------
     // WHY THE FILTER LIVES IN ssr_rx_engine AND NOT HERE
@@ -102,19 +125,21 @@ module ssr_core (
     //   the receive windows and ssr_rx_engine gated on them locally, so the rule was split
     //   across the boundary rather than living in one place.
     //
-    //   These three outputs plus o_round_id and the receive windows are the complete
-    //   state the filter needs. They are the registers themselves, not a copy,
-    //   so there is nothing here that can drift out of step with them.
+    //   These two outputs plus o_round_id, the receive windows and o_ack_open are
+    //   the core's part of the state the filter needs. They are the registers
+    //   themselves, not a copy, so there is nothing here that can drift out of
+    //   step with them.
     //
-    //   All three change only at a round boundary, and the receive window is
-    //   GUARD_TIME_NS clear of both edges, so a frame never arrives while they
-    //   are moving. ssr_rx_engine must therefore consume them combinationally - a
-    //   pipeline register on this path would open exactly the boundary window
-    //   the guard time exists to close.
+    //   The run id changes only at a round boundary (an activation), the sound
+    //   set only at the evaluation, after the control deadline (a peer dropped
+    //   there has the rest of its fragments refused, RX_SOUND_DROP).
+    //   ssr_rx_engine consumes them combinationally - a pipeline register on
+    //   this path would judge a frame under the old value for a cycle after
+    //   either change.
     output wire [31:0]                      o_rx_run_id,     // the run frames must claim
     output wire [7:0]                       o_rx_sound_set,  // whose control frames are still believed
 
-    // ---- our ack vector about the previous round (ssr_presence_tracker) -------
+    // ---- our ack vector about round cur - D (ssr_presence_tracker) -----------
     // Read only to freeze it into the halt record: the control plane's recovery
     // needs the halting node's row for the round it halted on, and the tracker
     // forgets it four rounds later (verify/README.md, the recovery rule).
@@ -180,7 +205,7 @@ module ssr_core (
     output wire [7:0]                       o_halt_sound_set,
     output wire [7:0]                       o_halt_prev_sound_set,
     // Our ack vector at the halt: about HALT_ROUND for an evaluation's halt
-    // (reasons 1-5), about the round before HALT_ROUND for a time fault (6),
+    // (reasons 1-5), about HALT_ROUND - D for a time fault (6),
     // which halts in the middle of the open round.
     output wire [63:0]                      o_halt_self_ack,
     // In S_RUN: on the wire. Stays high after i_enable falls until the round
@@ -194,10 +219,12 @@ module ssr_core (
 );
 
 // THE EVALUATION INSTANT
-//   Every ack vector about round R is on the wire in round R+1's control
-//   period and nothing admitted after the control deadline can add a witness -
+//   Every ack vector about round R is on the wire in round R+D's control
+//   period (D = i_cfg_pipe_depth; 1 without a pipeline, docs/pipeline.md) and
+//   nothing admitted after the control deadline can add a witness -
 //   ssr_rx_engine drops a late control frame outright. So the witnesses for R
-//   are complete at the control deadline of R+1, and that is where R is decided:
+//   are complete at the control deadline of R+D, and that is where R is decided
+//   (for D = 1):
 //
 //     latency = Tc + Tp + Tc = 2*Tc + Tp        (docs/round_structure.md 4)
 //
@@ -269,9 +296,10 @@ assign o_halt_count           = halt_count_reg;
 //          SECTION 2: Timing and Round Generation
 // ================================================================
 //
-//  round_id = sec * ROUNDS_PER_SECOND + ns / ROUND_LENGTH_NS
+//  round_id = sec * ROUNDS_PER_SECOND + ns / ROUND_LENGTH_NS + O
 //
-//  round_id is a pure function of absolute PTP time, therefore:
+//  (O = CFG_ROUND_OFFSET, constant within a log.) round_id is a pure function
+//  of absolute PTP time, therefore:
 //    - every node agrees by construction, regardless of when it was enabled
 //    - it is recomputed from the clock at every boundary, so it cannot drift
 //      and PTP frequency adjustment (slew) is absorbed automatically
@@ -288,6 +316,10 @@ assign o_halt_count           = halt_count_reg;
 //  already spoken for.
 // ================================================================
 reg [47:0]      previous_second_reg = 48'd0;
+// previous_second_reg + 1, taken with it: the 48-bit add was the head of the
+// longest path in rev107p's first build (-2 ps: second_jumped -> time_fault ->
+// the halt record), and nothing needs it a cycle sooner.
+reg [47:0]      previous_second_inc_reg = 48'd1;
 reg             second_valid_reg = 1'b0;
 reg             timing_armed_reg = 1'b0;
 reg [63:0]      round_id_reg = 64'd0;
@@ -301,10 +333,11 @@ reg [63:0]      round_count_reg = 64'd0;
 // THE STOP. Software clearing i_enable while the node is running ends the run
 // at the next round boundary, not on the spot: the round in progress keeps its
 // control frame, its payload up to the cutoff and its evaluation, and from the
-// boundary on the node is silent. Every fragment it started was therefore
-// whole at every peer, and the peers see a node whose control frame of the next
-// round never comes: they agree on its counts, commit its last round and drop
-// it at that evaluation - a clean leave, never a half round (the control plane
+// boundary B on the node is silent. Every fragment it started was therefore
+// whole at every peer, and the peers see a node whose control frame of round B
+// never comes: they agree on its counts, commit round B-D with them (its last
+// round for D = 1) and drop it at that evaluation - a clean leave, never a half
+// round (the control plane
 // fences a node this way). Until the boundary the clock must keep running, so
 // the enable the timing sees is held high while the run lasts. Reboot is the
 // immediate stop.
@@ -314,8 +347,8 @@ wire timing_running = core_enable && i_ptp_time_valid;
 
 // second counter: normal increment vs jump
 wire second_changed     = second_valid_reg && (i_ptp_tod_sec != previous_second_reg);
-wire second_advanced    = timing_running && second_changed && (i_ptp_tod_sec == previous_second_reg + 48'd1);
-wire second_jumped      = timing_running && second_changed && (i_ptp_tod_sec != previous_second_reg + 48'd1);
+wire second_advanced    = timing_running && second_changed && (i_ptp_tod_sec == previous_second_inc_reg);
+wire second_jumped      = timing_running && second_changed && (i_ptp_tod_sec != previous_second_inc_reg);
 
 // round boundary detection
 wire round_boundary_hit = timing_running && timing_armed_reg && (i_ptp_tod_ns >= next_boundary_ns_reg);
@@ -327,7 +360,7 @@ wire time_fault  = timing_running && (i_ptp_step || second_jumped || time_moved_
 
 // ---- Second base and position in the second: two small sequential units ----
 //
-//  round_id = sec * ROUNDS_PER_SECOND + ns / ROUND_LENGTH_NS
+//  round_id = sec * ROUNDS_PER_SECOND + ns / ROUND_LENGTH_NS (+ O, below)
 //
 // Written combinationally, the multiply is a 48 x 18-bit constant product and
 // the divide a 32-bit division by a constant that is not a power of two: a
@@ -368,7 +401,11 @@ always @(posedge clk) begin
         mul_b_reg    <= mul_b_reg >> 1;
         mul_step_reg <= mul_step_reg + 6'd1;
     end else begin
-        second_base_reg       <= mul_acc_reg;
+        // O goes in here, once per product: every round id is derived from
+        // second_base_reg (arming, the second rollover, +1 at a boundary), and
+        // this keeps the add off the tod -> round_id_reg path that failed
+        // timing in rev102.
+        second_base_reg       <= mul_acc_reg + i_cfg_round_offset;
         second_base_sec_reg   <= mul_sec_reg;
         second_base_valid_reg <= 1'b1;
         mul_step_reg          <= 6'd0;
@@ -437,12 +474,14 @@ wire position_ready = second_base_valid_reg && pos_valid_reg
 
 always @(posedge clk) begin
     previous_second_reg     <= i_ptp_tod_sec;
+    previous_second_inc_reg <= i_ptp_tod_sec + 48'd1;
     second_valid_reg        <= 1'b1;
     round_start_pulse_reg   <= 1'b0;
     time_fault_previous_reg <= time_fault;
 
     if (rst) begin
         previous_second_reg     <= 48'd0;
+        previous_second_inc_reg <= 48'd1;
         second_valid_reg    <= 1'b0;
         timing_armed_reg    <= 1'b0;
         round_id_reg        <= 64'd0;
@@ -501,7 +540,7 @@ end
 // ---------------- windows: offset -> level -> edge pulse ----------------
 wire [31:0] round_offset_ns = i_ptp_tod_ns - round_base_ns_reg;
 
-// One level per round, rising once at the dead zone's end. Its rising edge is
+// One level per round, rising once at x (CFG_TX_START_NS). Its rising edge is
 // o_tx_start_pulse and that is the only thing it is for - there is no transmit
 // window to gate anything with.
 wire tx_active          = timing_armed_reg && (round_offset_ns >= i_cfg_tx_start_ns);
@@ -513,6 +552,29 @@ wire rx_ctrl_window_active = timing_armed_reg && (round_offset_ns < i_cfg_ctrl_d
 // The transmit cutoff: fragments of this round may start until here. A level,
 // not a pulse - ssr_tx_engine checks it before every fragment.
 wire tx_pay_open_active    = timing_armed_reg && (round_offset_ns < i_cfg_pay_cutoff_ns);
+// The pre-window: from 16 ns, by when ssr_tx_engine has taken this round's id
+// (two cycles after the boundary), to CFG_PAY_PRE_END_NS. ssrd ends it
+// (prop - ctrl_prop) before our control frame, so no fragment of ours meets the
+// round's control frames at a receiver's switch egress (the same band the cutoff
+// keeps before the NEXT round's control frame).
+wire tx_pay_pre_active     = timing_armed_reg && (round_offset_ns >= 32'd16)
+                          && (round_offset_ns < i_cfg_pay_pre_end_ns);
+// Round cur - D's counts stay open until x - settle: the ack about it leaves at x.
+// On the boundary cycle the offset still reads the old round's end, but the
+// level registered there is the one the new round's first cycle sees - with the
+// round id already moved on - so that cycle counts as offset 0. Without it the
+// level was low for one cycle after every boundary, and a fragment of the round
+// before landing in it (D = 1, the control frame mid-round: R's last fragments
+// cross the boundary into R+1) was dropped, its node's count fell short and the
+// cluster halted under load (rev107p's first boards, 2026-10-12). With x at the
+// settle both forms are never high.
+// A round starts in two ways - the offset reaching the next boundary, or the
+// second advancing (the ns field wraps; round_id_reg moves on either, see the
+// block below) - and both are that cycle. Only the first was handled at first:
+// the round opening each second still had the glitch, and the cluster halted
+// about once a second at 90 % load (rev107p_r3, 2026-10-13).
+wire ack_open_active       = timing_armed_reg && ((round_boundary_hit || second_advanced) ? (P_SETTLE_NS < i_cfg_tx_start_ns)
+                                                                     : (round_offset_ns + P_SETTLE_NS < i_cfg_tx_start_ns));
 
 reg tx_active_previous_reg = 1'b0;
 reg rx_ctrl_window_previous_reg = 1'b0;
@@ -567,11 +629,11 @@ assign o_ctrl_end_pulse     = ctrl_end_pulse_reg && protocol_active;
 // its header. Naming it a window would invite someone to put a time bound back
 // into it, which is exactly what the rate cap made unnecessary.
 assign o_rx_pay_enable      = protocol_active;
-// THE ROUND BEFORE A RECONFIGURATION CARRIES NO PAYLOAD. An activation at
-// round E resets the pipeline, so round E-1 is never evaluated: whatever was
-// sent in it would never be committed - proposals taken from the ring and
+// THE D ROUNDS BEFORE A RECONFIGURATION CARRY NO PAYLOAD. An activation at
+// round E resets the pipeline, so rounds E-D..E-1 are never evaluated: whatever
+// was sent in them would never be committed - proposals taken from the ring and
 // lost. With an activation pending for E, the payload window stays shut from
-// round E-1 on; the proposals wait in the ring and go out in E, under the new
+// round E-D on; the proposals wait in the ring and go out in E, under the new
 // run (docs/count_ack.md section 12). Registered: a 64-bit compare does not
 // belong on the tx engine's path, and a cycle's delay at a boundary is inside
 // the dead time before the first fragment anyway.
@@ -580,13 +642,27 @@ assign o_rx_pay_enable      = protocol_active;
 reg reconfig_quiet_reg = 1'b0;
 reg reconfig_quiet_next_reg = 1'b0;     // the same, for the round after this one
 always @(posedge clk) begin
-    reconfig_quiet_next_reg <= i_activate_pending && (round_id_reg + 64'd2 >= i_cfg_effective_round);
+    reconfig_quiet_next_reg <= i_activate_pending && (round_id_reg + {62'd0, i_cfg_pipe_depth} + 64'd1 >= i_cfg_effective_round);
     if (round_boundary_hit || second_advanced)          // round_id_reg moves on this edge
         reconfig_quiet_reg <= reconfig_quiet_next_reg;
     else
-        reconfig_quiet_reg <= i_activate_pending && (round_id_reg + 64'd1 >= i_cfg_effective_round);
+        reconfig_quiet_reg <= i_activate_pending && (round_id_reg + {62'd0, i_cfg_pipe_depth} >= i_cfg_effective_round);
 end
-assign o_tx_pay_open        = tx_pay_open_active && protocol_active && !reconfig_quiet_reg;
+// Registered: the PHC -> round offset -> cutoff compare chain fed ssr_tx_engine's
+// admission and the proposal RAM's read enable in one cycle and missed timing by
+// 4 ps in rev106's first build (10 levels). A cutoff one cycle late is inside every
+// margin ssrd's derive_round keeps (20 ns of ToD wander alone).
+reg tx_pay_open_reg = 1'b0;
+reg tx_pay_pre_open_reg = 1'b0;
+reg ack_open_reg = 1'b0;
+always @(posedge clk) begin
+    tx_pay_open_reg     <= tx_pay_open_active;
+    tx_pay_pre_open_reg <= tx_pay_pre_active;
+    ack_open_reg        <= ack_open_active;
+end
+assign o_tx_pay_open        = tx_pay_open_reg && protocol_active && !reconfig_quiet_reg;
+assign o_tx_pay_pre_open    = tx_pay_pre_open_reg && protocol_active && !reconfig_quiet_reg;
+assign o_ack_open           = ack_open_reg;
 assign o_time_fault         = time_fault;
 assign o_time_fault_count   = time_fault_count_reg;
 
@@ -594,24 +670,31 @@ assign o_time_fault_count   = time_fault_count_reg;
 //              SECTION 3:  Consensus Logic
 // ================================================================
 //
-//  Two-round pipeline, mirroring Node.advance_round in sim/protocol/node.py.
-//  A stage is one round's worth of evidence and lives through exactly two
-//  communication rounds:
+//  A stage is one round's worth of evidence and lives through D+1 communication
+//  rounds (D = i_cfg_pipe_depth, docs/pipeline.md; D = 1 without a pipeline):
 //
-//    round N     as CURRENT   fragments are counted (ssr_presence_tracker);
-//                             at its end the counts are our ack vector for N
-//    round N+1   as PREVIOUS  collects WITNESSES for round N: peers whose round
-//                             N+1 control frame carried a vector equal to ours
-//    deadline of N+1          judged: commits or halts
+//    round N .. N+D-1         fragments of N are counted (ssr_presence_tracker),
+//                             the last ones arriving up to the boundary into N+D -
+//                             or, with the control frame at offset x, up to x -
+//                             settle into N+D (o_ack_open); then the counts are
+//                             our ack vector for N
+//    round N+D   as PREVIOUS  collects WITNESSES for round N: peers whose round
+//                             N+D control frame carried our sound set and a
+//                             vector equal to ours under it
+//    deadline of N+D          judged: commits or halts
 //
-//  Two rounds is the floor, not a tuning constant: a node cannot know whom it
+//  Only the stage being judged needs state here: it is round_id - D, and it
+//  exists once the run has lasted D rounds (eval_from_round_reg). The rounds
+//  in between are only counts, which live in ssr_presence_tracker.
+//
+//  Two rounds (D = 1) is the floor, not a tuning constant: a node cannot know whom it
 //  heard in round N until N is over, and its peers cannot learn that until N+1.
-//  The judgement itself is one cycle of combinational logic and lands inside the
-//  guard band, ~GUARD_TIME_NS before anyone transmits, so it costs no round.
-//  After activation this shows up as two boundaries that shift and skip before
-//  the first real evaluation.
+//  The judgement itself is one cycle of combinational logic and lands a few
+//  cycles after the control deadline, inside the round, so it costs no round.
+//  After activation this shows up as D boundaries (E .. E+D-1) that shift and
+//  skip before the first real evaluation, in E+D.
 //
-//  What travels in a round N+1 control frame is the RAW OBSERVATION of round N -
+//  What travels in a round N+D control frame is the RAW OBSERVATION of round N -
 //  how many fragments of each node the sender actually holds - not anything the
 //  evaluation derived. That is the whole safety argument: two nodes whose
 //  vectors are equal hold identical fragments, so quorum intersection pins what
@@ -624,11 +707,11 @@ assign o_time_fault_count   = time_fault_count_reg;
 //  decision, the sound-set update and the commit output.
 //
 //  Bitmaps are 8 bits wide throughout to match the ports; only the low
-//  P_NODE_COUNT bits are ever populated.
+//  i_cfg_node_count bits are ever populated.
 // ================================================================
 
 // Naming rule in this module: the "current_" prefix is reserved for state that
-// changes every round - current_stage, current_sound_set. Anything that only
+// changes every round - current_round_id, current_sound_set. Anything that only
 // moves when the control plane reconfigures carries "installed_" or "config_".
 // Getting that wrong reads as a safety bug even when the logic is right, which
 // is exactly what happened to installed_membership_reg when it was called
@@ -663,11 +746,11 @@ reg [1:0] state_reg = S_IDLE;
 
 // ------------------ pipeline registers ------------------
 
-reg [63:0] current_stage_round_id_reg  = 64'd0;
 reg [63:0] previous_stage_round_id_reg = 64'd0;
-
-reg        current_stage_valid_reg  = 1'b0;
 reg        previous_stage_valid_reg = 1'b0;
+// The first round whose period judges a stage: the activation round + D. Set at
+// the activation, so the boundary needs a compare, not an add.
+reg [63:0] eval_from_round_reg = 64'd0;
 
 // Who has been a witness for the PREVIOUS stage so far: ourselves, set at the
 // boundary, and every peer ssr_rx_engine has trusted since.
@@ -781,7 +864,8 @@ wire protocol_stop = i_reboot || !core_enable;
 
 // ---------------------------------------------------------------- receive
 // Node.receive's rule - sender inside the current sound set, matching run,
-// matching round, protocol running, and now an ack vector equal to ours - is
+// matching round, protocol running, and now the same sound set and an ack
+// vector equal to ours under it - is
 // applied by ssr_rx_engine. It is NOT repeated here: two copies of a dynamic
 // rule that must agree is precisely the failure this arrangement avoids.
 //
@@ -804,7 +888,7 @@ always @(posedge clk) begin
     o_event_valid  <= 1'b0;
 
     // ---- a trusted peer -------------------------------------------------
-    // A round-N control frame carries the sender's vector about round N-1, so
+    // A round-N control frame carries the sender's vector about round N-D, so
     // its trust lands in PREVIOUS, and PREVIOUS is evaluated at this round's
     // control deadline, once no more of them can arrive. Getting this split
     // wrong shifts the whole protocol by a round.
@@ -817,14 +901,13 @@ always @(posedge clk) begin
     // ---- round boundary -------------------------------------------------
     // Written after the receive block on purpose: a packet landing exactly on
     // the boundary cycle is ambiguous about which round it belongs to, so the
-    // shift overwrites it and the packet is dropped. RX is gated to the receive
-    // window anyway, which is GUARD_TIME_NS clear of both edges.
+    // shift overwrites it and the packet is dropped. No witness lands there
+    // anyway: the control deadline closes well before the boundary.
     if (round_start_pulse_reg && (state_reg == S_RUN) && (!i_enable || wd_expired)) begin
         // THE STOP takes effect here (see SECTION 2): this boundary ends the
         // run. Nothing of the round now opening goes out, and nothing gathered
         // so far is evaluated any more. The watchdog stops the same way.
         state_reg                <= S_IDLE;
-        current_stage_valid_reg  <= 1'b0;
         previous_stage_valid_reg <= 1'b0;
         if (i_enable) wd_fired_reg <= 1'b1;
         o_event_valid    <= 1'b1;
@@ -849,10 +932,10 @@ always @(posedge clk) begin
             current_sound_set_reg  <= i_cfg_membership[7:0] & MEMBER_MASK;
 
             // Reset the pipeline: nothing from before this config may be
-            // evaluated under it. Costs the usual two priming rounds.
+            // evaluated under it. The first stage judged is E itself, in round
+            // E+D: D priming rounds.
             previous_stage_valid_reg <= 1'b0;
-            current_stage_valid_reg  <= 1'b1;
-            current_stage_round_id_reg   <= round_id_reg;
+            eval_from_round_reg      <= round_id_reg + {62'd0, i_cfg_pipe_depth};
             previous_stage_witness_reg <= 8'd0;
 
             o_tx_round_id  <= round_id_reg;
@@ -903,8 +986,8 @@ always @(posedge clk) begin
                 // was not - it was never valid, or the settle pulse was lost to
                 // a re-arm - it is simply overwritten. Nothing is decided at a
                 // boundary any more.
-                previous_stage_valid_reg      <= current_stage_valid_reg;
-                previous_stage_round_id_reg   <= current_stage_round_id_reg;
+                previous_stage_valid_reg      <= (round_id_reg >= eval_from_round_reg);
+                previous_stage_round_id_reg   <= round_id_reg - {62'd0, i_cfg_pipe_depth};
                 // The stage becoming PREVIOUS starts with one witness: us.
                 // Our vector about it is ssr_presence_tracker's, and goes out
                 // in our control frame this round without passing through here.
@@ -913,11 +996,8 @@ always @(posedge clk) begin
 
                 o_tx_round_id  <= round_id_reg;
                 o_tx_run_id    <= current_run_id_reg;
-
-                // Open a fresh CURRENT for the round we are entering.
-                // Nothing to seed: its counts are ssr_presence_tracker's.
-                current_stage_valid_reg      <= 1'b1;
-                current_stage_round_id_reg   <= round_id_reg;
+                // The round we are entering needs nothing here: its counts
+                // are ssr_presence_tracker's until its own judgement, D rounds on.
             end
 
             S_HALT: ;   // stay put; only a reboot leaves this state
@@ -925,11 +1005,11 @@ always @(posedge clk) begin
         end
     end
 
-    // ---- the evaluation: the control deadline of the round after -------
+    // ---- the evaluation: the control deadline of round R+D -------------
     // Written after the boundary block so that, should the two ever land on
-    // one cycle (the elaboration check above says they cannot), the decision
-    // is what stands. The eval_* wires read PREVIOUS - the round before this
-    // one - whose witnesses are complete now: every vector about it came in
+    // one cycle (ssrd's deadline + settle < T says they cannot), the decision
+    // is what stands. The eval_* wires read PREVIOUS - round cur - D - whose
+    // witnesses are complete now: every vector about it came in
     // this round's control period, and the deadline has passed. Once evaluated
     // the stage is spent; the boundary will overwrite it.
     if (ctrl_end_pulse_reg && (state_reg == S_RUN) && eval_runs) begin
@@ -1014,7 +1094,6 @@ always @(posedge clk) begin
     // drops the activation request with it.
     if (protocol_stop) begin
         state_reg              <= S_IDLE;
-        current_stage_valid_reg  <= 1'b0;
         previous_stage_valid_reg <= 1'b0;
         o_commit_valid         <= 1'b0;
     end
@@ -1044,8 +1123,8 @@ always @(posedge clk) begin
         current_sound_set_reg  <= 8'd0;
         installed_membership_reg <= 8'd0;
 
-        current_stage_valid_reg  <= 1'b0;
         previous_stage_valid_reg <= 1'b0;
+        eval_from_round_reg      <= 64'd0;
         previous_stage_witness_reg <= 8'd0;
 
         halt_reason_reg         <= HALT_NONE;

@@ -26,15 +26,16 @@
  * TWO KINDS OF FRAME, AND THE WHOLE MODULE FOLLOWS FROM THAT
  *
  *   A CONTROL frame is the round's protocol message: one per node per round,
- *   carrying that node's ACK VECTOR about the previous round - how many of
- *   each node's fragments it holds, and how many it sent (docs/count_ack.md).
+ *   carrying that node's ACK VECTOR about round R - D (the previous round
+ *   without a pipeline, docs/pipeline.md) - how many of each node's
+ *   fragments it holds, and how many it sent (docs/count_ack.md).
  *   It has no payload at all (length == 0, tlast on the header beat).
  *
  *   A PAYLOAD frame is bulk data: one fragment of one node's round, carrying
  *   frag_idx to say which. A frame is exactly one page - 64 bytes of header
- *   and up to 4032 of payload - so it lands in host memory as one page with its
- *   own header on top. There are up to P_FRAGS_PER_ROUND of them per node per
- *   round and they say nothing about the protocol.
+ *   and up to 960 of payload - so it lands in host memory as one page with its
+ *   own header on top. There are up to i_cfg_frags_per_round of them per node
+ *   per round and they say nothing about the protocol.
  *
  *   ONLY A CONTROL FRAME REACHES THE CORE, AND ONLY AS ONE BIT. A control
  *   frame that clears every rung says "node k is trusted for this round": its
@@ -48,8 +49,8 @@
  *
  * ONE WINDOW AND ONE ENABLE, BECAUSE ONLY ONE KIND HAS A DEADLINE
  *
- *   A control frame has a hard deadline: ssr_core evaluates at the end of
- *   the control period, so a control frame arriving after CTRL_PERIOD_NS has
+ *   A control frame has a hard deadline: ssr_core evaluates at the control
+ *   deadline, so a control frame arriving after CFG_CTRL_DEADLINE_NS has
  *   missed the only moment it could have mattered. A payload frame has no
  *   deadline at all - the senders are rate-capped rather than time-sliced, so a
  *   fragment may legitimately arrive at any point in the round and the round_id
@@ -69,11 +70,13 @@
  *
  *   The filter is here and ONLY here; ssr_core applies none of it. Its
  *   run / round / sound_set / window registers and our own ack vector are read
- *   COMBINATIONALLY: they move only at a round boundary, so a pipeline register
- *   on that path would let a frame from the round just ended be judged against
- *   the new round's state - which is the one thing the round boundary exists to
- *   prevent. (Our ack vector moves on the cycle after a boundary, and the first
- *   peer control frame arrives hundreds of nanoseconds later.)
+ *   COMBINATIONALLY: they move only at a round boundary (and the window and the
+ *   sound set at the control deadline and the evaluation after it), so a
+ *   pipeline register on that path would let a frame from the round just ended
+ *   be judged against the new round's state - which is the one thing the round
+ *   boundary exists to prevent. (Our ack vector is final by x - settle, before
+ *   our own control frame leaves at x, and a peer's control frame arrives a
+ *   control hop, ~1.6 us, after its x.)
  *
  *   o_pl_sof is a ONE-CYCLE pulse landing on the SAME cycle as the frame's
  *   first payload beat, with o_pl_hdr_data and the rest of the tag beside it.
@@ -108,10 +111,14 @@ module ssr_rx_engine #(
     // Upper bound on ONE FRAGMENT's payload. The real length of each frame
     // comes from the header's length field; this exists so a corrupt length
     // cannot make the engine promise the stage more beats than a slot can hold.
-    // It must equal SSR_FRAG_BYTES (1984) - checked below - because the
+    // It must equal SSR_FRAG_BYTES (960) - checked below - because the
     // transmit side, the stage and the host page layout are all sized from
     // that one constant: header + payload = one page.
-    parameter integer P_MAX_PAYLOAD_BYTES = 1984,
+    parameter integer P_MAX_PAYLOAD_BYTES = 960,
+    // The deepest pipeline the build supports (docs/pipeline.md). At 1 the
+    // payload round test is the control frame's equality and the subtractor
+    // below is not built.
+    parameter integer P_PIPE_MAX_DEPTH = 1,
 
     parameter [15:0]  P_ETHERTYPE     = 16'h88B5,
 
@@ -128,11 +135,11 @@ module ssr_rx_engine #(
     input  wire                             rst,
 
     // ---- from ssr_csr (0x040) ----------------------------------------------
-    // Who we are, how many we are, and the most fragments any node sends in
-    // a round - the same number every node runs, and what the host region for
-    // one (round, node) is sized to hold. A frag_idx at or past it would be
-    // written into the NEXT node's region, so it is refused here, before it is
-    // addressed. Final numbers from ssrd, still while the core is enabled.
+    // Who we are, how many we are, and the most fragments any node sends in a
+    // round - the same number every node runs, at most what the host region for
+    // one (round, node) holds. A frag_idx past the region would be written into
+    // the NEXT node's region, so one at or past this count is refused here,
+    // before it is addressed. Final numbers from ssrd, still while the core is enabled.
     input  wire [7:0]                       i_cfg_node_id,
     input  wire [7:0]                       i_cfg_node_count,
     input  wire [7:0]                       i_cfg_frags_per_round,
@@ -172,9 +179,15 @@ module ssr_rx_engine #(
     input  wire [31:0]                      i_rx_run_id,
     input  wire [63:0]                      i_rx_round_id,
     input  wire [7:0]                       i_rx_sound_set,
+    // D (ssr_csr CFG_PIPE_DEPTH): a fragment of round R is still taken until the
+    // boundary into R+D. Still while the core runs.
+    input  wire [1:0]                       i_cfg_pipe_depth,
+    // ssr_core's o_ack_open: ... and past that boundary until our control frame's
+    // offset x less the settle (the control frame mid-round, docs/pipeline.md).
+    input  wire                             i_rx_ack_open,
 
     // ---- ssr_presence_tracker's o_prev_ack, read combinationally ------------
-    // Our ack vector about the previous round. A peer's control frame for this
+    // Our ack vector about round cur - D. A peer's control frame for this
     // round carries its vector about the same round, and must equal this one.
     input  wire [63:0]                      i_rx_self_ack,
 
@@ -197,8 +210,8 @@ module ssr_rx_engine #(
     output reg  [15:0]                      o_pl_len,        // THIS fragment's payload bytes
     output reg  [15:0]                      o_pl_frag_idx,   // which page of the node's region
     // The header beat itself, exactly as it was on the wire, valid with
-    // o_pl_sof. ssr_payload_stage stages it as beat 0 of the slot so fragment 0 can
-    // carry it to the top of the node's host region unchanged - the host's
+    // o_pl_sof. ssr_payload_stage stages it as beat 0 of the slot so every
+    // fragment carries it to the top of its own host page unchanged - the host's
     // self-describing record is the frame header, not something composed here.
     output reg  [AXIS_DATA_WIDTH-1:0]       o_pl_hdr_data,
 
@@ -339,8 +352,8 @@ wire hdr_len_ok   = hdr_is_ctrl ? (hdr_length == 16'd0)
 wire hdr_end_ok   = (s_axis_tlast == hdr_is_ctrl);
 
 // Which fragment. A control frame is not one, so it says 0; a payload frame
-// has to name a page inside its (round, node) region, which is exactly
-// i_cfg_frags_per_round pages. Nothing here needs a divide, because the
+// has to name one of the first i_cfg_frags_per_round pages of its (round,
+// node) region (the region may hold more). Nothing here needs a divide, because the
 // fragment is an index and not a byte offset - see ssr_packet.vh.
 wire hdr_frag_ok  = hdr_is_ctrl ? (hdr_frag_idx == 16'd0)
                                 : (hdr_frag_idx < {8'd0, i_cfg_frags_per_round});
@@ -349,7 +362,7 @@ wire hdr_geom_ok = hdr_full && !hdr_bad_user && hdr_kind_ok
                 && hdr_len_ok && hdr_end_ok && hdr_frag_ok;
 
 // ---------------------------------------------------------------- the filter
-// Node.receive, applied here against ssr_core's own registers.
+// The receive filter, applied here against ssr_core's own registers.
 //
 // hdr_node_ok is checked before hdr_sound_ok is meaningful, but the index is
 // masked to three bits and the sound set is eight, so the lookup is in range
@@ -357,7 +370,18 @@ wire hdr_geom_ok = hdr_full && !hdr_bad_user && hdr_kind_ok
 wire hdr_node_ok  = (hdr_node_id < i_cfg_node_count) && (hdr_node_id != i_cfg_node_id);
 wire hdr_sound_ok = i_rx_sound_set[hdr_node_id[2:0]];
 wire hdr_run_ok   = (hdr_run_id   == i_rx_run_id);
-wire hdr_round_ok = (hdr_round_id == i_rx_round_id);
+// A control frame belongs to the round in progress, always. A fragment may
+// belong to any of the D newest rounds (docs/pipeline.md): its round's counts
+// stay open until the boundary into R+D - or until x - settle into R+D with the
+// control frame at offset x (i_rx_ack_open) - and the cutoff makes every
+// fragment arrive before that. Older is late, newer is early: both dropped and
+// counted. The build without a pipeline takes the round in progress only (ssrd
+// keeps its control frame at the round's start).
+wire        hdr_round_eq = (hdr_round_id == i_rx_round_id);
+wire [63:0] hdr_round_age = i_rx_round_id - hdr_round_id;
+wire        hdr_round_ok = (P_PIPE_MAX_DEPTH <= 1 || hdr_is_ctrl) ? hdr_round_eq
+                         : ((hdr_round_age < {62'd0, i_cfg_pipe_depth})
+                            || (i_rx_ack_open && (hdr_round_age == {62'd0, i_cfg_pipe_depth})));
 
 // The witness test, for control frames only: the sender believes the same
 // sound set as we do, and over that set's members it holds exactly the
@@ -479,8 +503,8 @@ always @(posedge clk) begin
                 // worse than losing it.
                 //
                 // The two counters are separate because the two faults want
-                // different fixes: a late control frame means CTRL_PERIOD_NS is
-                // too short for the actual link, whereas a payload frame here
+                // different fixes: a late control frame means CFG_CTRL_DEADLINE_NS
+                // (ctrl_prop) is too short for the actual link, whereas a payload frame here
                 // only ever means we are halted or not yet activated.
                 if (hdr_is_ctrl) ctrl_late_reg   <= ctrl_late_reg   + 32'd1;
                 else             window_drop_reg <= window_drop_reg + 32'd1;
@@ -501,8 +525,8 @@ always @(posedge clk) begin
                 run_drop_reg <= run_drop_reg + 32'd1;
                 if (!s_axis_tlast) state_reg <= S_DROP;
             end else if (!hdr_round_ok) begin
-                // Late or early. This is the one arrival hazard TDMA does not
-                // remove, so this counter is the one to watch on hardware.
+                // Late or early. Only the cutoff and prop keep a fragment inside
+                // the rounds that take it, so this counter is the one to watch on hardware.
                 round_drop_reg <= round_drop_reg + 32'd1;
                 if (!s_axis_tlast) state_reg <= S_DROP;
             end else if (hdr_is_ctrl && !hdr_ack_ok) begin

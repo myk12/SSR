@@ -124,6 +124,11 @@ int ssr_dev_set_tx_mode(struct ssr_dev *d, uint32_t mode)
 	return ioctl(d->fd, SSR_IOC_SET_TX_MODE, &mode) < 0 ? -errno : 0;
 }
 
+int ssr_dev_set_rx_batch(struct ssr_dev *d, uint32_t n)
+{
+	return ioctl(d->fd, SSR_IOC_SET_RX_BATCH, &n) < 0 ? -errno : 0;
+}
+
 static uint64_t now_ms(void)
 {
 	struct timespec ts;
@@ -322,6 +327,15 @@ int ssr_zc_post(struct ssr_dev *d, const void *piece, size_t len)
 	return (int)len;
 }
 
+int ssr_zc_ready(const struct ssr_dev *d)
+{
+	uint64_t mask = (1ULL << d->info.ver_depth_log2) - 1;
+	uint64_t next = __atomic_load_n(&d->zc_next_seq, __ATOMIC_RELAXED);
+	uint64_t got = be64(d->ver_ring + (next & mask) * SSR_VERDICT_RECORD_BYTES + SSR_VERDICT_OFF_SEQ);
+
+	return got >= next && got != ~0ULL;
+}
+
 int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 {
 	uint64_t mask = (1ULL << d->info.ver_depth_log2) - 1;
@@ -340,9 +354,9 @@ int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 		d->zc_last_round = 0;   /* no predecessor to check the next record against */
 		/* The ring wrapped past us: the slot already holds a record one or
 		 * more laps NEWER than the one we waited for, which will never come
-		 * back. At 125k records/s a 256-record ring laps in 2 ms, so a
-		 * poller descheduled for that long would otherwise wait forever
-		 * (seen on the board, 2026-10-03). Resume at what is there and let
+		 * back. A 2^ver_depth_log2-record ring (4096: 8 ms at 2 us rounds)
+		 * laps under a poller descheduled that long, which would otherwise
+		 * wait forever (seen on the board with 256 records, 2026-10-03). Resume at what is there and let
 		 * the application count what it lost. */
 		d->zc_lapped += got - d->zc_next_seq;
 		d->zc_next_seq = got;
@@ -356,8 +370,9 @@ int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw)
 	 * 0 - lost one of our own commits each time; on a degraded PCIe link
 	 * it happened ~8 times a second (2026-10-04). Leave it for the next
 	 * poll; the rest of the write lands within nanoseconds. */
-	/* Records come in round order across every kind and run (round ids are
-	 * absolute time), and a stale body is always older; two commits of one
+	/* Records come in round order across every kind and run (round_id = PHC /
+	 * round_ns + O, and O keeps the count rising across a change of round
+	 * length: docs/run_timebase.md 6), and a stale body is always older; two commits of one
 	 * run in a row are consecutive rounds. A halt, leave or join breaks only
 	 * the second rule (a leave names the first silent round, a join its E). */
 	if (got == d->zc_next_seq && d->zc_last_round && d->zc_torn_streak < 1000 &&

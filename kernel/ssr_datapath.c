@@ -3,12 +3,14 @@
  * ssr_datapath.c - /dev/ssrN: the rings handed to user space, two ways.
  *
  *   THE KERNEL-MEDIATED PATH
- *     write()   one proposal piece -> the next ring entry -> the doorbell
+ *     write()   one proposal piece, or a batch of k whole pieces, -> ring entries
+ *               -> one doorbell
  *     read()    the next decided round: struct ssr_delivery + the payload of
  *               every committed peer, copied out of the payload ring
  *     poll()    POLLIN when read() would not block
- *     A kernel thread polls the verdict ring every poll_us and wakes readers;
- *     the app block has no interrupt.
+ *     A kernel thread polls the verdict ring every poll_us while a read() or
+ *     poll() waits (and POLLER_LINGER after it, or always with poll_always) and
+ *     wakes readers; the app block has no interrupt.
  *
  *   THE ZERO-COPY PATH
  *     mmap()    the three rings and the register page, at the offsets of
@@ -71,9 +73,16 @@ static struct mqnic_app_ssr *ssr_by_minor[SSR_MAX_DEVICES];
  * none. */
 #define POLLER_LINGER	(msecs_to_jiffies(10) + 1)
 
+/* poll_always=1: the poller as it was until 2026-10-07, polling from probe to remove whether anyone reads or
+ * not (the host-path experiment, E3; the author: the hosts' natural noise, our own included). Read at least every 100 ms by a sleeping
+ * poller, so it can be switched at run time. */
+static bool poll_always;
+module_param(poll_always, bool, 0644);
+MODULE_PARM_DESC(poll_always, "poll the verdict ring all the time, as before 2026-10-07 (default: only while the read() path is used)");
+
 static bool ssr_poller_wanted(struct mqnic_app_ssr *ssr)
 {
-	return waitqueue_active(&ssr->wq) ||
+	return READ_ONCE(poll_always) || waitqueue_active(&ssr->wq) ||
 	       time_before(jiffies, READ_ONCE(ssr->poll_kick) + POLLER_LINGER);
 }
 
@@ -91,7 +100,8 @@ static int ssr_poller_fn(void *arg)
 		u64 seq = READ_ONCE(ssr->next_seq);
 
 		if (!ssr_poller_wanted(ssr)) {
-			wait_event_interruptible(ssr->poller_wq, ssr_poller_wanted(ssr) || kthread_should_stop());
+			wait_event_interruptible_timeout(ssr->poller_wq, ssr_poller_wanted(ssr) || kthread_should_stop(),
+							 msecs_to_jiffies(100));
 			continue;
 		}
 
@@ -109,7 +119,7 @@ static int ssr_poller_fn(void *arg)
 
 /* ------------------------------------------------- write(): one piece in */
 
-/* write() costs a syscall, a 4 KiB copy and a posted doorbell write - and
+/* write() costs a syscall, a copy of up to 960 B and a posted doorbell write - and
  * nothing else in the common case. Until 2026-10-06 it also READ three
  * registers on every call (PROP_PRODUCER, PROP_CONSUMER, PROP_STATUS): each
  * a non-posted PCIe round trip, together ~2.5 of its 3.2 us, which capped a
@@ -125,16 +135,27 @@ static int ssr_poller_fn(void *arg)
  *   status     read with the consumer, i.e. only when the ring looks full: a
  *              NIC that stopped on an error stops consuming, the ring fills
  *              within 2^prop_depth_log2 writes, and the error surfaces there. */
+/* write(): one piece of 1..SSR_PROPOSAL_PIECE_BYTES, or a BATCH of k whole
+ * pieces (n = k x SSR_PROPOSAL_PIECE_BYTES, k > 1): k ring entries for one
+ * system call, one lock and one doorbell. At 2 us rounds a node commits up to
+ * 4.5 M requests/s, and one write() a request (~0.5 us: the syscall, the lock,
+ * the copy, the uncached doorbell) held a producer thread to ~1.7 M/s
+ * (2026-10-13); the batch pays the fixed part once. A batch takes what fits:
+ * it waits (or EAGAINs) only while the ring has no room at all, then writes
+ * min(k, room) entries and returns their bytes, a short write like a pipe's. */
 static ssize_t ssr_write_locked(struct mqnic_app_ssr *ssr, struct file *file, const char __user *buf, size_t n)
 {
 	u32 depth = 1u << ssr->info.prop_depth_log2;
 	unsigned long deadline;
 	u8 *entry;
-	u32 status;
+	u32 status, want, room, i;
 	int ret;
 
-	if (n < 1 || n > SSR_PROPOSAL_PIECE_BYTES)
+	if (n < 1 || (n > SSR_PROPOSAL_PIECE_BYTES && n % SSR_PROPOSAL_PIECE_BYTES))
 		return -EINVAL;
+	want = n > SSR_PROPOSAL_PIECE_BYTES ? n / SSR_PROPOSAL_PIECE_BYTES : 1;
+	if (want > 1 && ssr->tx_mode == SSR_TX_MODE_REG_READS)
+		return -EINVAL;                 /* the naive path stays one piece a call */
 
 	ret = mutex_lock_interruptible(&ssr->prop_lock);
 	if (ret)
@@ -196,19 +217,34 @@ static ssize_t ssr_write_locked(struct mqnic_app_ssr *ssr, struct file *file, co
 	}
 
 room:
-	entry = (u8 *)ssr->prop_ring + (size_t)(ssr->producer & (depth - 1)) * ssr->info.page_bytes;
-	memset(entry, 0, SSR_PROPOSAL_PAYLOAD_OFF);      /* the header row belongs to the FPGA */
-	if (copy_from_user(entry + SSR_PROPOSAL_PAYLOAD_OFF, buf, n)) {
+	/* The lazy path knows the consumer only as of the last time the ring
+	 * looked full: for a batch, look again before cutting it short. */
+	room = depth - (u32)(ssr->producer - ssr->consumer_seen);
+	if (room < want) {
+		ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+		room = depth - (u32)(ssr->producer - ssr->consumer_seen);
+	}
+	if (want > room)
+		want = room;
+	for (i = 0; i < want; i++) {
+		size_t len = n > SSR_PROPOSAL_PIECE_BYTES ? SSR_PROPOSAL_PIECE_BYTES : n;
+
+		entry = (u8 *)ssr->prop_ring + (size_t)((ssr->producer + i) & (depth - 1)) * ssr->info.page_bytes;
+		memset(entry, 0, SSR_PROPOSAL_PAYLOAD_OFF);      /* the header row belongs to the FPGA */
+		if (copy_from_user(entry + SSR_PROPOSAL_PAYLOAD_OFF, buf + (size_t)i * SSR_PROPOSAL_PIECE_BYTES, len))
+			break;
+		if (len < SSR_PROPOSAL_PIECE_BYTES)
+			memset(entry + SSR_PROPOSAL_PAYLOAD_OFF + len, 0, SSR_PROPOSAL_PIECE_BYTES - len);
+	}
+	if (i == 0) {
 		ret = -EFAULT;
 		goto out;
 	}
-	if (n < SSR_PROPOSAL_PIECE_BYTES)
-		memset(entry + SSR_PROPOSAL_PAYLOAD_OFF + n, 0, SSR_PROPOSAL_PIECE_BYTES - n);
 
-	wmb();                                          /* the entry, then the doorbell */
-	ssr->producer++;
+	wmb();                                          /* the entries, then the doorbell */
+	ssr->producer += i;
 	ssr_writel(ssr, SSR_REG_PROP_PRODUCER, ssr->producer);
-	ret = n;
+	ret = n > SSR_PROPOSAL_PIECE_BYTES ? (ssize_t)i * SSR_PROPOSAL_PIECE_BYTES : (ssize_t)n;
 out:
 	mutex_unlock(&ssr->prop_lock);
 	return ret;
@@ -225,7 +261,7 @@ void ssr_datapath_follow_producer(struct mqnic_app_ssr *ssr)
 
 /* Decode the record at seq into d and size its payload. -ESTALE if a page
  * the record names already holds a LATER round of the same node and fragment:
- * the payload ring (2^host_depth_log2 rounds, 512 us at 8 us rounds) went
+ * the payload ring (2^pay_depth_log2 rounds as CONFIGURE set it: ~2 ms at N = 3 with 48 MiB) went
  * round while the reader was away, and those bytes are gone. -EIO if a page
  * carries anything else, which no lap explains. */
 static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_delivery *d)
@@ -302,9 +338,10 @@ static ssize_t ssr_read_locked(struct mqnic_app_ssr *ssr, struct file *file, cha
 {
 	struct ssr_delivery *d;
 	u64 seq;
-	u32 k, f;
+	u32 k, f, n = 0, max = ssr->rx_batch > 1 ? ssr->rx_batch : 1;
+	size_t done = 0;
 	char __user *p;
-	int ret;
+	ssize_t ret;
 
 	if (cap < sizeof(*d))
 		return -EMSGSIZE;
@@ -317,7 +354,7 @@ again:
 	if (!ssr_record_ready(ssr)) {
 		/* Lapped: the slot already holds a newer record than the one we
 		 * wait for, so ours was overwritten - records age out after
-		 * 2^ver_depth_log2 rounds. Skip to the present rather than wait
+		 * 2^ver_depth_log2 records. Skip to the present rather than wait
 		 * for a seq that will never come back. */
 		u64 have = ssr_record_seq(ssr_record_ptr(ssr, ssr->next_seq));
 
@@ -340,52 +377,72 @@ again:
 		}
 		goto again;     /* landed, or lapped while we slept: the check above decides */
 	}
-	seq = ssr->next_seq;
-
 	d = kmalloc(sizeof(*d), GFP_KERNEL);
 	if (!d) {
 		ret = -ENOMEM;
 		goto out;
 	}
-	ret = ssr_build_delivery(ssr, seq, d);
-	if (ret == -ESTALE) {
-		/* Lapped on the payload ring (a reader stalled ~1.6 ms on -14,
-		 * 2026-10-06): skip to the present like a lapped record above,
-		 * and wait for the next whole round, instead of failing read(). */
-		kfree(d);
-		mutex_lock(&ssr->lock);
-		WRITE_ONCE(ssr->next_seq, ssr_readq_pair(ssr, SSR_REG_SEQ_LO));
-		mutex_unlock(&ssr->lock);
-		goto again;
-	}
-	if (ret)
-		goto out_free;
-	if (cap < sizeof(*d) + d->total_len) {
-		ret = -EMSGSIZE;
-		goto out_free;
-	}
+	/* The first round is waited for; with rx_batch > 1 the rounds already
+	 * decided after it follow in the same call, as many as fit: at 2 us
+	 * rounds a read() a round paid the system call's fixed part (file
+	 * lookup, the life rwsem, usercopy checks: ~30 % of the reader's core)
+	 * 500k times a second (2026-10-13). */
+	for (;;) {
+		size_t size;
 
-	if (copy_to_user(buf, d, sizeof(*d))) {
-		ret = -EFAULT;
-		goto out_free;
-	}
-	p = buf + sizeof(*d);
-	for (k = 0; k < d->node_count; k++) {
-		if (!d->node_len[k])
-			continue;
-		for (f = 0; f < d->frag_count[k]; f++) {
-			const u8 *page = ssr_page_ptr(ssr, d->round_id, k, f);
-			u32 len = get_unaligned_be16(page + 28);
-
-			if (copy_to_user(p, page + SSR_PAGE_PAYLOAD_OFFSET, len)) {
-				ret = -EFAULT;
-				goto out_free;
-			}
-			p += len;
+		seq = ssr->next_seq;
+		ret = ssr_build_delivery(ssr, seq, d);
+		if (ret == -ESTALE) {
+			if (done)
+				break;          /* hand over what we have; the next call skips ahead */
+			/* Lapped on the payload ring (a reader stalled ~1.6 ms on -14,
+			 * 2026-10-06): skip to the present like a lapped record above,
+			 * and wait for the next whole round, instead of failing read(). */
+			mutex_lock(&ssr->lock);
+			WRITE_ONCE(ssr->next_seq, ssr_readq_pair(ssr, SSR_REG_SEQ_LO));
+			mutex_unlock(&ssr->lock);
+			kfree(d);
+			goto again;
 		}
+		if (ret) {
+			if (done)
+				break;
+			goto out_free;
+		}
+		size = SSR_DLV_SIZE(d);
+		if (done + sizeof(*d) + d->total_len > cap) {
+			if (done)
+				break;
+			ret = -EMSGSIZE;
+			goto out_free;
+		}
+
+		p = buf + done;
+		if (copy_to_user(p, d, sizeof(*d))) {
+			ret = -EFAULT;
+			goto out_free;
+		}
+		p += sizeof(*d);
+		for (k = 0; k < d->node_count; k++) {
+			if (!d->node_len[k])
+				continue;
+			for (f = 0; f < d->frag_count[k]; f++) {
+				const u8 *page = ssr_page_ptr(ssr, d->round_id, k, f);
+				u32 len = get_unaligned_be16(page + 28);
+
+				if (copy_to_user(p, page + SSR_PAGE_PAYLOAD_OFFSET, len)) {
+					ret = -EFAULT;
+					goto out_free;
+				}
+				p += len;
+			}
+		}
+		WRITE_ONCE(ssr->next_seq, seq + 1);
+		done += size;
+		if (++n >= max || !ssr_record_ready(ssr))
+			break;
 	}
-	WRITE_ONCE(ssr->next_seq, seq + 1);
-	ret = sizeof(*d) + d->total_len;
+	ret = done;
 out_free:
 	kfree(d);
 out:

@@ -25,7 +25,7 @@ import ssr_packet
 # ----------------------------------------------------------
 
 SSR_RB_TYPE     = 0x53535201
-SSR_RB_VERSION  = 0x00000500
+SSR_RB_VERSION  = 0x00000800
 
 # identity and build geometry
 REG_TYPE        = 0x000
@@ -39,11 +39,12 @@ REG_PAGE_BYTES  = 0x01C
 REG_FAULT       = 0x020   # sticky: an internal contract broke (ssr_csr.v, FAULT BITS)
 REG_BUILD       = 0x024   # settle_ns | eval_settle_cycles<<8 | clk_mhz<<16 | line_rate_gbps<<24
 REG_LIMITS      = 0x028   # staging slots [15:0] | proposal slots<<16 | max frags per round<<24
-REG_LIMITS2     = 0x02C   # max region shift | max payload depth log2<<8
+REG_LIMITS2     = 0x02C   # max region shift | max payload depth log2<<8 | max pipeline depth<<16
 
 # the cluster and the round: written by the control plane before the first
-# activation, only while CORE_CONTROL.enable is 0; final numbers, nothing is
-# derived on the FPGA. Reset to the AU200 build (node 0 of 3, 4000 ns).
+# activation, only while CORE_CONTROL.enable is 0 and CORE_STATUS.running has
+# dropped; final numbers, nothing is derived on the FPGA. Reset to the AU200
+# build (node 0 of 3, 4000 ns).
 REG_CFG_NODE            = 0x040   # [7:0] node id, [15:8] node count
 REG_CFG_QUORUM          = 0x044   # [3:0]
 REG_CFG_SRC_MAC_LO      = 0x048   # bytes 2..5
@@ -51,13 +52,17 @@ REG_CFG_SRC_MAC_HI      = 0x04C   # [15:0] bytes 0..1
 REG_CFG_ROUND_NS        = 0x050
 REG_CFG_ROUNDS_PER_SEC  = 0x054   # 1e9 / round_ns
 REG_CFG_TX_START_NS     = 0x058   # our control frame leaves here
-REG_CFG_CTRL_DEADLINE_NS = 0x05C  # peers' control frames in by; evaluate
+REG_CFG_CTRL_DEADLINE_NS = 0x05C  # peers' control frames in by; R is decided here in R+D
 REG_CFG_PAY_CUTOFF_NS   = 0x060   # no fragment starts at or after
 REG_CFG_PACE_PERIOD     = 0x064   # [15:0] cycles from one fragment's start to the next one's
 REG_CFG_PAY_GAP         = 0x068   # [15:0] cycles control frame -> first fragment
 REG_CFG_FRAGS_PER_ROUND = 0x06C   # [7:0]
 REG_CFG_PROBE           = 0x070   # bit 0: the latency probe into every fragment's payload
 REG_CFG_PAY_GEOMETRY    = 0x074   # [4:0] region shift, [12:8] payload depth log2; core and delivery off
+REG_CFG_PIPE_DEPTH      = 0x078   # [1:0] D, the pipeline depth (docs/pipeline.md); clamped to LIMITS2[23:16]
+REG_CFG_PAY_PRE_END_NS  = 0x07C   # fragments may start in [16, this) before our control frame; 0 = off
+REG_CFG_ROUND_OFFSET_LO = 0x080   # O: round_id = PHC ns / round_ns + O (docs/run_timebase.md 6)
+REG_CFG_ROUND_OFFSET_HI = 0x084
 
 # latency probes (ssr_probe.v), read-only ToDs {sec16 in HI, ns32 in LO}
 REG_TX_CTRL_TOD_LO      = 0x540
@@ -66,7 +71,7 @@ REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO/HI, RX_LADDER_TOD_LO/HI
 
 # consensus (ssr_core)
 REG_CORE_CONTROL      = 0x100   # bit 0 enable; W bit 1 activate, bit 2 reboot (one-shot)
-REG_CORE_STATUS       = 0x104   # bit 0 halted, 1 timing armed, 2 time valid, 3 activation pending, 4 excludes self, 5 running
+REG_CORE_STATUS       = 0x104   # bit 0 halted, 1 timing armed, 2 time valid, 3 activation pending, 4 excludes self, 5 running, 6 watchdog
 REG_CFG_RUN_ID        = 0x108
 REG_CFG_MEMBERSHIP    = 0x10C
 REG_CFG_EFF_ROUND_LO  = 0x110
@@ -82,7 +87,7 @@ REG_HALT_ROUND_HI     = 0x148
 REG_HALT_WITNESS      = 0x14C   # who agreed with us in the failed evaluation
 REG_HALT_MEMBERSHIP   = 0x150
 REG_HALT_SOUND_SET    = 0x154   # [7:0] the set it produced, [15:8] the one it compared under
-REG_HALT_SELF_ACK_LO  = 0x158   # our ack vector at the halt, nodes 0..3 (node k at [8k +: 8])
+REG_HALT_SELF_ACK_LO  = 0x158   # our ack vector at the halt (about HALT_ROUND, HALT_ROUND - D for a time fault), nodes 0..3 (node k at [8k +: 8])
 REG_HALT_SELF_ACK_HI  = 0x15C   # nodes 4..7
 REG_CORE_WATCHDOG     = 0x12C   # [23:0] rounds without a kick before a running node leaves (0 off)
 REG_CORE_KICK         = 0x130   # W: any write restarts the watchdog
@@ -214,8 +219,9 @@ class HaltRecord:
     membership: int
     sound_set: int      # the set the evaluation produced
     sound_set_before: int   # the set it compared under
-    self_ack: tuple[int, ...] = ()   # our ack vector about the halted round: the row the
-                                     # control plane's recovery reads (verify/README.md)
+    self_ack: tuple[int, ...] = ()   # our ack vector about the halted round (round_id - D after
+                                     # a time fault): the row the control plane's recovery reads
+                                     # (verify/README.md)
 
 # ----------------------------------------------------------
 #                   Data structures
@@ -307,8 +313,8 @@ class ProposalRing:
     Host -> NIC. A ring of one-page entries in host memory, read by the NIC.
 
     Proposing is: wait for room (producer - consumer < depth), write the
-    entries at the producer index, ring the doorbell. The NIC reads up to four
-    entries at a time and sends them in ring order.
+    entries at the producer index, ring the doorbell. The NIC reads up to
+    P_PROP_MAX_INFLIGHT (16) entries at a time and sends them in ring order.
     """
     def __init__(self, device: "SSRDevice") -> None:
         self.device = device
@@ -406,8 +412,8 @@ class ProposalRing:
     # An entry has the same shape as the frame it becomes (ssr_packet.vh, "A
     # PROPOSAL ENTRY HAS THE SAME SHAPE AS A FRAME"): slot_len bytes, of which
     # the first OFF_PAYLOAD (64) are left empty for ssr_tx_engine's header and the
-    # rest carry one piece of at most FRAG_BYTES (1984). The host therefore
-    # cuts its byte stream at 1984, not at 2048; the 64 bytes are padding on
+    # rest carry one piece of at most FRAG_BYTES (960). The host therefore
+    # cuts its byte stream at 960, not at 1024; the 64 bytes are padding on
     # purpose, so that a proposal entry, a wire frame and a delivered page are
     # one layout.
     @staticmethod
@@ -493,9 +499,9 @@ class Delivery:
     NIC -> host, speculatively. Two rings in host memory, both allocated here
     and handed to the hardware by base address:
 
-      - the PAYLOAD ring: one region per (round mod D, node), one page per
-        fragment, written as fragments ARRIVE, a round and a control period
-        before anyone knows whether the round commits;
+      - the PAYLOAD ring: one region per (round mod 2**pay_depth_log2, node),
+        one page per fragment, written as fragments ARRIVE, D rounds and a
+        control period before anyone knows whether the round commits;
       - the VERDICT ring: one 64-byte record per decided round, written after
         every page of that round has landed (the hardware's fence), saying
         which regions may be read.
@@ -958,7 +964,8 @@ class SSRDevice:
     async def write_config(self, *, node_id, node_count, round_ns, tx_start_ns,
                            ctrl_deadline_ns, pay_cutoff_ns, pace_period, pay_gap,
                            frags_per_round, region_shift, pay_depth_log2,
-                           quorum=None, src_mac=None, probe=False):
+                           quorum=None, src_mac=None, probe=False, pipe_depth=1, pay_pre_end_ns=0,
+                           round_offset=0):
         """The control plane's job (ssrd): the cluster and the round, as final
         numbers, into the 0x040 block. Only while CORE_CONTROL.enable is 0 and
         the core has left its run (CORE_STATUS.running: ssr_csr refuses otherwise).
@@ -982,6 +989,15 @@ class SSRDevice:
         await wr(REG_CFG_PAY_GAP, pay_gap)
         await wr(REG_CFG_FRAGS_PER_ROUND, frags_per_round)
         await wr(REG_CFG_PROBE, 1 if probe else 0)
+        await wr(REG_CFG_PIPE_DEPTH, pipe_depth)
+        await wr(REG_CFG_PAY_PRE_END_NS, pay_pre_end_ns)
+        assert int(await self._rb.read_dword(REG_CFG_PAY_PRE_END_NS)) == pay_pre_end_ns
+        await wr(REG_CFG_ROUND_OFFSET_LO, round_offset & 0xFFFFFFFF)
+        await wr(REG_CFG_ROUND_OFFSET_HI, round_offset >> 32)
+        assert (int(await self._rb.read_dword(REG_CFG_ROUND_OFFSET_HI)) << 32
+                | int(await self._rb.read_dword(REG_CFG_ROUND_OFFSET_LO))) == round_offset
+        assert int(await self._rb.read_dword(REG_CFG_PIPE_DEPTH)) == pipe_depth, \
+            "CFG_PIPE_DEPTH did not take: a bitstream built without the pipeline (LIMITS2[23:16])?"
         # the payload ring's geometry (docs/rev104.md 2): delivery is still off
         assert (1 << (region_shift - ssr_packet.PAGE_SHIFT)) >= frags_per_round
         await wr(REG_CFG_PAY_GEOMETRY, region_shift | (pay_depth_log2 << 8))

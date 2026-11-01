@@ -308,9 +308,19 @@ else ifeq ($(SIM), verilator)
 endif
 
 # products in build/fpga/tb_mqnic_core_pcie_us (sim_build, results.xml, the waveform), none here
-SIM_BUILD ?= $(abspath ../../../build/fpga/tb_mqnic_core_pcie_us)
+SIM_BUILD ?= $(abspath ../../../build/fpga/tb_mqnic_core_pcie_us)$(if $(filter 1,$(PIPE)),_pipe)
 export COCOTB_RESULTS_FILE ?= $(SIM_BUILD)/results.xml
 export PYTHONDONTWRITEBYTECODE := 1
+
+# THE PIPELINE (docs/pipeline.md): make PIPE=1 compiles the dataplane with
+# `define SSR_PIPELINE (CFG_PIPE_DEPTH up to 3) and runs run_test_ssr_pipeline;
+# every other test runs at D = 1 either way. Its own SIM_BUILD (above): the
+# define is compiled in.
+PIPE ?= 0
+ifeq ($(PIPE),1)
+COMPILE_ARGS += -DSSR_PIPELINE
+export SSR_PIPELINE := 1
+endif
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 

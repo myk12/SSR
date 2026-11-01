@@ -119,7 +119,7 @@ module mqnic_app_block #
     parameter DMA_LEN_WIDTH = 16,
     parameter DMA_TAG_WIDTH = 13,
     parameter RAM_SEL_WIDTH = 1,
-    parameter RAM_ADDR_WIDTH = 19,   // config.tcl: SSR's 512 KiB staging RAM
+    parameter RAM_ADDR_WIDTH = 19,   // config.tcl: room for SSR's staging RAM (256 x 1 KiB since rev106)
     parameter RAM_SEG_COUNT = 2,
     parameter RAM_SEG_DATA_WIDTH = 512*2/RAM_SEG_COUNT,
     parameter RAM_SEG_BE_WIDTH = RAM_SEG_DATA_WIDTH/8,
@@ -852,6 +852,15 @@ axil_reg_if_inst (
 // mqnic_core does not know this parameter, so it lives here; change it here.
 localparam SSR_IF_INDEX = 0;
 
+// THE PIPELINE (docs/pipeline.md): `define SSR_PIPELINE (fpga/Makefile PIPE=1,
+// cocotb COMPILE_ARGS) builds a dataplane whose depth may be set to 1..3; without
+// it D is the constant 1, the round without a pipeline.
+`ifdef SSR_PIPELINE
+localparam SSR_PIPE_MAX_DEPTH = 3;
+`else
+localparam SSR_PIPE_MAX_DEPTH = 1;
+`endif
+
 ssr_dataplane #(
     .APP_ID(APP_ID),
 
@@ -863,6 +872,7 @@ ssr_dataplane #(
     // interface parameters
     .IF_COUNT(IF_COUNT),
     .SSR_IF_INDEX(SSR_IF_INDEX),
+    .P_PIPE_MAX_DEPTH(SSR_PIPE_MAX_DEPTH),
     .PORTS_PER_IF(PORTS_PER_IF),
     .SCHED_PER_IF(SCHED_PER_IF),
     .PORT_COUNT(PORT_COUNT),

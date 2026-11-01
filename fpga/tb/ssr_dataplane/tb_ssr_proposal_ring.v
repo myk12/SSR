@@ -54,10 +54,10 @@ localparam integer SEG_DW      = 512;
 localparam integer SEG_BE      = 64;
 localparam integer RAM_AW      = 17;
 localparam integer SEG_AW      = RAM_AW - 7;
-localparam integer SLOT_BYTES  = 2048;
+localparam integer SLOT_BYTES  = 1024;
 localparam integer SLOT_COUNT  = 8;
 localparam integer SLOT_W      = 3;
-localparam integer BEATS       = 32;         // a 2 KiB slot, 64 B a beat
+localparam integer BEATS       = SLOT_BYTES / 64;   // a 1 KiB slot, 64 B a beat: 16
 localparam integer ROWS        = BEATS / 2;  // two beats to a RAM row
 localparam integer MAX_IF      = 4;
 localparam integer DEPTH_LOG2  = 4;          // 16 entries: the tests wrap it
@@ -263,10 +263,10 @@ end
 // jump (clear_error back to CONSUMER, flush forward to PRODUCER).
 integer fetch_expect = 0;
 always @(posedge clk) if (!rst && rd_valid && rd_ready) begin
-    if (rd_addr != RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 11)) begin
+    if (rd_addr != RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 10)) begin
         errors = errors + 1;
         $display("  FAIL [%0t] read descriptor for %h, expected entry %0d at %h", $time, rd_addr,
-                 fetch_expect, RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 11));
+                 fetch_expect, RING_BASE + (((fetch_expect) % (1 << DEPTH_LOG2)) << 10));
     end
     checks = checks + 1;
     fetch_expect = fetch_expect + 1;
@@ -279,7 +279,7 @@ initial begin : engine
         f = -1;
         for (ei = ET-1; ei >= 0; ei = ei - 1) if (e_busy[ei] && e_left[ei] == 0) f = ei;
         if (!rst && f >= 0) begin
-            pos = (e_addr[f] - RING_BASE) >> 11;
+            pos = (e_addr[f] - RING_BASE) >> 10;
             seq = ring_seq[pos];
             if (seq == force_err_entry) begin
                 force_err_entry = -1;
@@ -501,7 +501,7 @@ initial begin
     banner("P5  flush mid-slot: the slot on the wire finishes, the rest are dropped");
     post(4);                                                      // 67..70
     g = 0;
-    while (!(slots_out == 61 && expect_beat >= 20) && g < 40000) begin @(posedge clk); g = g + 1; end
+    while (!(slots_out == 61 && expect_beat >= BEATS*5/8) && g < 40000) begin @(posedge clk); g = g + 1; end
     check(g < 40000, "entry 67 is half out");
     sink_on = 1'b0;                                               // 67 stays half out until the flush is done
     csr_write(R_CONTROL, 32'h3);                                 // enable | flush

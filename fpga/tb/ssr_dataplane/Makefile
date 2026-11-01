@@ -70,7 +70,8 @@ tb_ssr_tx_engine_SRC = $(RTL_DIR)/ssr_tx_engine.v
 tb_ssr_rx_engine_SRC = $(RTL_DIR)/ssr_rx_engine.v
 
 # ssr_rx_demux: the receive counterpart of ssr_tx_mux.
-tb_ssr_rx_demux_SRC = $(RTL_DIR)/ssr_rx_demux.v
+AXIS_FIFO    = $(CORUNDUM_DIR)/fpga/lib/axis/rtl/axis_fifo.v
+tb_ssr_rx_demux_SRC = $(RTL_DIR)/ssr_rx_demux.v $(AXIS_FIFO)
 
 # The proposal path: ssr_proposal_dma_reader + ssr_proposal_buffer against a
 # host ring and a read engine that completes out of order.
@@ -98,7 +99,7 @@ SSR_DATAPLANE_SRC = $(RTL_DIR)/ssr_dataplane.v \
                     $(RTL_DIR)/ssr_tx_engine.v \
                     $(RTL_DIR)/ssr_rx_engine.v \
                     $(RTL_DIR)/ssr_tx_mux.v \
-                    $(RTL_DIR)/ssr_rx_demux.v \
+                    $(RTL_DIR)/ssr_rx_demux.v $(CORUNDUM_DIR)/fpga/lib/axis/rtl/axis_fifo.v \
                     $(RTL_DIR)/ssr_proposal_dma_reader.v \
                     $(RTL_DIR)/ssr_proposal_buffer.v \
                     $(RTL_DIR)/ssr_payload_stage.v \

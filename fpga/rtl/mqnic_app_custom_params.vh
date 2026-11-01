@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Views
 /*
- * Placeholder custom parameter header for the consensus app.
+ * Placeholder custom parameter header for the SSR app.
  *
  * The app currently does not propagate additional custom parameters through
  * the mqnic hierarchy. This file exists so the directory matches Corundum's

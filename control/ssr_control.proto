@@ -1,33 +1,46 @@
 // SPDX-License-Identifier: BSD-2-Clause-Views
 //
-// The control plane's wire: ssrctl -> ssrd, one service.
+// The control plane's wire: ssrctl -> ssrd, and ssrd's coordinator -> its
+// peers, one service.
 //
-// Everything ssrd is told goes straight into the driver's ioctls
-// (kernel/ssr_uapi.h), and everything it answers with is the driver's
-// ssr_status read back at that moment. There is no state in between: the
-// hardware is the state, and ssrctl looks at it through here.
+// A request goes into the driver's ioctls (kernel/ssr_uapi.h). A reply is the
+// driver's status at that moment, plus what ssrd keeps for the restart
+// decision (on disk, docs/recovery.md): the promise, the kept halt record, the
+// accepted decisions and the log's round mapping.
 
 syntax = "proto3";
 
 package ssr;
 
-// Prepare: the next run. Both fields go into CFG_RUN_ID / CFG_MEMBERSHIP as
-// they are. The round to start at is not here, because it has to be the same
+// Prepare: the next run. ssrd keeps run_id and membership; Start's ACTIVATE
+// puts them into CFG_RUN_ID (the low 32 bits) and CFG_MEMBERSHIP. The round to
+// start at is not here, because it has to be the same
 // number on every node and is only known once every node's clock is running
 // (see StartRequest).
 message RunConfig {
-    uint32 run_id = 1;        // fresh, never reused within a cluster; a node refuses
-                              // one not above every run id it has seen
+    // The ballot (docs/run_timebase.md 5, as built in 10): the proposer's PHC in
+    // us << 4 | who: its node id for a coordinator, 15 for ssrctl - unique,
+    // ordered by time. A node refuses one not above every run id it has seen.
+    // The FPGA gets the low 32 bits (it only tests run ids for equality; they
+    // repeat every 268 s).
+    uint64 run_id = 1;
     uint32 membership = 2;    // bitmap of nodes in the run
     // This node is running in the current run and stays in: keep it running and
     // only stage the config - the core switches at the effective round without
     // stopping (live reconfiguration). Otherwise DISABLE, REBOOT, ENABLE.
     bool live = 3;
+    // A manual prepare across a change of round length: set CFG_ROUND_OFFSET to
+    // round_offset (while the core is stopped), so the round count continues
+    // (+1) instead of jumping (docs/run_timebase.md 6). Never with live.
+    bool set_round_offset = 4;
+    uint64 round_offset = 5;
 }
 
 // Start: join at the first round boundary >= effective_round. Round ids are
-// PTP time / round length on every node, so one number names one instant
-// cluster-wide; no host clock is involved. 0 means the next boundary.
+// PHC time / round length + CFG_ROUND_OFFSET (the same O on every node,
+// docs/run_timebase.md 6), so one number names one instant cluster-wide; no
+// host clock is involved. 0 means the next boundary (unchecked: no quiet rounds
+// before it; neither ssrctl nor a coordinator sends it).
 //
 // It is phase 2 of the restart decision (verify/README.md, "Reconfiguration";
 // docs/recovery.md): it names the run it starts, and a node takes it only
@@ -36,17 +49,21 @@ message RunConfig {
 // and its application applies them once the node commits a round of this run.
 message StartRequest {
     uint64 effective_round = 1;
-    uint32 run_id = 2;
+    uint64 run_id = 2;
     repeated Decision decisions = 3;  // in round order; a CUT is the last
     uint64 through = 4;               // every round <= through is decided (E - 1)
-    // ssrctl's manual start: a new log. Forget the kept halt record and the
-    // decisions, and the "no state" mark (the operator vouches for it).
+    // ssrctl's manual start: a new log (docs/run_timebase.md 7). Forget the old
+    // log's round numbers (last commit, applied_through, the last record), the
+    // kept halt record and the "no state" mark (the operator vouches for it),
+    // and take the configured round length and offset as the log's mapping.
     bool fresh = 5;
 }
 
 message Empty {}
 
-// SSR_IOC_GET_INFO's identity plus SSR_IOC_GET_STATUS, field for field.
+// The node's status: SSR_IOC_GET_INFO's identity, most of SSR_IOC_GET_STATUS,
+// ptp4l's view, and what ssrd keeps from the record stream and for the restart
+// decision.
 message Status {
     uint32 node_id = 1;
     uint32 node_count = 2;
@@ -85,18 +102,19 @@ message Status {
     // From the record stream (the verdict ring, read by ssrd): the last round
     // this node committed and the last halt / leave / join (docs/count_ack.md 12).
     uint64 last_commit_round = 25;
-    uint32 last_commit_run = 26;
+    uint64 last_commit_run = 26;     // the low 32 bits (records carry those)
     uint32 last_event_kind = 27;     // SSR_VERDICT_KIND_*, 0 = none yet
     uint32 last_event_reason = 28;
     uint64 last_event_round = 29;
-    uint32 last_event_run = 30;
+    uint64 last_event_run = 30;      // the low 32 bits
     // The halt record's row and the sets: what the recovery rule reads
     // (verify/README.md). halt_sound_set: [7:0] produced, [15:8] compared under.
     uint64 halt_self_ack = 31;       // node k at [8k +: 8]
     uint32 halt_sound_set = 32;
     // The control plane's own state on this node.
-    uint32 highest_run = 33;         // the largest run id prepared or seen here
-    bool ptp_stable = 34;            // the last few ptp4l samples within ptp_max_offset_ns
+    uint64 highest_run = 33;         // the largest run id prepared or seen here
+    bool ptp_stable = 34;            // three ptp4l samples in a row locked (MASTER, or SLAVE with a
+                                     // grandmaster) and within ptp_max_offset_ns; a time fault resets it
     bool held = 35;                  // stopped on purpose: the coordinator leaves it out
     bool auto_recover = 36;
     // What the recovery rule needs, kept by ssrd (and on disk) so that a
@@ -108,7 +126,7 @@ message Status {
     uint32 kept_halt_used_set = 40;
     // The decisions of the last Start this node took, and whether its
     // application applied them (it does at its first commit of that run).
-    uint32 accepted_run = 41;
+    uint64 accepted_run = 41;
     uint64 accepted_through = 42;
     repeated Decision accepted = 43;
     bool accepted_applied = 44;
@@ -116,7 +134,8 @@ message Status {
     // before is unknown, so the coordinator leaves it out of decisions until
     // it has committed in a run it was started into.
     bool no_state = 45;
-    // The SSR port's carrier (ssr_iface, read once a second). A node whose
+    // The SSR port's carrier (ssr_iface, SIOCGIFFLAGS every ~1 ms and at once
+    // after a halt). A node whose
     // link is down is not brought back: it would join, send into the dead
     // link (the frames wait in the NIC and burst out when the link returns)
     // and halt, and every attempt costs the running nodes a round (F2, 2026-10-08).
@@ -129,6 +148,23 @@ message Status {
     // and the core is not running; a halt or a leave sends nothing after it.
     // For that round the recovery rule does not count this node as informed.
     uint64 uninformed_round = 47;
+    // Its application holds every decision of a round <= this (the through of
+    // the last decisions that became final here: a round of the run carrying
+    // them committed). The coordinator drops decisions at or below the
+    // smallest over all nodes from the next Start (they are in every
+    // application, and no rule reaches back that far); without it the list
+    // grew by one a restart, forever, and slowed every Prepare reply, Start
+    // and state write (E11, 2026-10-18).
+    uint64 applied_through = 48;
+    // This node's PHC when the reply was filled (ssrctl's run ids, docs/run_timebase.md 5).
+    uint64 phc_ns = 49;
+    // CFG_ROUND_OFFSET as configured, and the log's mapping kept in the state
+    // file: the round length and offset the log's round ids were counted with
+    // (log_round_ns 0: no log). A manual prepare across a change of round length
+    // continues the count from them.
+    uint64 round_offset = 50;
+    uint32 log_round_ns = 51;
+    uint64 log_round_offset = 52;
 }
 
 // The coordinator's decision about a round no reachable node committed, after
@@ -136,7 +172,7 @@ message Status {
 // applied by the application from its own pages (or pages fetched from a peer).
 message Decision {
     uint64 round = 1;
-    uint32 run_id = 2;
+    uint64 run_id = 2;
     enum Outcome { ADOPT = 0; CUT = 1; }
     Outcome outcome = 3;             // ADOPT: commit `counts`; CUT: the log ends before `round`
     repeated uint32 counts = 4;      // per node, masked by the set it was compared under
@@ -150,7 +186,8 @@ message FetchRequest {
 message RoundData {
     uint64 round = 1;
     bytes record = 2;                // the 64-byte verdict record
-    repeated bytes pages = 3;        // node k's committed payload, concatenated (empty for us)
+    repeated bytes pages = 3;        // node k's committed payload, concatenated; empty for us, for a node
+                                     // not present, or when the payload ring went round (at most 4096 rounds a reply)
 }
 message Rounds {
     repeated RoundData rounds = 1;   // in order; a round no longer in the rings is missing
@@ -161,12 +198,17 @@ message Flag {
 }
 
 service Node {
-    // Promise run_id (refuse any run id not above), DISABLE, REBOOT, ENABLE
-    // (timing on, CUR_ROUND live) unless live; keep the config. The reply
-    // carries what the recovery rule reads (kept_halt_*, accepted*).
+    // Refuse a run id not above every one seen here. Unless live: DISABLE,
+    // CONFIGURE the round offset if asked, REBOOT, ENABLE (timing on, CUR_ROUND
+    // live). Then read the record stream to its end and promise run_id (on disk
+    // before the reply). The reply carries what the recovery rule reads
+    // (kept_halt_*, accepted*).
     rpc Prepare(RunConfig) returns (Status);
-    // Only for the run promised last: keep the decisions, ACTIVATE at
-    // effective_round; return once the run is in, or the core halted.
+    // Only for the run promised last, and only if the core can take it (not
+    // already in this run, not halted since the Prepare, no other activation
+    // pending, E at least D + 2 rounds ahead). Keep the decisions (on disk),
+    // ACTIVATE the low 32 bits of run_id at effective_round; return once the
+    // run is in, or the core halted.
     rpc Start(StartRequest) returns (Status);
     // DISABLE (the node leaves at the next round boundary).
     rpc Stop(Empty) returns (Status);

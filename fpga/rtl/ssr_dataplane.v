@@ -17,13 +17,13 @@
  *   ssr_core                 PTP rounds, the consensus pipeline, halt
  *   transmit
  *     ssr_proposal_dma_reader  host proposal ring -> DMA reads (doorbell, CONSUMER)
- *     ssr_proposal_buffer      8 slots, commits in ring order, streams beats 1..63
+ *     ssr_proposal_buffer      32 slots, commits in ring order, streams beats 1..15
  *     ssr_tx_engine            control frame, then fragments as they arrive, paced, until the cutoff
  *     ssr_tx_mux               SSR and host frames onto the port
  *   receive
  *     ssr_rx_demux             ethertype 0x88B5 -> SSR, everything else -> host
  *     ssr_rx_engine            the header ladder, the ack rung: trusted peers, payload
- *     ssr_payload_stage        16 slots of received frames on their way to the host
+ *     ssr_payload_stage        256 slots of received frames on their way to the host
  *     ssr_payload_dma_writer   a staged frame -> one DMA write to its host page
  *     ssr_dma_tag_pool         tags for those writes, and the per-round fence
  *     ssr_presence_tracker     how many fragments we hold of each node -> our ack vector
@@ -110,14 +110,15 @@ module ssr_dataplane #
     parameter RAM_PIPELINE = 2,
 
     // One proposal slot is one FRAME is one PAGE: 64 bytes of header (beat 0,
-    // left for ssr_tx_engine) and 1984 of the host's payload from offset 64. Must
+    // left for ssr_tx_engine) and 960 of the host's payload from offset 64. Must
     // equal ssr_packet.vh's SSR_FRAME_BYTES; ssr_tx_engine and ssr_rx_engine check the
     // payload half of it at elaboration.
-    parameter RAM_BUFF_SLOT_BYTES = 2048, // size of a proposal slot in bytes
-    // 32 slots x 2048 B = 64 KiB, inside the 128 KiB RAM address space: the
-    // NIC holds two rounds' fragments at 8 us (16 a round) so the host can
-    // stage the next round while this one drains. ssr_tx_engine sends whatever
-    // the buffer holds, paced, until the cutoff; what is left goes next round.
+    parameter RAM_BUFF_SLOT_BYTES = 1024, // size of a proposal slot in bytes
+    // 32 slots x 1024 B = 32 KiB, inside the 2^19 RAM address space: the
+    // NIC holds two rounds' fragments at 16 a round (rev104's 8 us) so the
+    // host can stage the next round while this one drains. ssr_tx_engine sends
+    // whatever the buffer holds, paced, until the cutoff; what is left goes
+    // next round.
     parameter RAM_BUFF_SLOT_COUNT = 32,
 
     // Ethernet interface configuration (interface)
@@ -141,7 +142,9 @@ module ssr_dataplane #
     // first activation (the FPGA derives nothing: ssrd computes the instants
     // below from the round length, the propagation delay, the guard time, the
     // node count and the BUILD register). They exist so that a bench that
-    // programs nothing runs the AU200 build, node 0 of 3, at 4000 ns.
+    // programs nothing runs the AU200 build, node 0 of 3, at 4000 ns. The
+    // formulas beside them are an early derivation (2 KiB frames, prop 250 ns,
+    // the control frame after a prop dead zone), not ssrd's current one.
     parameter P_NODE_ID = 0,
     parameter P_NODE_COUNT = 3,
     parameter P_QUORUM = (P_NODE_COUNT >> 1) + 1,
@@ -164,12 +167,15 @@ module ssr_dataplane #
     // ---- speculative delivery ----
     // Slots in the receive staging RAM, one frame each: the whole of a
     // round's arrivals from every peer, (N-1) x frags_per_round, while PCIe
-    // drains them. 256 x 2 KiB = 512 KiB, the whole 2^19 RAM address space
-    // (config.tcl RAM_ADDR_WIDTH): (N-1) x 86 = 172 at the 32 us round, N = 3.
+    // drains them. 256 x 1 KiB = 256 KiB of the 2^19 RAM address space
+    // (config.tcl RAM_ADDR_WIDTH): (N-1) x 79 = 158 at the 16 us round, N = 3;
+    // a pipelined round holds D x that (D + 1 with x past the settle,
+    // docs/pipeline.md).
     parameter P_PAY_SLOT_COUNT      = 256,
     // Rounds ssr_presence_tracker holds, and the modulus of the DMA fence. At
-    // least 2 - round R is decided at round R+1's control deadline - and a
-    // power of two; 4 leaves slack for a verdict held back by a slow PCIe.
+    // least D+1 - round R is decided at round R+D's control deadline - and a
+    // power of two; 4 allows D = 3 and leaves slack at smaller D for a verdict
+    // held back by a slow PCIe.
     parameter P_ROUND_DEPTH         = 4,
     // DMA write descriptors in flight at once (the tag pool).
     parameter P_DMA_TAG_COUNT       = 16,
@@ -177,18 +183,25 @@ module ssr_dataplane #
     // docs/rev104.md 2): ssrd sizes a region for the round's fragments and
     // fits as many rounds as the driver's ring holds. These are the largest
     // it may name - 128 pages a region, 4096 rounds - and the reset value
-    // (64 pages, 64 rounds: rev103's fixed layout in 2 KiB pages).
-    parameter P_REGION_SHIFT_MAX    = 18,
+    // (64 pages, 64 rounds).
+    parameter P_REGION_SHIFT_MAX    = 17,
     parameter P_HOST_DEPTH_LOG2_MAX = 12,
-    parameter P_REGION_SHIFT        = 17,
+    parameter P_REGION_SHIFT        = 16,
     parameter P_HOST_DEPTH_LOG2     = 6,
     // log2 of the host verdict ring, in records: 4096 x 64 B = 256 KiB, 32 ms
     // at 8 us, longer than the payload ring at every round length.
     parameter P_VERDICT_DEPTH_LOG2  = 12,
     // Proposal DMA reads outstanding at once. A read measured ~2.5 us doorbell
-    // to data; a 32 us round sends 86 fragments, 2.7 per us, so sixteen in
-    // flight. At most RAM_BUFF_SLOT_COUNT.
-    parameter P_PROP_MAX_INFLIGHT   = 16
+    // to data; a 32 us round sent 86 fragments (rev104, 2 KiB), 2.7 per us,
+    // so sixteen in flight. At most RAM_BUFF_SLOT_COUNT.
+    parameter P_PROP_MAX_INFLIGHT   = 16,
+    // THE PIPELINE (docs/pipeline.md), a build option. The deepest D the
+    // control plane may set in CFG_PIPE_DEPTH: round R's fragments may arrive
+    // until the boundary into R+D and R is decided at R+D's control deadline.
+    // 1 builds the round without a pipeline (D is the constant 1 and the logic
+    // for more folds away); at most 3, the rounds ssr_presence_tracker holds
+    // (P_ROUND_DEPTH) less one.
+    parameter P_PIPE_MAX_DEPTH      = 1
 )
 (
     input  wire                                     clk,
@@ -373,10 +386,11 @@ module ssr_dataplane #
 );
 
 // ---------------------------------------------------------------- the round
-// THE ROUND IS DERIVED IN SOFTWARE. The rate cap (a gap of (N-2) frame times
-// after every fragment, so that a receiver taking from N-1 peers never sees
-// more than line rate), the skew gap after the control frame, the control
-// frame's instant, the control deadline and the payload cutoff are all
+// THE ROUND IS DERIVED IN SOFTWARE. The rate cap (a period of (N-1) frame
+// times from one fragment's start to the next, so that a receiver taking from
+// N-1 peers never sees more than line rate), the skew gap after the control
+// frame, the control frame's instant, the control deadline and the payload
+// cutoff are all
 // numbers ssrd computes from ssr.cfg and this bitstream's BUILD register,
 // and writes into ssr_csr's 0x040 block; the modules below only compare
 // against them. The derivation, and the checks that a round's paced payload
@@ -390,7 +404,7 @@ localparam integer SYS_CLK_MHZ           = P_SYS_CLOCK_FREQ_HZ / 1_000_000;
 // ---------------------------------------------------------------- host layout
 // A node's region in the host payload ring holds one round's fragments, a
 // page each, in a power of two so the address is a shift. Its size is ssrd's
-// (CFG_PAY_GEOMETRY), up to P_REGION_SHIFT_MAX: 256 KiB, 128 pages, which is
+// (CFG_PAY_GEOMETRY), up to P_REGION_SHIFT_MAX: 128 KiB, 128 pages, which is
 // SSR_MAX_FRAGS. ssr_rx_engine refuses a frag_idx at or past the configured
 // count and ssrd refuses a count past the region, so no frame can be
 // addressed outside its region.
@@ -403,7 +417,8 @@ initial begin
         $finish;
     end
     // The staging RAM must hold a whole round's arrivals from every peer while
-    // PCIe is slow: (N-1) peers x fragments per round. Both are ssrd's numbers
+    // PCIe is slow: (N-1) peers x fragments per round x the rounds still
+    // arriving. All are ssrd's numbers
     // now; it checks them against LIMITS (0x028) before writing them.
 end
 
@@ -442,22 +457,22 @@ end
 //                 Tx Modules
 // --------------------------------------------------------------
 
-// The two receive windows: the levels that say a frame arriving now belongs to
-// the round the core is currently counting. They differ because the two frame
+// The two receive windows: the levels that say a frame arriving now is still
+// in time. They differ because the two frame
 // kinds have different deadlines - a control frame must be in before the
 // evaluation instant, a payload frame may arrive at any point in the round -
 // and ssr_rx_engine selects between them with the frame's own KIND field.
 //
 // ssr_rx_engine consumes both COMBINATIONALLY - see the note on the core's
-// filter-state exports; a register here would open exactly the boundary window
-// the guard time exists to close.
+// filter-state exports; a register here would judge a frame against the
+// window of the cycle before.
 wire rx_ctrl_window_from_core;
 // Not a window: "the protocol is running". Payload is admitted on this plus the
 // round_id in the frame header, with no time bound at all.
 wire rx_pay_window_from_core;
 wire round_start_pulse;
 wire round_commit_pulse;
-wire core_ctrl_end_pulse;      // the evaluation instant: round R is decided here, in round R+1
+wire core_ctrl_end_pulse;      // the evaluation instant: round R is decided here, in round R+D
 
 
 // --------------------------------------------------------------
@@ -493,7 +508,7 @@ wire [15:0] rx_pl_frag_idx;
 // the slot; it has no other consumer.
 wire [AXIS_IF_DATA_WIDTH-1:0] rx_pl_hdr_data;
 
-// Our ack vector about the previous round, from ssr_presence_tracker: what our
+// Our ack vector about round cur - D, from ssr_presence_tracker: what our
 // control frame carries, and what a peer's must equal to be trusted.
 wire [63:0] pres_prev_ack;
 
@@ -651,8 +666,8 @@ endgenerate
 //                      SSR CORE LOGIC
 // ==============================================================
 
-// ssr_core (rtl/ssr_core.v): the CSR block, the PTP round generator, the
-// consensus pipeline and the halt record.
+// ssr_core (rtl/ssr_core.v): the PTP round generator, the consensus pipeline
+// and the halt record (its registers are ssr_csr's).
 //
 // PTP: the round number is derived from the ToD, {sec[47:0], ns[31:0],
 // fns[15:0]}, already synchronised to clk by mqnic_ptp. i_ptp_time_valid is
@@ -696,6 +711,8 @@ wire        core_tx_start_pulse;   // the whole transmit interface from the core
 wire [63:0] core_tx_round_id;
 wire [31:0] core_tx_run_id;
 wire        core_tx_pay_open;      // the transmit cutoff, as a level
+wire        core_tx_pay_pre_open;  // fragments before our control frame (rev107)
+wire        core_ack_open;         // round cur - D still counting (control frame mid-round)
 wire        core_rx_accepted;
 wire [31:0] core_rx_run_id;
 wire [7:0]  core_rx_sound_set;
@@ -723,7 +740,9 @@ wire [7:0]  core_event_reason, core_event_set, core_event_witness, core_event_us
 wire [63:0] core_event_round_id, core_event_row;
 wire [31:0] core_event_run_id;
 
-ssr_core core_inst (
+ssr_core #(
+    .P_SETTLE_NS(P_PRESENT_SETTLE_NS)
+) core_inst (
     .clk(clk),
     .rst(rst),
     .i_enable(csr_core_enable),
@@ -742,6 +761,9 @@ ssr_core core_inst (
     .i_cfg_tx_start_ns(cfg_tx_start_ns),
     .i_cfg_ctrl_deadline_ns(cfg_ctrl_deadline_ns),
     .i_cfg_pay_cutoff_ns(cfg_pay_cutoff_ns),
+    .i_cfg_pay_pre_end_ns(cfg_pay_pre_end_ns),
+    .i_cfg_round_offset(cfg_round_offset),
+    .i_cfg_pipe_depth(pipe_depth),
 
     .i_ptp_tod_sec(core_ptp_tod_sec),
     .i_ptp_tod_ns(core_ptp_tod_ns),
@@ -759,10 +781,12 @@ ssr_core core_inst (
     .o_tx_round_id(core_tx_round_id),
     .o_tx_run_id(core_tx_run_id),
     .o_tx_pay_open(core_tx_pay_open),
+    .o_tx_pay_pre_open(core_tx_pay_pre_open),
+    .o_ack_open(core_ack_open),
 
-    // The filter's state, out to ssr_rx_engine. All three change only at a round
-    // boundary and the receive window is a guard time clear of both edges, so
-    // ssr_rx_engine reads them combinationally.
+    // The filter's state, out to ssr_rx_engine. The run id changes only at a
+    // round boundary, the sound set only at the evaluation (ssr_core's note on
+    // these exports); ssr_rx_engine reads them combinationally.
     .o_rx_run_id(core_rx_run_id),
     .o_rx_sound_set(core_rx_sound_set),
 
@@ -842,7 +866,7 @@ wire                                            proposal_buf_rd_ready;
 wire                                            proposal_buf_tx_last;
 wire [DMA_LEN_WIDTH-1:0]                        proposal_buf_tx_len;
 
-// One frame per round: a 64-byte header beat followed by the proposal slot,
+// One frame per proposal slot: a 64-byte header beat followed by the slot,
 // row for row. The length and the end of the payload both come from
 // ssr_proposal_buffer, so this instance carries no slot geometry of its own.
 // The tag on SSR's frames: top bit clear (Corundum's own frames all have it
@@ -888,6 +912,8 @@ ssr_tx_engine #(
     .i_tx_round_id(core_tx_round_id),
     .i_tx_run_id(core_tx_run_id),
     .i_tx_pay_open(core_tx_pay_open),
+    .i_round_open(round_start_pulse),
+    .i_tx_pay_pre_open(core_tx_pay_pre_open),
     .i_tx_ack(pres_prev_ack),
     .i_tx_sound_set(core_rx_sound_set),
 
@@ -1130,13 +1156,14 @@ proposal_buffer_inst (
 // one arbiter, one rejection ladder, one counter per reason.
 //
 // Everything after ssr_rx_engine is speculative delivery (docs/speculative_delivery.md):
-// a payload frame is DMA'd to the host the moment it lands, a round and a
+// a payload frame is DMA'd to the host the moment it lands, up to D rounds and a
 // control period before the round is decided (round R is decided at round
-// R+1's control deadline), and the decision follows as a 64-byte record
+// R+D's control deadline), and the decision follows as a 64-byte record
 // fenced behind the pages.
 
 ssr_rx_engine #(
     .P_MAX_PAYLOAD_BYTES(SSR_FRAG_BYTES_LOCAL),  // == SSR_FRAG_BYTES, checked inside
+    .P_PIPE_MAX_DEPTH(P_PIPE_MAX_DEPTH),
     .P_ETHERTYPE(P_ETHERNET_TYPE),
     .AXIS_DATA_WIDTH(AXIS_IF_DATA_WIDTH),
     .AXIS_KEEP_WIDTH(AXIS_IF_KEEP_WIDTH),
@@ -1150,6 +1177,8 @@ ssr_rx_engine #(
     .i_cfg_node_id(cfg_node_id),
     .i_cfg_node_count(cfg_node_count),
     .i_cfg_frags_per_round(cfg_frags_per_round),   // frag_idx past this would leave the region
+    .i_cfg_pipe_depth(pipe_depth),
+    .i_rx_ack_open(core_ack_open),
     .i_cfg_probe(cfg_probe),
     .i_ptp_tod(probe_tod),
     .i_rel_ns(probe_rel_ns),
@@ -1365,6 +1394,8 @@ ssr_presence_tracker #(
 
     .i_cfg_node_id(cfg_node_id),
     .i_cfg_node_count(cfg_node_count),
+    .i_cfg_pipe_depth(pipe_depth),
+    .i_ack_open(core_ack_open),
 
     // Pure timing, not the protocol-gated boundary: the round a node is
     // activated in has to be open too, and that boundary is the one on which
@@ -1535,7 +1566,8 @@ ssr_rx_demux #(
     .m_axis_dma_tuser(lane_m_rx_tuser),
 
     .o_ssr_frame_count(),              // = RX_FRAMES
-    .o_dma_frame_count(rxdmx_dma_frames)
+    .o_dma_frame_count(rxdmx_dma_frames),
+    .o_host_drop_count()               // not in the register map; the host's own counters show the loss
 );
 
 // ==============================================================
@@ -1548,9 +1580,15 @@ wire        csr_core_enable, csr_core_reboot, csr_activate_pending;
 // the cluster and the round (0x040), to every module that used to be built with them
 wire [7:0]  cfg_node_id, cfg_node_count, cfg_frags_per_round;
 wire        cfg_probe;
+// D. A build without the pipeline sees the constant 1, whatever the register
+// holds, so every 'round - D' below is 'round - 1' and synthesis folds the rest.
+wire [1:0]  cfg_pipe_depth;
+wire [1:0]  pipe_depth = (P_PIPE_MAX_DEPTH <= 1) ? 2'd1 : cfg_pipe_depth;
 wire [3:0]  cfg_quorum;
 wire [47:0] cfg_src_mac;
 wire [31:0] cfg_round_ns, cfg_rounds_per_sec, cfg_tx_start_ns, cfg_ctrl_deadline_ns, cfg_pay_cutoff_ns;
+wire [31:0] cfg_pay_pre_end_ns;
+wire [63:0] cfg_round_offset;
 wire [15:0] cfg_pace_period, cfg_pay_gap;
 wire [4:0]  cfg_region_shift, cfg_pay_depth_log2;
 wire [31:0] csr_cfg_run_id;
@@ -1626,7 +1664,8 @@ ssr_csr #(
     .P_REGION_SHIFT(P_REGION_SHIFT),
     .P_HOST_DEPTH_LOG2(P_HOST_DEPTH_LOG2),
     .P_VERDICT_DEPTH_LOG2(P_VERDICT_DEPTH_LOG2),
-    .P_PAGE_BYTES(RAM_BUFF_SLOT_BYTES)
+    .P_PAGE_BYTES(RAM_BUFF_SLOT_BYTES),
+    .P_PIPE_MAX_DEPTH(P_PIPE_MAX_DEPTH)
 ) csr_inst (
     .clk(clk),
     .rst(rst),
@@ -1654,12 +1693,15 @@ ssr_csr #(
     .o_cfg_tx_start_ns(cfg_tx_start_ns),
     .o_cfg_ctrl_deadline_ns(cfg_ctrl_deadline_ns),
     .o_cfg_pay_cutoff_ns(cfg_pay_cutoff_ns),
+    .o_cfg_pay_pre_end_ns(cfg_pay_pre_end_ns),
+    .o_cfg_round_offset(cfg_round_offset),
     .o_cfg_pace_period(cfg_pace_period),
     .o_cfg_region_shift(cfg_region_shift),
     .o_cfg_pay_depth_log2(cfg_pay_depth_log2),
     .o_cfg_pay_gap(cfg_pay_gap),
     .o_cfg_frags_per_round(cfg_frags_per_round),
     .o_cfg_probe(cfg_probe),
+    .o_cfg_pipe_depth(cfg_pipe_depth),
 
     .o_core_enable(csr_core_enable),
     .o_core_reboot(csr_core_reboot),

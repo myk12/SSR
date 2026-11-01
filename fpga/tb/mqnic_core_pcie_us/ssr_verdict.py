@@ -36,7 +36,7 @@ WHERE THE PAGES ARE
 
         payload_base + ((R mod D_HOST) * N + k) << REGION_SHIFT
 
-    and page f of it is at + (f << 11). Every page carries the frame header it
+    and page f of it is at + (f << 10). Every page carries the frame header it
     arrived with in its first 64 bytes and the payload from offset 64. D_HOST,
     N and REGION_SHIFT come from the GEOMETRY register (ssr_csr, 0x018).
 
@@ -80,8 +80,8 @@ KIND_COMMIT, KIND_HALT, KIND_LEAVE, KIND_JOIN = 0, 1, 2, 3
 LEAVE_STOP, LEAVE_WATCHDOG, LEAVE_EXCLUDED = 1, 2, 3
 RECORD_BYTES = 64
 
-PAGE_BYTES = 2048
-PAGE_SHIFT = 11
+PAGE_BYTES = 1024
+PAGE_SHIFT = 10
 PAGE_PAYLOAD_OFFSET = 64  # the frame header sits on top of every page
 
 # The count table is fixed at eight entries so the record stays one beat

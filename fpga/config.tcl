@@ -140,9 +140,10 @@ dict set params DMA_IMM_WIDTH "32"
 dict set params DMA_LEN_WIDTH "16"
 dict set params DMA_TAG_WIDTH "16"
 dict set params RAM_ADDR_WIDTH [expr int(ceil(log(max([dict get $params TX_RAM_SIZE], [dict get $params RX_RAM_SIZE]))/log(2)))]
-# SSR's receive staging RAM is 128 slots x 4 KiB = 512 KiB in one ram_sel's
-# address space (ssr_dataplane P_PAY_SLOT_COUNT), so the DMA RAM address is
-# 19 bits. The interfaces' RAMs keep their SIZE (TX/RX_RAM_SIZE, 128 KiB);
+# SSR's receive staging RAM is 256 slots x 1 KiB = 256 KiB in one ram_sel's
+# address space (ssr_dataplane P_PAY_SLOT_COUNT; 128 x 4 KiB = 512 KiB until
+# rev106, which set 19 bits; 18 would do now, 19 is kept), so the DMA RAM
+# address is 19 bits. The interfaces' RAMs keep their SIZE (TX/RX_RAM_SIZE, 128 KiB);
 # only the address buses widen.
 dict set params RAM_ADDR_WIDTH "19"
 dict set params RAM_PIPELINE "2"
@@ -264,3 +265,12 @@ dict for {name value} $params {
 
 # set_property generic $param_list [current_fileset]
 set_property generic $param_list [get_filesets sources_1]
+
+# THE PIPELINE, a build option (fpga/Makefile PIPE=1 exports SSR_PIPELINE=1;
+# docs/pipeline.md): the define that mqnic_app_block_ssr_dataplane turns into
+# P_PIPE_MAX_DEPTH = 3. Set on the fileset, so every file of the synthesis sees
+# it - a `define in a source file of its own does not.
+if {[info exists ::env(SSR_PIPELINE)] && $::env(SSR_PIPELINE) == "1"} {
+    set_property verilog_define {SSR_PIPELINE} [get_filesets sources_1]
+    puts "SSR: pipelined build (SSR_PIPELINE)"
+}

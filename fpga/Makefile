@@ -203,6 +203,19 @@ IP_TCL_FILES += $(CORUNDUM_BOARD)/ip/ddr4_0.tcl
 # Configuration
 CONFIG_TCL_FILES = $(LOCAL_CONFIG_TCL)
 
+# THE PIPELINE, a build option (docs/pipeline.md): make fpga PIPE=1 BUILD=build_pipe
+# builds a dataplane whose CFG_PIPE_DEPTH may be 1..3; the default builds the
+# round without a pipeline. Use a build directory of its own for each: the define
+# goes into the project when it is created.
+# The define reaches the RTL as the fileset's verilog_define (config.tcl reads
+# SSR_PIPELINE from the environment): Corundum's DEFS go into a defines.v that
+# Vivado compiles as a file of its own, and its `define never reached the app
+# block (rev106pa, 2026-10-12: P_PIPE_MAX_DEPTH bound to 1 in a PIPE=1 build).
+PIPE ?= 0
+ifeq ($(PIPE),1)
+export SSR_PIPELINE := 1
+endif
+
 include $(CORUNDUM_BOARD)/common/vivado.mk
 
 program: $(FPGA_TOP).bit

@@ -3,33 +3,44 @@
  * ssrctl - every ssrd from one shell.
  *
  * It keeps no state machine of its own. Each command is fanned out to all
- * nodes in parallel and every reply is the hardware's status at that moment;
- * that printout IS the cluster's state, and a command is always allowed - the
+ * nodes in parallel and every reply is the node's status at that moment (its
+ * hardware's, plus what its ssrd keeps for recovery); that printout IS the
+ * cluster's state, and a command is always allowed - the
  * node's driver refuses what the core cannot do.
  *
  *   status                          GetStatus everywhere, and the hop latencies
  *                                   (below)
- *   prepare [run_id] [membership]   Prepare: a fresh run id (default: the next
- *                                   one, seeded from the clock so a restart
- *                                   never reuses one) and a membership bitmap
- *                                   (default: every configured node)
- *   start [rounds_ahead]            check the clocks (below), read CUR_ROUND
- *                                   from the first node that answers, add the
- *                                   margin ([cluster] rounds_ahead, 2500 =
- *                                   10 ms at 4 us), Start every node at that
- *                                   round. Round ids are PTP time / round
- *                                   length on every node, so one number is
- *                                   the same instant everywhere; the hosts'
- *                                   own clocks never enter into it. Start
- *                                   names the run this session prepared last,
- *                                   else the highest run the nodes report
- *                                   (ssrd takes only the run it promised), and
- *                                   is a new log: no decisions, and the nodes
- *                                   forget their kept halt records.
+ *   prepare [run_id] [membership]   Prepare: a run id (default: the nodes' PHC
+ *                                   in us << 4 | 15, docs/run_timebase.md 10,
+ *                                   or the next id above every node's highest
+ *                                   run) and a membership bitmap (default:
+ *                                   every configured node). Across a change of
+ *                                   round length it also sends the round
+ *                                   offset that continues the log's count
+ *                                   (docs/run_timebase.md 6)
+ *   start [rounds_ahead] [continue] check the clocks (below), read CUR_ROUND
+ *                                   from the first node whose timing is armed,
+ *                                   add the margin ([cluster] rounds_ahead,
+ *                                   e.g. 2000 = 8 ms at 4 us), Start every
+ *                                   node at that round. Round ids are PHC time
+ *                                   / round length + O on every node, so one
+ *                                   number is the same instant everywhere; the
+ *                                   hosts' own clocks never enter into it.
+ *                                   Start names the run this session prepared
+ *                                   last, else the highest run the nodes
+ *                                   report (ssrd takes only the run it
+ *                                   promised). Without `continue` it is a new
+ *                                   log (docs/run_timebase.md 7): no decisions;
+ *                                   the nodes forget their kept halt records
+ *                                   and the old log's round numbers.
+ *                                   `continue` keeps the log.
  *   stop                            automatic recovery off everywhere, then Stop
  *                                   everywhere (each node leaves at a round boundary)
  *   auto on|off                     the coordinators' automatic rejoin / restart
- *                                   (docs/recovery.md); on after a start
+ *                                   (docs/recovery.md); on by default from the
+ *                                   first start after ssrd starts; stop turns it
+ *                                   off, and only `auto on` (or a new ssrd)
+ *                                   turns it back on
  *   leave N                         Hold node N (keep it out) and Stop it: a clean
  *                                   leave, the others go on without it
  *   rejoin N                        release node N; the coordinator brings it back
@@ -43,21 +54,21 @@
  *   tx      = k.tx_mac  - k.tx_ctrl           Corundum's transmit pipeline on k
  *   fabric  = n.rx_mac[k] - k.tx_mac          the wire and the switch
  *   rx      = n.rx_ladder[k] - n.rx_mac[k]    Corundum's receive pipeline on n
- * The four readings were not taken in the same round (three RPCs, some
- * rounds apart), but every control frame leaves at the same offset into its
+ * The readings were not taken in the same round (one GetStatus per node,
+ * some rounds apart), but every control frame leaves at the same offset into its
  * round, so the differences are taken modulo the round length: right as long
  * as a hop is shorter than a round, which it has to be for the protocol to
  * work at all.
  *
  * THE CLOCK GATE. A run only works if every node's PHC agrees to within the
- * core's guard time (GUARD_TIME_NS, 50 ns): that is the skew the round
+ * round's guard ([cluster] guard_ns, 50 ns): that is the skew the round
  * structure was designed for, and the FPGA cannot tell for itself (its
  * TIME_VALID is tied high). So start refuses unless every node's ptp4l
  * answers, they all name the same grandmaster, and every |master_offset| is
  * within [cluster] ptp_max_offset_ns (50; 0 turns the gate off, for a
  * single-node test). A step after the start is the core's own time_fault.
  *
- *   ssrctl [--cfg ssr.cfg]
+ *   ssrctl [--cfg ssr.cfg]     (the configs live in bench/cfg/; ssrtb passes one)
  *
  * The nodes are the [nodeN] sections of the file, reached at their ctl
  * addresses.
@@ -139,10 +150,10 @@ void print(const std::vector<Node> &nodes, const std::vector<Reply> &replies)
                    (unsigned long long)s.halt_round(), s.halt_witness(), (unsigned long long)s.halt_self_ack(),
                    (s.halt_sound_set() >> 8) & 0xff);
         static const char *kind[] = { "-", "HALT", "LEAVE", "JOIN" };
-        printf("    last commit %llu (run 0x%x); last event %s reason %u round %llu run 0x%x;%s%s%s%s\n",
-               (unsigned long long)s.last_commit_round(), s.last_commit_run(),
+        printf("    last commit %llu (run ..%08llx); last event %s reason %u round %llu run ..%08llx;%s%s%s%s\n",
+               (unsigned long long)s.last_commit_round(), (unsigned long long)s.last_commit_run(),
                s.last_event_kind() < 4 ? kind[s.last_event_kind()] : "?", s.last_event_reason(),
-               (unsigned long long)s.last_event_round(), s.last_event_run(),
+               (unsigned long long)s.last_event_round(), (unsigned long long)s.last_event_run(),
                (s.core_status() & SSR_CORE_STATUS_RUNNING) ? " running" : "",
                (s.core_status() & SSR_CORE_STATUS_WATCHDOG) ? " watchdog-fenced" : "",
                s.held() ? " held" : "", s.auto_recover() ? " auto" : "");
@@ -156,10 +167,13 @@ void print(const std::vector<Node> &nodes, const std::vector<Reply> &replies)
                 printf(" halt record round %llu row %016llx under 0x%02x;", (unsigned long long)s.kept_halt_round(),
                        (unsigned long long)s.kept_halt_row(), s.kept_halt_used_set());
             if (s.accepted_run())
-                printf(" %d decisions of run 0x%x through %llu%s;", s.accepted_size(), s.accepted_run(),
+                printf(" %d decisions of run 0x%llx through %llu%s;", s.accepted_size(), (unsigned long long)s.accepted_run(),
                        (unsigned long long)s.accepted_through(), s.accepted_applied() ? "" : " (not final yet)");
             printf("%s\n", s.no_state() ? " NO STATE FILE (sits out decisions)" : "");
         }
+        if (s.round_offset() || (s.log_round_ns() && s.log_round_ns() != s.round_ns()))
+            printf("    round offset %llu; the log: %u ns rounds, offset %llu\n", (unsigned long long)s.round_offset(),
+                   s.log_round_ns(), (unsigned long long)s.log_round_offset());
         if (s.ptp_ok())
             printf("    ptp: offset %lld ns, gm %s%s\n", (long long)s.ptp_offset_ns(), s.ptp_gm().c_str(),
                    s.ptp_gm_present() ? "" : " (self)");
@@ -265,13 +279,11 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* Run ids must never repeat within a cluster; the clock is the cheapest
-     * source of a fresh one across ssrctl restarts. */
-    uint32_t next_run_id = (uint32_t)time(nullptr);
-    uint32_t prepared_run = 0;     /* Start names it */
+    /* The run the last prepare named: start names it (else the nodes' highest). */
+    uint64_t prepared_run = 0;
     const std::chrono::milliseconds rpc_timeout(5000);
 
-    printf("ssrctl: %zu nodes; commands: status, prepare [run_id] [membership], start [rounds_ahead], stop, quit\n",
+    printf("ssrctl: %zu nodes; commands: status, prepare [run_id] [membership], start [rounds_ahead] [continue], stop, quit\n",
            nodes.size());
     std::string line;
     while (std::cout << "ssr> " && std::getline(std::cin, line)) {
@@ -293,16 +305,85 @@ int main(int argc, char **argv)
             std::string a, b;
             in >> a >> b;
             ssr::RunConfig cfg;
-            cfg.set_run_id(a.empty() ? next_run_id++ : (uint32_t)strtoul(a.c_str(), nullptr, 0));
+            const auto st = fan_out(nodes, rpc_timeout, [](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
+                return s.GetStatus(&c, ssr::Empty(), o);
+            });
+            /* The ballot (docs/run_timebase.md 5): the nodes' PHC in us, the
+             * operator's id (15) in the low 4 bits; above every run a node has
+             * seen, or the next id above that. (A counter seeded from the wall
+             * clock in seconds used to run ahead of it: 8000 past it after a halt
+             * storm on 2026-10-12.) */
+            uint64_t phc = 0, top = 0;
+            for (const Reply &r : st)
+                if (r.rpc.ok()) {
+                    phc = std::max<uint64_t>(phc, r.st.phc_ns());
+                    top = std::max<uint64_t>(top, r.st.highest_run());
+                }
+            uint64_t run = (phc / 1000) << RUN_NODE_BITS | RUN_OPERATOR;
+            if (run <= top)
+                run = ((top >> RUN_NODE_BITS) + 1) << RUN_NODE_BITS | RUN_OPERATOR;
+            if (!a.empty())
+                run = strtoull(a.c_str(), nullptr, 0);
+            cfg.set_run_id(run);
             cfg.set_membership(b.empty() ? everyone : (uint32_t)strtoul(b.c_str(), nullptr, 0));
+            /* Across a change of round length the count continues (docs/run_timebase.md
+             * 6): the offset that puts the new round length's first round past the
+             * last round of every node's log. Nodes whose log has this round length
+             * keep their offset unless another node's log needs more. */
+            bool change = false, mixed = false, have = false;
+            uint64_t off = 0;
+            uint32_t rns = 0;
+            for (const Reply &r : st) {
+                if (!r.rpc.ok())
+                    continue;
+                if (rns && r.st.round_ns() != rns)
+                    mixed = true;
+                rns = r.st.round_ns();
+                if (!r.st.log_round_ns())
+                    continue;
+                uint64_t want = r.st.log_round_offset();
+                if (r.st.log_round_ns() != r.st.round_ns()) {
+                    change = true;
+                    const uint64_t t = r.st.phc_ns();
+                    want = t / r.st.log_round_ns() + r.st.log_round_offset() + 1 - t / r.st.round_ns();
+                }
+                /* O is modulo 2^64 (the core adds it so): going to a shorter round it
+                 * is "negative", so the largest is taken by the signed difference */
+                if (!have || (int64_t)(want - off) > 0)
+                    off = want;
+                have = true;
+            }
+            if (mixed) {
+                printf("the nodes run different round lengths (one ssr.cfg for all): not preparing\n");
+                continue;
+            }
+            /* Also without a change of length when the nodes' offsets differ: a node
+             * with no log at this length (a newcomer: -14 joining the five whose log
+             * already ran 8000-ns rounds, 2026-10-23) keeps O = 0, its round ids are
+             * on another count and the Start's E lies years ahead of it. */
+            bool differ = false;
+            for (const Reply &r : st)
+                if (r.rpc.ok() && r.st.round_offset() != off)
+                    differ = true;
+            if (change || (have && differ)) {
+                cfg.set_set_round_offset(true);
+                cfg.set_round_offset(off);
+            }
             prepared_run = cfg.run_id();
-            printf("prepare: run 0x%x membership 0x%02x\n", cfg.run_id(), cfg.membership());
+            printf("prepare: run 0x%llx membership 0x%02x%s\n", (unsigned long long)cfg.run_id(), cfg.membership(),
+                   cfg.set_round_offset() ? (", round offset " + std::to_string(off) + (change ? " (the round length changed)" : " (the nodes disagreed)")).c_str() : "");
             print(nodes, fan_out(nodes, rpc_timeout, [&cfg](ssr::Node::Stub &s, grpc::ClientContext &c, ssr::Status *o) {
                 return s.Prepare(&c, cfg, o);
             }));
         } else if (cmd == "start") {
-            std::string a;
-            in >> a;
+            /* start [rounds_ahead] [continue]: continue keeps the log (a restart,
+             * e.g. across a change of round length); otherwise a new log */
+            std::string a, w;
+            bool cont = false;
+            while (in >> w) {
+                if (w == "continue") cont = true;
+                else a = w;
+            }
             const uint64_t ahead = a.empty() ? default_ahead : strtoull(a.c_str(), nullptr, 0);
 
             /* The effective round has to be one number for the whole cluster,
@@ -327,15 +408,15 @@ int main(int argc, char **argv)
             }
             /* the run prepared here, or (a fresh ssrctl, as ssrtb runs it)
              * the one the nodes promised last */
-            uint32_t run = 0;
+            uint64_t run = 0;
             for (const Reply &r : now)
-                if (r.rpc.ok()) run = std::max(run, r.st.highest_run());
+                if (r.rpc.ok()) run = std::max<uint64_t>(run, r.st.highest_run());
             if (prepared_run) run = prepared_run;
             ssr::StartRequest req;
             req.set_effective_round(ref->st.cur_round() + ahead);
             req.set_run_id(run);
             req.set_through(req.effective_round() - 1);
-            req.set_fresh(true);
+            req.set_fresh(!cont);
             printf("start: round %llu (node %u is at %llu, +%llu)\n", (unsigned long long)req.effective_round(),
                    ref->id, (unsigned long long)ref->st.cur_round(), (unsigned long long)ahead);
             /* ssrd waits until that round arrives, so the RPC may too. */

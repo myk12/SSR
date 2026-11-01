@@ -1,6 +1,6 @@
 """SSR wire format - Python mirror of rtl/ssr_packet.vh.
 
-A FRAME IS A PAGE: 64 bytes of header and up to 1984 of payload, 2048 in all,
+A FRAME IS A PAGE: 64 bytes of header and up to 960 of payload, 1024 in all,
 so that a fragment lands in exactly one host page with its header on top.
 
     offset  size  field
@@ -19,7 +19,7 @@ so that a fragment lands in exactly one host page with its header on top.
         16     4  run_id       fences configurations; a mismatch is dropped
         20     8  round_id     the round this frame belongs to
         28     2  length       THIS frame's payload bytes. Zero on a control
-                               frame, 1..1984 on a fragment.
+                               frame, 1..960 on a fragment.
         30     1  kind         1 = CTRL (one per node per round, first),
                                2 = PAYLOAD (a fragment)
         31     1  flags        reserved, no bits defined
@@ -32,7 +32,7 @@ so that a fragment lands in exactly one host page with its header on top.
     ---------------- reserved ----------------
         44    20  zero. Padding that pushes the payload to a beat boundary.
     ---------------- payload ----------------
-        64     N  up to FRAG_BYTES (1984)
+        64     N  up to FRAG_BYTES (960)
 
 Multi-byte fields are network byte order.
 
@@ -89,9 +89,9 @@ HEADER_USED_BYTES = ETH_HEADER_BYTES + CONSENSUS_HEADER_BYTES   # 44 carry field
 HEADER_BEAT_BYTES = 64
 HEADER_BYTES = HEADER_BEAT_BYTES
 
-FRAME_BYTES = 2048                      # one page
-PAGE_SHIFT = 11
-FRAG_BYTES = FRAME_BYTES - OFF_PAYLOAD  # 1984 of payload
+FRAME_BYTES = 1024                      # one page
+PAGE_SHIFT = 10
+FRAG_BYTES = FRAME_BYTES - OFF_PAYLOAD  # 960 of payload
 MAX_FRAGS = 128                         # the format's ceiling; the cluster's
                                         # frags_per_round is the real bound
 

@@ -14,6 +14,11 @@
  * D4 is the defect this module was rewritten to fix: unknown traffic used to be
  * dropped at the app boundary with tready held high, so a plain ping to this
  * interface vanished with no back pressure and no counter moving anywhere.
+ *
+ * D7 and D8 are the 2026-10-16 change (THE HOST NEVER HOLDS SSR UP in the RTL):
+ * a stalled host side must never stall the source, SSR's frames keep flowing,
+ * and the host loses whole frames only - those that do not fit its FIFO
+ * (HOST_FIFO here: 8 KiB = 128 beats, so the bench stays short; 16 KiB built).
  */
 
 module tb_ssr_rx_demux;
@@ -28,6 +33,7 @@ localparam [15:0]  SSR_ET  = 16'h88B5;
 localparam integer CLK_P = 4;
 // How long a beat may wait for tready before the bench calls it a stall.
 localparam integer STALL_MAX = 64;
+localparam integer HOST_FIFO = 8192;
 
 reg clk = 1'b0, rst = 1'b1;
 always #(CLK_P/2) clk = ~clk;
@@ -53,13 +59,14 @@ wire             dma_tvalid; reg           dma_tready = 1'b1;
 wire             dma_tlast;
 wire [IDW-1:0]   dma_tid;    wire [DESTW-1:0] dma_tdest; wire [UW-1:0] dma_tuser;
 
-wire [31:0] n_ssr, n_dma;
+wire [31:0] n_ssr, n_dma, n_drop;
 
 ssr_rx_demux #(
     .AXIS_IF_DATA_WIDTH(DW), .AXIS_IF_KEEP_WIDTH(KW),
     .AXIS_IF_RX_USER_WIDTH(UW), .AXIS_IF_RX_ID_WIDTH(IDW),
     .AXIS_IF_RX_DEST_WIDTH(DESTW),
-    .P_ETHERTYPE_OFFSET_BYTES(ETH_OFF), .P_SSR_ETHERTYPE(SSR_ET)
+    .P_ETHERTYPE_OFFSET_BYTES(ETH_OFF), .P_SSR_ETHERTYPE(SSR_ET),
+    .P_HOST_FIFO_BYTES(HOST_FIFO)
 ) dut (
     .clk(clk), .rst(rst),
     .s_axis_rx_tdata(s_tdata), .s_axis_rx_tkeep(s_tkeep),
@@ -77,7 +84,7 @@ ssr_rx_demux #(
     .m_axis_dma_tlast(dma_tlast), .m_axis_dma_tid(dma_tid),
     .m_axis_dma_tdest(dma_tdest), .m_axis_dma_tuser(dma_tuser),
 
-    .o_ssr_frame_count(n_ssr), .o_dma_frame_count(n_dma)
+    .o_ssr_frame_count(n_ssr), .o_dma_frame_count(n_dma), .o_host_drop_count(n_drop)
 );
 
 // ---------------------------------------------------------------- bookkeeping
@@ -99,14 +106,17 @@ endtask
 // Count beats on each side, and - the property that matters most - catch any
 // beat that appears on BOTH. A demux that drove both valids would deliver every
 // frame twice and no single-sided count would notice.
-integer ssr_beats = 0, dma_beats = 0, both_beats = 0, lost_beats = 0;
+integer ssr_beats = 0, dma_beats = 0, both_beats = 0, lost_beats = 0, dma_frames = 0;
 always @(posedge clk) if (!rst) begin
     if (ssr_tvalid && ssr_tready) ssr_beats = ssr_beats + 1;
     if (dma_tvalid && dma_tready) dma_beats = dma_beats + 1;
-    if (ssr_tvalid && dma_tvalid) both_beats = both_beats + 1;
-    // A beat accepted upstream that reached neither consumer is a silent drop -
-    // exactly the failure the old module had.
-    if (s_tvalid && s_tready && !ssr_tvalid && !dma_tvalid)
+    if (dma_tvalid && dma_tready && dma_tlast) dma_frames = dma_frames + 1;
+    // Both sides offered the same beat (the host side at its FIFO's input).
+    if (ssr_tvalid && dut.host_tvalid) both_beats = both_beats + 1;
+    // A beat accepted upstream that reached neither side is a silent drop -
+    // exactly the failure the old module had. (The host FIFO's deliberate drops
+    // happen behind its input and are counted by o_host_drop_count.)
+    if (s_tvalid && s_tready && !ssr_tvalid && !dut.host_tvalid)
         lost_beats = lost_beats + 1;
 end
 
@@ -185,7 +195,7 @@ initial begin : main
     // and the mirror image: a host frame whose payload looks like SSR
     b0 = ssr_beats; b1 = dma_beats;
     send_frame(16'h0800, SSR_ET, 65);
-    settle(4);
+    settle(80);
     check(dma_beats == b1 + 65, "a host frame lost beats to the SSR side");
     check(ssr_beats == b0,      "a payload beat that looked like SSR was misrouted");
 
@@ -202,7 +212,7 @@ initial begin : main
     send_frame(16'h0800, 16'h0000, 3);      // IPv4
     send_frame(16'h86DD, 16'h0000, 2);      // IPv6
     send_frame(16'h88CC, 16'h0000, 1);      // LLDP
-    settle(4);
+    settle(20);
     check(dma_beats == b1 + 7, "unknown traffic did not reach the host");
     check(lost_beats == 0,     "a beat was accepted upstream and delivered nowhere");
     check(n_dma == 32'd5,      "host frames were not counted (1 from D2 + 4 here)");
@@ -223,7 +233,7 @@ initial begin : main
     b1 = dma_beats;
     ssr_tready = 1'b0;
     send_frame(16'h0800, 16'h0000, 3);
-    settle(4);
+    settle(20);
     check(dma_beats == b1 + 3, "a host frame was blocked by ssr_rx_engine's back pressure");
     ssr_tready = 1'b1;
 
@@ -238,6 +248,43 @@ initial begin : main
     settle(6);
     check(ssr_beats == b0 + 4, "beats were lost while the SSR consumer was stalled");
     check(lost_beats == 0,     "a beat vanished under back pressure");
+
+    // ------------------------------------------------------------------ D7
+    banner("D7  a stalled host never stalls the source; SSR flows; the host loses whole frames only");
+    // Ten 32-beat host frames (2 KiB each) into an 8 KiB FIFO with the host held off,
+    // an SSR frame between every two: send_frame fails if s_tready ever drops.
+    // Four host frames fit, six are dropped; once released the host gets exactly
+    // the four, whole.
+    b0 = ssr_beats; b1 = dma_frames;
+    dma_tready = 1'b0;
+    begin : d7
+        integer k, d0, f0;
+        d0 = n_drop; f0 = n_dma;
+        for (k = 0; k < 10; k = k + 1) begin
+            send_frame(16'h0800, 16'h0000, 32);
+            send_frame(SSR_ET, 16'h0000, 4);
+        end
+        settle(4);
+        check(ssr_beats == b0 + 40,  "SSR frames were held up behind a stalled host");
+        check(n_drop - d0 == 6,      "the host FIFO did not drop exactly the six frames that do not fit");
+        check(n_dma - f0 == 10,      "host frames taken were not counted (dropped ones included)");
+        @(negedge clk); dma_tready = 1'b1;
+        settle(200);
+        check(dma_frames == b1 + 4,  "the host did not get exactly the four frames that fit");
+        check(lost_beats == 0,       "a beat vanished outside the host FIFO's frame drops");
+    end
+
+    // ------------------------------------------------------------------ D8
+    banner("D8  a host frame larger than the FIFO is dropped whole, without back pressure");
+    begin : d8
+        integer d0;
+        d0 = n_drop; b1 = dma_frames;
+        send_frame(16'h0800, 16'h0000, HOST_FIFO / KW + 2);
+        send_frame(16'h0800, 16'h0000, 2);
+        settle(40);
+        check(n_drop - d0 == 1,      "the oversize host frame was not dropped");
+        check(dma_frames == b1 + 1,  "the host frame after it was not delivered");
+    end
 
     // ------------------------------------------------------------------ report
     $display("");

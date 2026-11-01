@@ -26,25 +26,25 @@
  *   the DMA turnaround, and nothing else.
  *
  * A SLOT IS A FRAME IS A PAGE
- *   A frame is exactly 4096 bytes: 64 of header and up to 4032 of payload. A
+ *   A frame is exactly 1024 bytes: 64 of header and up to 960 of payload. A
  *   slot here is exactly one frame, and a frame lands in host memory as exactly
  *   one page, header on top. So a slot holds, beat by beat (a beat is 64 bytes)
  *
  *       beat 0        the 64-byte frame header, as it was on the wire
- *       beat 1..63    the payload, beat for beat
+ *       beat 1..15    the payload, beat for beat
  *
  * HOW A BEAT SITS IN THE RAM
  *   Corundum's DMA RAM is RAM_SEG_COUNT segments side by side; one RAM row is
  *   one address in every segment. On the AU200 (PCIe Gen3 x16, 512-bit TLPs) a
  *   segment is 512 bits, so a row is 1024 bits: TWO beats. Byte address a is
  *   in segment (a / 64) % 2, at segment address a / 128 - so beat b of a slot
- *   is segment b % 2, row slot*32 + b/2. This module writes one beat a cycle,
+ *   is segment b % 2, row slot*SLOT_ROWS + b/2 (8 rows a 1 KiB slot). This module writes one beat a cycle,
  *   into one segment; the DMA engine reads the slot back a whole row (two
  *   beats) a cycle. Nothing converts widths: a beat is simply one segment.
  *
  *   and ONE descriptor moves the whole slot to the page. There is no header
  *   page in the host layout, no second descriptor for fragment 0, and no waste
- *   in the slot: 64 KiB of staging RAM is sixteen frames.
+ *   in the slot: 256 KiB of staging RAM is 256 frames (ssr_dataplane's build).
  *
  *   The header is staged rather than discarded because it IS what the host
  *   wants at the top of every page: node_id, run_id, round_id, frag_idx,
@@ -101,10 +101,10 @@
  *   It never back-pressures. o_pl_ready is tied high, for the same reason
  *   commit_assembler ties it high: holding the wire side off cannot help, because
  *   the bytes are already on the wire and the MAC will not wait. When there is
- *   no free slot the frame is DISCARDED and o_full_count counts it. The node
- *   whose frame was dropped simply does not get its present_set bit for that
- *   round, which is the same outcome as if the frame had been truncated in
- *   flight - and the host is told, through commit_set[k] & ~present_set[k].
+ *   no free slot the frame is DISCARDED and o_full_count counts it. It is not
+ *   counted either (o_staged stays low), so our ack for its node stops at the
+ *   fragment before it, which is the same outcome as if the frame had been lost
+ *   in flight (docs/count_ack.md section 3).
  *
  *   That is a deliberate degradation path, not an oversight: PCIe falling behind
  *   the wire costs a node its round, never the protocol its safety.
@@ -138,13 +138,13 @@
  *
  *   A frame here is ONE FRAGMENT of one node's payload for one round, not the
  *   whole thing. Reassembly is the host's memory map doing the work: every
- *   fragment is written at its own frag_off inside the node's region, so the
+ *   fragment is written at its own page (frag_idx) inside the node's region, so the
  *   bytes land contiguous without anyone copying them. ssr_presence_tracker is what
  *   decides a node is complete; this module never looks across frames.
  *
  * RELATIONSHIP TO commit_buffer
  *   This is commit_buffer's ring with three changes: slots carry metadata
- *   (round, node, length, frag_off) so the DMA writer can compute a host
+ *   (round, node, length, frag_idx) so the DMA writer can compute a host
  *   address; a slot is pushed on i_pl_commit rather than on a beat count,
  *   because frames are not all the same length; and the dead dma_ram_rd_cmd_sel
  *   input is gone.
@@ -167,15 +167,15 @@ module ssr_payload_stage #
     parameter integer RAM_PIPELINE       = 2,
 
     // Bytes per staged frame: one frame, one page, no waste. Sized by the MTU,
-    // never by the round's payload - a 250 KiB round and a 4 KiB one stage
-    // identically.
+    // never by the round's payload (a 250 KiB round and a 4 KiB one stage alike).
+    // ssr_dataplane passes RAM_BUFF_SLOT_BYTES, 1024 since rev106; 4096 = old page.
     parameter integer PAY_SLOT_BYTES     = 4096,
 
-    // Ring depth, in frames. A double-buffering depth set by DMA turnaround,
-    // NOT a protocol depth - nothing to do with P_ROUND_DEPTH. A 4096-byte
-    // frame is ~330 ns on a 100G wire and PCIe turnaround is 1-2 us, so up to
-    // six frames can be in flight; sixteen is the whole 64 KiB and leaves
-    // room for the engine to fall behind for a while.
+    // Ring depth, in frames. Set by how far PCIe may fall behind the wire,
+    // NOT a protocol depth - nothing to do with P_ROUND_DEPTH. A 1 KiB frame
+    // is ~84 ns on a 100G wire and PCIe turnaround is 1-2 us, so a dozen or
+    // more can be in flight; ssr_dataplane builds 256 (P_PAY_SLOT_COUNT), a
+    // whole round's arrivals from every peer. The default is a bench's.
     parameter integer PAY_SLOT_COUNT     = 16,
 
     // ---- derived; do not override -----------------------------------------
@@ -193,8 +193,8 @@ module ssr_payload_stage #
     input  wire [15:0]                      i_pl_len,        // this fragment's payload bytes
     input  wire [15:0]                      i_pl_frag_idx,   // which page of the node's region
     // The raw 64-byte header beat, valid with i_pl_sof. Latched here and written
-    // as beat 0 of the slot on commit, so fragment 0's descriptor can carry it to
-    // the host unchanged.
+    // as beat 0 of the slot on commit, so every fragment's descriptor carries it
+    // to the top of its page unchanged.
     //
     // total_len is deliberately NOT an input: ssr_presence_tracker is what counts
     // fragments against it, and this module never looks across frames. Nor is
@@ -252,8 +252,8 @@ module ssr_payload_stage #
 // A beat is one segment (64 B); a row is RAM_SEG_COUNT beats (128 B on the AU200).
 localparam integer RAM_BEAT_BYTES   = RAM_SEG_BE_WIDTH;                          // 64
 localparam integer RAM_ROW_BYTES    = RAM_SEG_COUNT * RAM_SEG_BE_WIDTH;          // 128
-localparam integer SLOT_BEATS       = PAY_SLOT_BYTES / RAM_BEAT_BYTES;           // 64
-localparam integer SLOT_ROWS        = PAY_SLOT_BYTES / RAM_ROW_BYTES;            // 32
+localparam integer SLOT_BEATS       = PAY_SLOT_BYTES / RAM_BEAT_BYTES;           // 16 at 1 KiB
+localparam integer SLOT_ROWS        = PAY_SLOT_BYTES / RAM_ROW_BYTES;            // 8 at 1 KiB
 localparam integer BEAT_SHIFT       = $clog2(RAM_BEAT_BYTES);                    // 6
 
 // Beat 0 of every slot is the frame header, so a fragment's payload gets one

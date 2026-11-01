@@ -5,13 +5,14 @@
 //   Under speculative delivery the host does not receive a round's payload
 //   when the round is decided. It receives it as it ARRIVES: every fragment is
 //   DMA'd into the host's payload ring the moment it lands (ssr_payload_dma_writer),
-//   a round and a control period before anyone knows whether the round will
+//   up to D rounds and a control period before anyone knows whether the round will
 //   commit. What
 //   arrives at decision time is this record - 64 bytes that say which of those
 //   pages the host may now read.
 //
-//   The record is written by ssr_verdict_dma_writer into a ring of D records at
-//   ring_base + (seq mod D) * 64, after every payload descriptor of the round
+//   The record is written by ssr_verdict_dma_writer into a ring of D_VER records
+//   (GEOMETRY[31:24], 4096) at ring_base + (seq mod D_VER) * 64, after every
+//   payload descriptor of the round
 //   has completed (the fence). The host polls the next ring entry for a seq it
 //   has not seen; a 64-byte record is one PCIe write, so it lands whole.
 //
@@ -19,12 +20,13 @@
 //   ------  ----  ---------------------------------------------------------
 //        0     8  round_id      the round this record decides. NOT the round
 //                               in which it was written - ssr_core
-//                               decides round R at round R+1's control
+//                               decides round R at round R+D's control
 //                               deadline, once every row about R is in.
 //        8     8  seq           record number, counting from 0 at reset and
 //                               never repeating. The host's proof that the
 //                               ring entry is new, and its index into the ring.
 //       16     4  run_id        fences configurations, same value as the frames
+//                               (the low 32 bits of the control plane's run id)
 //       20     1  commit_set    bitmap: the SOUND SET this decision left in
 //                               force - who is still in the group. It does NOT
 //                               gate reads; frag_count does. A node with
@@ -58,9 +60,10 @@
 //                               this host's memory (its DMA completion); not
 //                               written when no peer page came
 //       52     4  last_frag_ts  the latest peer fragment of this round counted
-//                               (ssr_presence_tracker): its margin to the next
-//                               boundary is prop's
-//       56     4  last_ctrl_ts  the latest control frame of R+1 taken as a
+//                               (ssr_presence_tracker): its margin to the
+//                               boundary into R+D (x - settle into it with the
+//                               control frame mid-round) is prop's
+//       56     4  last_ctrl_ts  the latest control frame of R+D taken as a
 //                               witness for this round (ssr_core): its margin
 //                               to the control deadline is ctrl_prop's
 //   ---------------- the kind ----------------
@@ -72,7 +75,8 @@
 //                                          round); commit_set = the sound set
 //                                          it produced; present_set = the
 //                                          witnesses; frag_count[k] = our ack
-//                                          byte for node k (our row);
+//                                          byte for node k (our row; about
+//                                          round_id - D for a time fault);
 //                                          reason = HALT_REASON; used_set =
 //                                          the set it compared under
 //                                 2 LEAVE  the run ended at a boundary;
@@ -96,7 +100,7 @@
 //
 //     payload_base + ((R mod D_HOST) * N + k) << REGION_SHIFT
 //
-//   and page f of it is at + (f << 11). Every page carries the frame header it
+//   and page f of it is at + (f << 10). Every page carries the frame header it
 //   arrived with in its first 64 bytes and the payload from offset 64, so a
 //   page says which node, round and fragment it is. How many of them count is
 //   only in this record: pages past frag_count[k] may hold bytes that arrived

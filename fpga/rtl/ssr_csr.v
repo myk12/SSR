@@ -16,9 +16,13 @@
  *
  *   0x000  identity and build geometry
  *     0x000 TYPE            RO 0x53535201 ("SSR" + 1), the Corundum rb type
- *     0x004 VERSION         RO 0x00000500 (this map; 0x400 since rev104, docs/rev104.md;
+ *     0x004 VERSION         RO 0x00000800 (this map; 0x400 since rev104, docs/rev104.md;
  *                              0x500: the sound set in the control frame, the stop at a
- *                              round boundary, HALT_SELF_ACK - docs/count_ack.md 11)
+ *                              round boundary, HALT_SELF_ACK - docs/count_ack.md 11;
+ *                              0x600: 1 KiB pages, CFG_PIPE_DEPTH - docs/pipeline.md;
+ *                              0x700: the control frame at any offset, CFG_PAY_PRE_END_NS -
+ *                              docs/pipeline.md "The control-frame offset x";
+ *                              0x800: CFG_ROUND_OFFSET - docs/run_timebase.md)
  *     0x008 NEXT_PTR        RO 0: no further register blocks
  *     0x00C SCRATCH         RW nothing reads it; a bus sanity check
  *     0x010 NODE            RO CFG_NODE as configured (the driver's identity read)
@@ -26,7 +30,7 @@
  *     0x018 GEOMETRY        RO [7:0] node count, [15:8] region shift, [23:16] payload ring
  *                              depth log2 - all three as configured - [31:24] verdict ring
  *                              depth log2 (a build constant)
- *     0x01C PAGE_BYTES      RO 2048: a proposal entry, a frame and a host page
+ *     0x01C PAGE_BYTES      RO 1024: a proposal entry, a frame and a host page
  *     0x020 FAULT           RO sticky since reset, one bit per event that a
  *                              correct design never produces (see FAULT BITS)
  *     0x024 BUILD           RO what the control plane needs to derive the round
@@ -34,12 +38,15 @@
  *                              evaluation settle, cycles; [23:16] core clock, MHz;
  *                              [31:24] line rate, Gbit/s
  *     0x028 LIMITS          RO what the control plane must stay within: [15:0]
- *                              receive staging slots (a round's (N-1) x fragments
- *                              must fit), [23:16] proposal buffer slots, [31:24]
+ *                              receive staging slots ((N-1) x fragments x the rounds
+ *                              still arriving - D, +1 with x past the settle - must
+ *                              fit), [23:16] proposal buffer slots, [31:24]
  *                              the most fragments a round may have (pages in the
  *                              largest region)
  *     0x02C LIMITS2         RO [7:0] the largest region shift, [15:8] the deepest
- *                              payload ring (log2 rounds) CFG_PAY_GEOMETRY may name
+ *                              payload ring (log2 rounds) CFG_PAY_GEOMETRY may name,
+ *                              [23:16] the deepest pipeline CFG_PIPE_DEPTH may name
+ *                              (1: a bitstream built without the pipeline)
  *
  *   0x040  the cluster and the round, written by the control plane (ssrd)
  *          before the first activation. The FPGA derives nothing: every
@@ -57,25 +64,41 @@
  *     0x04C CFG_SRC_MAC_HI  RW [15:0] bytes 0..1
  *     0x050 CFG_ROUND_NS    RW the round length
  *     0x054 CFG_ROUNDS_PER_SEC RW 1e9 / CFG_ROUND_NS (ssrd guarantees it divides)
- *     0x058 CFG_TX_START_NS RW our control frame leaves here (the dead zone's end)
+ *     0x058 CFG_TX_START_NS RW our control frame leaves here: x, any offset in the round.
+ *                              Round cur - D's counts freeze at x - settle (ssr_core's
+ *                              o_ack_open), so its ack is final when the frame leaves
  *     0x05C CFG_CTRL_DEADLINE_NS RW peers' control frames must arrive before this;
- *                              round R is decided here in round R+1
+ *                              round R is decided here in round R+D (CFG_PIPE_DEPTH)
  *     0x060 CFG_PAY_CUTOFF_NS RW no fragment may start at or after this
  *     0x064 CFG_PACE_PERIOD RW [15:0] cycles from one fragment's start to the next one's
  *                              (the rate cap; a gap after the last beat until rev104)
  *     0x068 CFG_PAY_GAP     RW [15:0] cycles between our control frame and our
  *                              first fragment (the skew gap)
  *     0x06C CFG_FRAGS_PER_ROUND RW [7:0] most fragments a node sends in a round;
- *                              at most 2^(region shift - 11), the pages a region holds
+ *                              at most 2^(region shift - 10), the pages a region holds
  *     0x070 CFG_PROBE       RW bit 0: stamp the latency probe into every fragment's
  *                              first payload beat (ssr_packet.vh, THE LATENCY PROBE).
  *                              0 at reset: an application's bytes are its own
  *     0x074 CFG_PAY_GEOMETRY RW [4:0] region shift (log2 bytes of one (round, node)
- *                              region, 11..LIMITS2[7:0]), [12:8] payload ring depth
+ *                              region, 10..LIMITS2[7:0]), [12:8] payload ring depth
  *                              (log2 rounds, 0..LIMITS2[15:8]). ssrd sizes both for
  *                              the round (docs/rev104.md 2). Writable only while the
  *                              core AND payload delivery are disabled: they move
  *                              every page's address.
+ *     0x078 CFG_PIPE_DEPTH  RW [1:0] D, the pipeline depth (docs/pipeline.md): round R's
+ *                              fragments may arrive until the boundary into R+D, its
+ *                              ack goes out in R+D's control frame and R is decided at
+ *                              R+D's control deadline. 1 (the reset value) is the round
+ *                              without a pipeline. A write is clamped to
+ *                              1..LIMITS2[23:16]; read it back.
+ *     0x07C CFG_PAY_PRE_END_NS RW a round's fragments may also start in [16, this) after
+ *                              its boundary, BEFORE its control frame (x mid-round). 0
+ *                              (the reset value): only after the control frame, as before
+ *     0x080 CFG_ROUND_OFFSET_LO RW \ O, added to every round id: round_id = PHC ns /
+ *     0x084 CFG_ROUND_OFFSET_HI RW /  CFG_ROUND_NS + O. 0 (the reset value) is the absolute
+ *                              mapping. ssrd keeps it per log and changes it only with
+ *                              the round length, so the count continues (+1) across the
+ *                              change instead of jumping (docs/run_timebase.md 6)
  *
  *   0x100  consensus (ssr_core)
  *     0x100 CORE_CONTROL    RW bit 0 enable (a level); W bit 1 activate, bit 2 reboot (one-shot).
@@ -111,7 +134,7 @@
  *                              (the one the evaluation compared under)
  *     0x158 HALT_SELF_ACK_LO RO our ack vector at the halt, nodes 0..3 (node k at
  *                              [8k +: 8]): about HALT_ROUND for reasons 1-5, about
- *                              the round before it for a time fault. With [15:8]
+ *                              HALT_ROUND - D for a time fault. With [15:8]
  *                              above, the row the control plane's recovery reads
  *     0x15C HALT_SELF_ACK_HI RO nodes 4..7
  *
@@ -217,14 +240,16 @@ module ssr_csr #
     // The LIMITS register.
     parameter integer P_PAY_SLOT_COUNT     = 256,
     parameter integer P_PROP_SLOT_COUNT    = 32,
-    parameter integer P_PAGE_SHIFT         = 11,
-    parameter integer P_REGION_SHIFT_MAX   = 18,
+    parameter integer P_PAGE_SHIFT         = 10,
+    parameter integer P_REGION_SHIFT_MAX   = 17,
     parameter integer P_HOST_DEPTH_LOG2_MAX = 12,
     parameter integer P_VERDICT_DEPTH_LOG2 = 12,
     // CFG_PAY_GEOMETRY's reset value
-    parameter integer P_REGION_SHIFT       = 18,
+    parameter integer P_REGION_SHIFT       = 16,
     parameter integer P_HOST_DEPTH_LOG2    = 6,
-    parameter integer P_PAGE_BYTES         = 2048
+    parameter integer P_PAGE_BYTES         = 1024,
+    // The deepest pipeline this bitstream supports (LIMITS2[23:16]); 1 = none.
+    parameter integer P_PIPE_MAX_DEPTH     = 1
 )
 (
     input  wire                         clk,
@@ -260,6 +285,9 @@ module ssr_csr #
     output reg  [15:0]                  o_cfg_pay_gap = P_PAY_GAP_CYCLES,
     output reg  [7:0]                   o_cfg_frags_per_round = P_FRAGS_PER_ROUND,
     output reg                          o_cfg_probe = 1'b0,
+    output reg  [1:0]                   o_cfg_pipe_depth = 2'd1,
+    output reg  [31:0]                  o_cfg_pay_pre_end_ns = 32'd0,
+    output reg  [63:0]                  o_cfg_round_offset = 64'd0,
 
     // ---- ssr_core ------------------------------------------------------
     output reg                          o_core_enable = 1'b0,
@@ -369,7 +397,13 @@ module ssr_csr #
 
 localparam [31:0] RB_TYPE    = 32'h53535201;
 localparam integer MAX_FRAGS  = 1 << (P_REGION_SHIFT_MAX - P_PAGE_SHIFT);
-localparam [31:0] RB_VERSION = 32'h00000500;   // 0x500: sound set in the control frame, boundary stop
+// The tracker holds four rounds: R's counts stay readable until R+D's decision
+// only for D <= 3 (ssr_presence_tracker, docs/pipeline.md).
+localparam integer PIPE_MAX   = (P_PIPE_MAX_DEPTH < 1) ? 1 : (P_PIPE_MAX_DEPTH > 3) ? 3 : P_PIPE_MAX_DEPTH;
+localparam [31:0] RB_VERSION = 32'h00000800;   // 0x800: CFG_ROUND_OFFSET (docs/run_timebase.md)
+                                                // (0x700: the control frame at any offset, CFG_PAY_PRE_END_NS, rev107)
+                                                // (0x600: 1 KiB pages, CFG_PIPE_DEPTH, rev106)
+                                                // (0x500: sound set in the control frame, boundary stop)
                                                 // (0x400: 2 KiB pages, run-time ring geometry, rev104)
 
 initial begin
@@ -445,12 +479,18 @@ always @(posedge clk) begin
             12'h068: if (cfg_open) o_cfg_pay_gap         <= d[15:0];
             12'h06C: if (cfg_open) o_cfg_frags_per_round <= d[7:0];
             12'h070: if (cfg_open) o_cfg_probe           <= d[0];
+            12'h078: if (cfg_open) o_cfg_pipe_depth      <= (d[1:0] == 2'd0) ? 2'd1
+                                                        : (d[1:0] > PIPE_MAX[1:0]) ? PIPE_MAX[1:0] : d[1:0];
+            12'h07C: if (cfg_open) o_cfg_pay_pre_end_ns  <= d;
+            12'h080: if (cfg_open) o_cfg_round_offset[31:0]  <= d;
+            12'h084: if (cfg_open) o_cfg_round_offset[63:32] <= d;
             12'h074: if (cfg_open && !o_pay_enable) begin
                 o_cfg_region_shift   <= d[4:0];
                 o_cfg_pay_depth_log2 <= d[12:8];
             end
 
-            // A configuration may be rewritten until it is armed, never after.
+            // The watchdog: any time. A configuration (0x108..0x114) may be
+            // rewritten until it is armed, never after.
             12'h12C: o_cfg_watchdog_rounds <= d[23:0];
             12'h130: o_watchdog_kick       <= 1'b1;
             12'h108: if (!o_activate_pending) o_cfg_run_id                 <= d;
@@ -504,7 +544,7 @@ always @(posedge clk) begin
             12'h024: reg_rd_data <= {P_LINE_RATE_GBPS[7:0], P_CLK_MHZ[7:0],
                                      P_EVAL_SETTLE_CYCLES[7:0], P_SETTLE_NS[7:0]};
             12'h028: reg_rd_data <= {MAX_FRAGS[7:0], P_PROP_SLOT_COUNT[7:0], P_PAY_SLOT_COUNT[15:0]};
-            12'h02C: reg_rd_data <= {16'd0, P_HOST_DEPTH_LOG2_MAX[7:0], P_REGION_SHIFT_MAX[7:0]};
+            12'h02C: reg_rd_data <= {8'd0, PIPE_MAX[7:0], P_HOST_DEPTH_LOG2_MAX[7:0], P_REGION_SHIFT_MAX[7:0]};
 
             12'h040: reg_rd_data <= {16'd0, o_cfg_node_count, o_cfg_node_id};
             12'h044: reg_rd_data <= {28'd0, o_cfg_quorum};
@@ -519,6 +559,10 @@ always @(posedge clk) begin
             12'h068: reg_rd_data <= {16'd0, o_cfg_pay_gap};
             12'h06C: reg_rd_data <= {24'd0, o_cfg_frags_per_round};
             12'h070: reg_rd_data <= {31'd0, o_cfg_probe};
+            12'h078: reg_rd_data <= {30'd0, o_cfg_pipe_depth};
+            12'h07C: reg_rd_data <= o_cfg_pay_pre_end_ns;
+            12'h080: reg_rd_data <= o_cfg_round_offset[31:0];
+            12'h084: reg_rd_data <= o_cfg_round_offset[63:32];
             12'h074: reg_rd_data <= {19'd0, o_cfg_pay_depth_log2, 3'd0, o_cfg_region_shift};
 
             12'h100: reg_rd_data <= {31'd0, o_core_enable};
@@ -654,6 +698,9 @@ always @(posedge clk) begin
         o_cfg_pay_gap         <= P_PAY_GAP_CYCLES;
         o_cfg_frags_per_round <= P_FRAGS_PER_ROUND;
         o_cfg_probe           <= 1'b0;
+        o_cfg_pipe_depth      <= 2'd1;
+        o_cfg_pay_pre_end_ns  <= 32'd0;
+        o_cfg_round_offset    <= 64'd0;
         o_core_enable         <= 1'b0;
         o_core_reboot         <= 1'b0;
         o_watchdog_kick       <= 1'b0;

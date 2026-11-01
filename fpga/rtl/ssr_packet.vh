@@ -21,16 +21,19 @@
 //                              frame only if this equals its own sound set, and
 //                              compares the ack only over that set's members
 //                              (docs/count_ack.md section 11).
-//       16     4  run_id       fences configurations; a mismatch is dropped
+//       16     4  run_id       fences configurations; a mismatch is dropped (the
+//                              low 32 bits of the control plane's run id: equality
+//                              only, docs/run_timebase.md)
 //       20     8  round_id     the round this frame belongs to
 //       28     2  length       THIS frame's payload bytes: 0 on a control frame,
-//                              1..1984 on a fragment
+//                              1..960 on a fragment
 //       30     1  kind         1 = CTRL, 2 = PAYLOAD
 //       31     1  flags        reserved, no bits defined
 //       32     2  frag_idx     which fragment of the round this is (0 on CTRL)
 //       34     2  reserved, 0  (was frag_count, the announcement)
 //       36     8  ack[0..7]    CONTROL FRAME ONLY, zero on a fragment. One byte
-//                              per node, about the PREVIOUS round:
+//                              per node, about round round_id - D (D =
+//                              CFG_PIPE_DEPTH, 1 without a pipeline):
 //                                ack[k], k != sender: how many of k's fragments
 //                                  the sender holds, as a contiguous prefix
 //                                ack[sender]: how many fragments it sent
@@ -47,7 +50,7 @@
 // NOTHING ON THE WIRE SAYS HOW MANY FRAGMENTS A ROUND HAS
 //   A node sends whatever its proposal buffer holds, whenever it holds it, until
 //   the round's cutoff; the count is only known afterwards, and it travels in
-//   the next round's control frame as ack[sender]. A receiver counts fragments
+//   round R+D's control frame as ack[sender]. A receiver counts fragments
 //   as a prefix (frag_idx == what it already holds) and puts that count in its
 //   own ack. Whether the two agree is the witness test - ssr_rx_engine's last
 //   rung - so a fragment needs no field describing the round as a whole.
@@ -141,27 +144,27 @@ localparam [7:0] SSR_KIND_CTRL    = 8'd1;
 localparam [7:0] SSR_KIND_PAYLOAD = 8'd2;
 
 // ---------------------------------------------------------------- frame = page
-// A FRAME IS EXACTLY ONE PAGE: 64 bytes of header and 1984 of payload.
+// A FRAME IS EXACTLY ONE PAGE: 64 bytes of header and 960 of payload.
 //
 //   That one equality does most of the work in the receive path. A frame lands
 //   in host memory as one page with its own header at the top, so every page
 //   is self-describing on its own; there is no separate header page, no second
 //   descriptor for fragment 0, and a staging slot is a frame with no waste.
-//   The MTU is 2048, not 2112.
+//   The MTU is 1024, not 1088.
 //
 //   A node's payload for one round is a run of proposal entries, one per
 //   fragment, and the frames say WHICH one by index, not by byte offset:
 //
 //     frag_idx     0..127     "this is fragment k"
-//     length       <= 1984    "...carrying this many bytes"
+//     length       <= 960     "...carrying this many bytes"
 //
-//   Index rather than offset because 1984 is not a power of two: an offset
+//   Index rather than offset because 960 is not a power of two: an offset
 //   would need a divide to check and a divide to turn into a page address,
 //   while an index is a compare and a shift. The byte offset, if anyone wants
 //   it, is frag_idx * SSR_FRAG_BYTES on the host.
 //
 //   A PROPOSAL NEVER SPANS TWO ENTRIES. An entry (one fragment) holds one or
-//   more whole proposals, so a proposal is at most 1984 bytes. The cluster may
+//   more whole proposals, so a proposal is at most 960 bytes. The cluster may
 //   commit a PREFIX of a node's fragments for a round (docs/count_ack.md 3.1),
 //   and this is what keeps a committed prefix from ending in half a proposal.
 //   The fabric does not check it - it does not know where a proposal starts or
@@ -172,33 +175,36 @@ localparam [7:0] SSR_KIND_PAYLOAD = 8'd2;
 //   entry is laid out exactly like the frame it becomes: bytes 0..63 are left
 //   EMPTY by the host (ssr_tx_engine writes the header there), the payload piece
 //   starts at SSR_OFF_PAYLOAD and is at most SSR_FRAG_BYTES long. So an entry
-//   carries at most 1984 bytes of proposals, not 2048, at offset 64; ssr_proposal_dma_reader copies whole entries and
-//   ssr_proposal_buffer streams beats 1..31 of each. The 64 bytes are padding on
+//   carries at most 960 bytes of proposals, not 1024, at offset 64; ssr_proposal_dma_reader copies whole entries and
+//   ssr_proposal_buffer streams beats 1..15 of each. The 64 bytes are padding on
 //   purpose: it makes the proposal entry, the wire frame and the delivered
 //   host page one layout, so the host reads its own proposal (its region of
 //   the payload ring is never written) with the same parser and the same
-//   offset as a peer's page. The alternative - dense 1984-byte entries and a
+//   offset as a peer's page. The alternative - dense 960-byte entries and a
 //   DMA read to slot + 64 - saves 3% of host memory and costs that symmetry.
 //
-// WHY 2048 (4096 until rev104, docs/rev104.md)
+// WHY 1024 (2048 in rev104-105, 4096 before; docs/rev104.md, docs/pipeline.md)
 //   Two costs pull against each other: 88 bytes of wire overhead per frame
 //   (header + FCS + preamble + IFG) favours big frames, and the tail every
 //   round must leave after its last fragment starts - the frame on the wire
 //   plus the loaded hop, which store-and-forward makes grow with the frame -
 //   favours small ones. At 4096 the tail was 3.5 us of every round (frame
-//   330 ns, prop 3100); at 2048 it is ~2.75 us (166 ns, prop ~2500): a 4 us
-//   round carries four fragments instead of one, an 8 us round 16 x 1984
-//   bytes instead of 7 x 4032 (+12 %), and the latency floor drops by ~0.75
-//   us, for 2.1 % more of the wire spent on overhead.
+//   330 ns, prop 3100); at 2048 it was ~2.75 us (166 ns, prop ~2500): a 4 us
+//   round carried four fragments instead of one, an 8 us round 16 x 1984
+//   bytes instead of 7 x 4032 (+12 %), and the latency floor dropped by ~0.75
+//   us, for 2.1 % more of the wire spent on overhead. At 1024 (rev106) the frame
+//   is 84 ns on the wire and the loaded hop ~0.25 us shorter again: what the
+//   2 us round needs (docs/pipeline.md). A fragment carries 960 bytes, 15
+//   64-byte commands; the header is 6.25 % of the wire instead of 3.1 %.
 //
 // A receiver holds a PREFIX of each node's fragments: one lost fragment stops
 // the count there, and the cluster commits the prefix a quorum agrees on
 // (docs/count_ack.md section 3).
-localparam integer SSR_FRAME_BYTES = 2048;                              // one page
-localparam integer SSR_FRAG_BYTES  = SSR_FRAME_BYTES - SSR_OFF_PAYLOAD;  // 1984 of payload
-localparam integer SSR_PAGE_SHIFT  = 11;                                // log2(SSR_FRAME_BYTES)
+localparam integer SSR_FRAME_BYTES = 1024;                              // one page
+localparam integer SSR_FRAG_BYTES  = SSR_FRAME_BYTES - SSR_OFF_PAYLOAD;  // 960 of payload
+localparam integer SSR_PAGE_SHIFT  = 10;                                // log2(SSR_FRAME_BYTES)
 // The most fragments a node sends in a round: what a region of the host ring
-// can be sized to (128 pages, 256 KiB), and well inside the one-byte ack count.
+// can be sized to (128 pages, 128 KiB), and well inside the one-byte ack count.
 localparam integer SSR_MAX_FRAGS   = 128;
 
 localparam integer SSR_ETH_HDR_BYTES = 14;

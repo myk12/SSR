@@ -46,9 +46,9 @@
  * THE TIMESTAMP IS WORTH KEEPING
  *   The completion also carries the PTP transmit timestamp of the frame, which
  *   is the hardware's own measurement of when this node actually transmitted.
- *   That is exactly what tells you whether the TDMA sub-slot is placed where
- *   ssr_core thinks it is, so it is captured here and published through a
- *   CSR rather than discarded with the rest of the completion.
+ *   That is exactly what tells you whether our frames leave when ssr_core
+ *   thinks they do, so it is captured here and published through a CSR (and
+ *   ssr_probe) rather than discarded with the rest of the completion.
  */
 
 module ssr_tx_mux #(
@@ -135,11 +135,11 @@ reg [31:0] dma_frame_count_reg = 32'd0;
 wire out_fire = m_axis_tx_tvalid && m_axis_tx_tready;
 wire out_done = out_fire && m_axis_tx_tlast;
 
-// SSR wins an idle mux. It is the time-critical stream: its frame has to leave
-// inside a TDMA sub-slot, while a host frame has no deadline. Note this is only
-// a tie-break at the START of a frame - a host frame already in flight is never
-// interrupted, which is why a busy mux can still push an SSR frame past its
-// sub-slot and have ssr_tx_engine count an overrun.
+// SSR wins an idle mux. It is the time-critical stream: its control frame has a
+// deadline at every peer and its fragments a cutoff, while a host frame has no
+// deadline. Note this is only a tie-break at the START of a frame - a host frame
+// already in flight is never interrupted, which is why a busy mux can still delay
+// an SSR frame by up to a host frame and have ssr_tx_engine count an overrun.
 always @(posedge clk) begin
     if (sel_reg == SEL_NONE) begin
         if (s_axis_ssr_tvalid)      sel_reg <= SEL_SSR;
