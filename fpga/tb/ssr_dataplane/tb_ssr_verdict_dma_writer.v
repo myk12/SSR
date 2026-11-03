@@ -74,7 +74,17 @@ reg  [7:0]   ev_reason = 8'd0, ev_set = 8'd0, ev_wit = 8'd0, ev_used = 8'd0;
 reg  [63:0]  ev_round = 64'd0, ev_row = 64'd0;
 reg  [31:0]  ev_run = 32'd0;
 reg  [31:0]  run_id = 32'h0000_0BAD;
-reg  [31:0]  prop_consumer = 32'hC0DE_0042;   // passed through to the record
+// Local delivery (ssr_own_log): a commit's own_first is taken when it is
+// decided (the commit task drives own_of(round) for that cycle only, garbage
+// otherwise); an event's own_first and sent counts are read when its record
+// is built, after the settle.
+reg  [31:0]  commit_own = 32'hDEAD_BEEF;
+reg  [31:0]  ev_own_first = 32'h0000_1234, ev_own_counts = 32'h0102_0300;
+wire [1:0]   head_kind;
+wire [7:0]   head_reason;
+wire [63:0]  head_round;
+wire         hold;
+function [31:0] own_of(input [63:0] round); own_of = 32'hC0DE_0000 + round[15:0]; endfunction
 reg  [UNIT_COUNT-1:0] unit_idle = {UNIT_COUNT{1'b1}};
 
 wire [63:0]  q_round;
@@ -122,7 +132,9 @@ ssr_verdict_dma_writer #(
     .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_ptp_tod(ptp_tod),
     .i_commit_valid(commit_valid), .i_commit_round_id(commit_round), .i_commit_set(commit_set), .i_commit_used_set(commit_used), .i_run_id(run_id),
     .i_event_valid(ev_valid), .i_event_kind(ev_kind), .i_event_reason(ev_reason), .i_event_round_id(ev_round),
-    .i_event_run_id(ev_run), .i_event_set(ev_set), .i_event_witness(ev_wit), .i_event_used_set(ev_used), .i_event_row(ev_row), .i_prop_consumer(prop_consumer),
+    .i_event_run_id(ev_run), .i_event_set(ev_set), .i_event_witness(ev_wit), .i_event_used_set(ev_used), .i_event_row(ev_row),
+    .i_commit_own_first(commit_own), .i_event_own_first(ev_own_first), .i_event_own_counts(ev_own_counts),
+    .o_head_kind(head_kind), .o_head_reason(head_reason), .o_head_round_id(head_round), .o_hold(hold),
     .i_commit_last_ctrl_ts(last_ctrl),
     .i_unit_idle(unit_idle),
     .o_q_round_id(q_round), .i_q_hit(q_hit), .i_q_present(q_present), .i_q_frag_count(q_frag),
@@ -210,9 +222,9 @@ endtask
 task commit(input [63:0] round, input [7:0] set);
 begin
     @(negedge clk);
-    commit_valid = 1'b1; commit_round = round; commit_set = set;
+    commit_valid = 1'b1; commit_round = round; commit_set = set; commit_own = own_of(round);
     @(negedge clk);
-    commit_valid = 1'b0;
+    commit_valid = 1'b0; commit_own = 32'hDEAD_BEEF;
 end
 endtask
 
@@ -257,8 +269,8 @@ begin
     for (k = 0; k < 8; k = k + 1)
         check(got_record[(SSRV_OFF_FRAG_COUNTS+2*k)*8 +: 16] == be16(frag[k*16 +: 16]),
               "record: a frag_count entry");
-    check(got_record[SSRV_OFF_PROP_CONSUMER*8 +: 32] == {prop_consumer[7:0], prop_consumer[15:8], prop_consumer[23:16], prop_consumer[31:24]},
-          "record: proposal_consumer, big-endian");
+    check(got_record[SSRV_OFF_OWN_FIRST*8 +: 32] == be32(own_of(round)),
+          "record: own_first, the one taken with the decision, big-endian");
     check(got_record[SSRV_OFF_DECIDE_TS*8    +: 32] == be32({2'b10, ptp_tod[29:0]}), "record: decide_ts, the PHC at the commit, as a stamp");
     check(got_record[SSRV_OFF_LANDED_TS*8    +: 32] == be32(landed),    "record: landed_ts, the payload writer's");
     check(got_record[SSRV_OFF_LAST_FRAG_TS*8 +: 32] == (q_hit ? be32(last_frag) : 32'd0), "record: last_frag_ts, the tracker's (0 when it misses)");
@@ -431,8 +443,12 @@ initial begin
           got_record[(SSRV_OFF_FRAG_COUNTS+2)*8 +: 16] == be16(16'd2) &&
           got_record[(SSRV_OFF_FRAG_COUNTS+4)*8 +: 16] == be16(16'd3) &&
           got_record[(SSRV_OFF_FRAG_COUNTS+6)*8 +: 16] == 16'd0,       "halt record: frag_count[k] = our ack byte for node k");
-    check(got_record[SSRV_OFF_LANDED_TS*8 +: 32] == 0 && got_record[SSRV_OFF_LAST_CTRL_TS*8 +: 32] == 0,
+    check(got_record[SSRV_OFF_LAST_FRAG_TS*8 +: 32] == 0 && got_record[SSRV_OFF_LAST_CTRL_TS*8 +: 32] == 0,
           "halt record: no page and no witness stamps");
+    check(got_record[SSRV_OFF_OWN_FIRST*8 +: 32] == be32(ev_own_first),     "halt record: own_first of the first unjudged round");
+    check(got_record[SSRV_OFF_EVENT_SENT*8 +: 32] == be32(ev_own_counts),   "halt record: bytes 48..51 = sent(U) .. sent(U+3)");
+    check(got_record[SSRV_OFF_EVENT_SENT*8 +: 8] == 8'h01 && got_record[(SSRV_OFF_EVENT_SENT+3)*8 +: 8] == 8'h00,
+          "halt record: sent(U) in byte 48, sent(U+3) in byte 51");
     complete(TAG, 4'd0);
 
     $display("---- V13 events keep their place behind the commits already queued");
@@ -451,6 +467,42 @@ initial begin
     fetch_record;
     check(got_record[SSRV_OFF_KIND*8 +: 8] == SSRV_KIND_LEAVE && got_record[SSRV_OFF_REASON*8 +: 8] == 8'd1
           && got_record[SSRV_OFF_ROUND_ID*8 +: 64] == be64(64'd73), "then the leave, reason 1, its first silent round");
+    complete(TAG, 4'd0);
+
+    $display("---- V14 local delivery: a halt holds ssr_own_log from its push until its record is built; the head is exported");
+    @(negedge clk); enable = 1'b0;
+    check(hold === 1'b0, "no hold with no event queued");
+    @(negedge clk);
+    ev_valid = 1'b1; ev_kind = 2'd1; ev_reason = 8'd6; ev_round = 64'd90; ev_run = 32'h0000_0123;
+    #1 check(hold === 1'b1, "hold from the halt's own cycle (a boundary latch then must not overwrite)");
+    @(negedge clk); ev_valid = 1'b0;
+    repeat (30) @(posedge clk); #1;
+    check(hold === 1'b1 && desc_seen == 19, "disabled: the halt waits, and holds");
+    check(head_kind == 2'd1 && head_reason == 8'd6 && head_round == 64'd90, "the head event goes to ssr_own_log");
+    // its counts change after it reached the head (ssr_own_log's registered
+    // answer, a late fragment): the record has what they are when it is built
+    @(negedge clk); enable = 1'b1; ev_own_counts = 32'h0102_0304;
+    repeat (3) @(posedge clk);
+    @(negedge clk); ev_own_counts = 32'h0A0B_0C0D; ev_own_first = 32'h0000_5678;
+    wait_desc(20);
+    #1 check(hold === 1'b0, "the hold ends with the record built");
+    fetch_record;
+    check(got_record[SSRV_OFF_EVENT_SENT*8 +: 32] == be32(32'h0A0B_0C0D) && got_record[SSRV_OFF_OWN_FIRST*8 +: 32] == be32(32'h0000_5678),
+          "an event is built after its settle: values set 4 cycles after it reached the head are in");
+    complete(TAG, 4'd0);
+
+    $display("---- V15 a JOIN does not hold; a commit's own_first is the one at its decision, not at its record");
+    post_event(2'd3, 8'd0, 64'd100, 32'h0000_0124, 8'b111, 8'd0, 8'd0, 64'd0);
+    #1 check(hold === 1'b0, "a join does not hold");
+    wait_desc(21);
+    complete(TAG, 4'd0);
+    @(negedge clk); unit_idle = {UNIT_COUNT{1'b0}};
+    commit(64'd101, 8'b111);      // commit_own is garbage again from the next cycle on
+    repeat (10) @(posedge clk);
+    @(negedge clk); unit_idle = {UNIT_COUNT{1'b1}};
+    wait_desc(22);
+    fetch_record;
+    check(got_record[SSRV_OFF_OWN_FIRST*8 +: 32] == be32(own_of(64'd101)), "own_first taken with the decision, 10 cycles before the fence opened");
     complete(TAG, 4'd0);
 
     $display("");

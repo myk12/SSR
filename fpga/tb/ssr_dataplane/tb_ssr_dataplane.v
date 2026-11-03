@@ -1387,6 +1387,20 @@ integer    ssr_tx_bubbles = 0;         // cycles an SSR frame had no beat mid-fr
 event      ev_ctrl_frame;              // a control frame just went out (B7, B8)
 reg [63:0] ctrl_ack;
 
+// LOCAL DELIVERY (ssr_own_log, docs/local_delivery.md): which proposal-ring
+// entries each round of ours sent, as seen on the wire - the next entry when
+// the round's control frame went out (= own_first: no fragment of ours starts
+// between a boundary and our control frame) and how many went out after it.
+// Every record is checked against it as it lands (write_dma_engine).
+integer    own_next_entry = 0;          // the entry after the last fragment of ours seen; a flush moves it (G3)
+reg [63:0] own_rnd   [0:63];
+integer    own_nx_at [0:63];
+integer    own_cnt_r [0:63];
+integer    own_commit_checks = 0, own_event_checks = 0, own_commit_nonzero = 0, own_event_nonzero = 0;
+reg [63:0] own_flush_round = 64'd0;     // G3 flushes with the core running: around that round own_first jumps
+integer    own_i;
+initial for (own_i = 0; own_i < 64; own_i = own_i + 1) begin own_rnd[own_i] = {64{1'b1}}; own_nx_at[own_i] = 0; own_cnt_r[own_i] = 0; end
+
 // What this node put on the wire, by round: the peers' model of ack[us].
 // Zeroed at each of our boundaries by the peer driver (SECTION 13).
 integer    dut_frags [0:15];
@@ -1458,6 +1472,9 @@ always @(posedge clk) begin
                     check(frame_idx_reg == 16'd0, "a control frame has frag_idx 0");
                     check(port_tx_tlast === 1'b1, "a control frame ends on the header beat");
                     cur_entry = -1;
+                    own_rnd[last_ctrl_round % 64]   = last_ctrl_round;
+                    own_nx_at[last_ctrl_round % 64] = own_next_entry;
+                    own_cnt_r[last_ctrl_round % 64] = 0;
                     -> ev_ctrl_frame;
                 end else begin
                     ssr_payload_frames = ssr_payload_frames + 1;
@@ -1478,6 +1495,11 @@ always @(posedge clk) begin
                     end else begin
                         cur_entry = exp_q[exp_head % 256];
                         exp_head  = exp_head + 1;
+                        check(cur_entry == own_next_entry,
+                              $sformatf("own fragments leave in ring order: entry %0d, expected %0d", cur_entry, own_next_entry));
+                        own_next_entry = cur_entry + 1;
+                        if (own_rnd[last_ctrl_round % 64] == last_ctrl_round)
+                            own_cnt_r[last_ctrl_round % 64] = own_cnt_r[last_ctrl_round % 64] + 1;
                     end
                 end
             end else begin
@@ -2207,6 +2229,7 @@ initial begin : write_dma_engine
             rec_data[e_slot]  = e_row;
             rec_valid[e_slot] = 1'b1;
             rec_next = rec_next + 1;
+            own_check_record(e_row);
             // The fence: no page of this record's round may have been
             // outstanding when the descriptor was offered.
             e_rec_round = cb64(e_row, SSRV_OFF_ROUND_ID);
@@ -2288,7 +2311,7 @@ endtask
 
 // The most recent record, unpacked.
 reg [63:0] rec_round, rec_seq, rec_addr;
-reg [31:0] rec_run, rec_pcons;
+reg [31:0] rec_run, rec_own;
 reg [31:0] rec_decide, rec_landed, rec_last_frag, rec_last_ctrl;   // the probe stamps
 reg [7:0]  rec_set, rec_pres, rec_nodes, rec_self;
 reg [7:0]  rec_kind, rec_reason, rec_used;          // ssr_verdict.vh: commit, or a halt / leave / join
@@ -2299,6 +2322,54 @@ integer    rec_scan;
 // The latest record of a kind among the last `back` ones; rec_* hold it.
 // rec_found says whether there was one.
 reg rec_found;
+// Local delivery: a record's own_first (and an event's sent counts) against
+// what the transmit monitor saw. D = 1 in this bench (no pipeline build).
+task own_check_record(input [AXIS_DATA_WIDTH-1:0] row);
+    reg [63:0] r, u, l, x;
+    reg [7:0]  kind, reason;
+    integer    k, want;
+    reg [31:0] first;
+begin
+    r      = cb64(row, SSRV_OFF_ROUND_ID);
+    kind   = cb8(row, SSRV_OFF_KIND);
+    reason = cb8(row, SSRV_OFF_REASON);
+    first  = cb32(row, SSRV_OFF_OWN_FIRST);
+    if (kind == SSRV_KIND_COMMIT) begin
+        // (a flush with the core running moves NEXT mid-round, after the
+        // round latched own_first: the host only flushes a stopped core)
+        if (own_rnd[r % 64] == r && !(own_flush_round != 0 && r + 2 >= own_flush_round && r <= own_flush_round + 2)) begin
+            own_commit_checks = own_commit_checks + 1;
+            if (own_cnt_r[r % 64] != 0) own_commit_nonzero = own_commit_nonzero + 1;
+            check(first == own_nx_at[r % 64][31:0],
+                  $sformatf("commit of round %0d: own_first %0d, our first entry of the round is %0d", r, first, own_nx_at[r % 64]));
+            check(cb16(row, SSRV_OFF_FRAG_COUNTS + 2*NODE_ID) == own_cnt_r[r % 64],
+                  $sformatf("commit of round %0d: frag_count[self] %0d, we sent %0d", r,
+                            cb16(row, SSRV_OFF_FRAG_COUNTS + 2*NODE_ID), own_cnt_r[r % 64]));
+        end
+    end else if (kind == SSRV_KIND_HALT || kind == SSRV_KIND_LEAVE) begin
+        if (kind == SSRV_KIND_LEAVE)  begin u = r - 1; l = r - 1; end
+        else if (reason == 8'd6)      begin u = r - 1; l = r;     end
+        else                          begin u = r;     l = r + 1; end
+        own_event_checks = own_event_checks + 1;
+        if (own_rnd[u % 64] == u)
+            check(first == own_nx_at[u % 64][31:0],
+                  $sformatf("event about round %0d: own_first %0d, expected %0d", u, first, own_nx_at[u % 64]));
+        for (k = 0; k < 4; k = k + 1) begin
+            x = u + k;
+            want = (x <= l && own_rnd[x % 64] == x) ? own_cnt_r[x % 64] : 0;
+            if (want != 0) own_event_nonzero = own_event_nonzero + 1;
+            check(row[(SSRV_OFF_EVENT_SENT + k)*8 +: 8] == want[7:0],
+                  $sformatf("event (kind %0d) about round %0d: sent(U+%0d) %0d, we sent %0d", kind, u, k,
+                            row[(SSRV_OFF_EVENT_SENT + k)*8 +: 8], want));
+        end
+    end else if (kind == SSRV_KIND_JOIN) begin
+        own_event_checks = own_event_checks + 1;
+        check(first == own_next_entry[31:0],
+              $sformatf("JOIN: own_first %0d, the next entry to go is %0d", first, own_next_entry));
+    end
+end
+endtask
+
 task find_event(input [7:0] kind, input integer back);
     integer n;
 begin
@@ -2329,7 +2400,7 @@ begin
     rec_pres  = cb8 (rec_data[s], SSRV_OFF_PRESENT_SET);
     rec_nodes = cb8 (rec_data[s], SSRV_OFF_NODE_COUNT);
     rec_self  = cb8 (rec_data[s], SSRV_OFF_SELF_INDEX);
-    rec_pcons = cb32(rec_data[s], SSRV_OFF_PROP_CONSUMER);
+    rec_own   = cb32(rec_data[s], SSRV_OFF_OWN_FIRST);
     rec_kind  = cb8 (rec_data[s], SSRV_OFF_KIND);
     rec_reason= cb8 (rec_data[s], SSRV_OFF_REASON);
     rec_used  = cb8 (rec_data[s], SSRV_OFF_USED_SET);
@@ -2487,7 +2558,7 @@ begin
     csr_read(REG_TYPE, rd);
     check(rd == 32'h53535201, $sformatf("TYPE %08h, expected 53535201", rd));
     csr_read(REG_VERSION, rd);
-    check(rd == 32'h00000800, $sformatf("VERSION %08h, expected 00000800", rd));
+    check(rd == 32'h00000900, $sformatf("VERSION %08h, expected 00000900", rd));
 
     csr_write(REG_SCRATCH, 32'hA5A5_1234);
     csr_read(REG_SCRATCH, rd);
@@ -2901,9 +2972,9 @@ begin
         check(rec_fc[t_node] == peer_frags[15:0],
               $sformatf("node %0d frag_count %0d, the peer sent %0d", t_node, rec_fc[t_node], peer_frags));
     check(rec_fc[NODE_ID] == 16'd0, "our own frag_count this round should be 0: nothing was queued");
-    // Every proposal posted so far is out, so the record's consumer is the
-    // host's producer: the host can reuse the whole ring without an MMIO read.
-    check(rec_pcons == posted, $sformatf("record proposal_consumer %0d, the host has posted %0d", rec_pcons, posted));
+    // Every proposal posted so far is out and nothing of ours went in this
+    // round: own_first is the next entry, the host's producer.
+    check(rec_own == posted, $sformatf("record own_first %0d, the host has posted %0d", rec_own, posted));
     for (t_node = NODE_COUNT; t_node < 8; t_node = t_node + 1)
         check(rec_fc[t_node] == 16'd0, "frag_count entries past the cluster are zero");
 
@@ -3410,10 +3481,10 @@ begin
                     ssr_payload_frames - frames_before));
     check(exp_tail - exp_head == 2, "two entries (the failed one and the one behind it) still to go");
 
-    // The verdict record tells the host the same thing without an MMIO read.
+    // The record's own_first stops on it too: nothing after it has been sent.
     wait_verdicts(rec_next + 1, 6);
     decode_last_record;
-    check(rec_pcons == bad, $sformatf("record proposal_consumer %0d, expected %0d", rec_pcons, bad));
+    check(rec_own == bad, $sformatf("record own_first %0d, expected %0d", rec_own, bad));
 end
 endtask
 
@@ -3462,6 +3533,8 @@ begin
     csr_expect(REG_PROP_CONSUMER, posted, "CONSUMER jumps to PRODUCER");
     csr_expect(REG_PROP_FETCH,    posted, "FETCH jumps to PRODUCER");
     exp_tail     = exp_tail - 3;                         // the host knows those three are gone
+    own_next_entry = posted;                             // ...and the next to go is past them
+    own_flush_round = dut.current_round_id;
     fetch_expect = posted;
 
     csr_write(REG_PROP_CONTROL, PROP_CTRL_ENABLE);
@@ -3790,6 +3863,19 @@ begin
     banner("H2  losing the quorum halts the node, and a halted node hears nothing");
 
     csr_expect(REG_HALT_COUNT, 32'd0, "HALT_COUNT before the halt");
+
+    // Local delivery: the halt must cut off rounds that sent fragments of
+    // ours, so its record's sent counts are not all zero (own_check_record).
+    // Twelve entries span three rounds at five a round; the peers go once
+    // three are out. The ones still queued go out in H3's new run.
+    frames_before = ssr_payload_frames;
+    post(12);
+    round_guard = 0;
+    while (ssr_payload_frames < frames_before + 3 && round_guard < 20 * ROUND_CYCLES) begin
+        @(posedge clk);
+        round_guard = round_guard + 1;
+    end
+    check(ssr_payload_frames >= frames_before + 3, "the entries posted before the halt should be going out");
 
     peer_mask = 8'd0;
     round_guard = 0;
@@ -4291,6 +4377,15 @@ initial begin : main_sequence
     test_H4_host_stops_taking_delivery;
 
     test_J1_the_other_interface;
+
+    // Local delivery: the per-record checks above actually ran.
+    banner("L1  every record's own_first and every event's sent counts matched the wire");
+    check(own_commit_checks > 100, $sformatf("only %0d commit records were checked for own_first", own_commit_checks));
+    check(own_event_checks >= 2,   $sformatf("only %0d event records were checked", own_event_checks));
+    check(own_commit_nonzero >= 10, $sformatf("only %0d checked commits carried fragments of ours", own_commit_nonzero));
+    check(own_event_nonzero >= 2, $sformatf("only %0d event rounds carried fragments of ours", own_event_nonzero));
+    $display("        %0d commit records (%0d with fragments of ours), %0d events (%0d rounds with ours) checked",
+             own_commit_checks, own_commit_nonzero, own_event_checks, own_event_nonzero);
 
     // FAULT is sticky: one read at the end covers every test before it.
     csr_expect(REG_FAULT, 32'd0, "FAULT at the end of the run: an internal contract broke somewhere");

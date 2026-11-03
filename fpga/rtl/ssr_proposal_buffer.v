@@ -142,7 +142,12 @@ module ssr_proposal_buffer #
     // How many whole slots are committed right now. Nothing in ssr_dataplane
     // reads it any more - ssr_tx_engine starts a fragment when the first beat
     // is offered, it does not plan a round - but the proposal-ring bench does.
-    output wire [7:0]                                       o_buf_slot_count
+    output wire [7:0]                                       o_buf_slot_count,
+    // The head slot has a beat on the wire (its first leaves on the cycle
+    // ssr_tx_engine admits it). With the slot count and the reader's
+    // consumer this is where the next fragment starts in the ring
+    // (ssr_own_log, local delivery).
+    output wire                                             o_head_started
 );
 
 localparam integer SLOT_BYTE_ADDR_W = $clog2(PROPOSAL_SLOT_BYTES);
@@ -228,6 +233,7 @@ assign o_buf_tx_issue = slot_issue[head_slot];
 assign o_settled = !commit_fire;
 
 assign o_buf_slot_count = {{(8-PW){1'b0}}, committed};
+assign o_head_started   = tx_active_reg && started_reg;
 
 // ---------------------------------------------------------------- transmit side
 // Beat b of the head slot lives in segment b % RAM_SEG_COUNT, at row

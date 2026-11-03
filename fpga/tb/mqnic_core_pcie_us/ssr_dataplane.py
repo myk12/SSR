@@ -25,7 +25,7 @@ import ssr_packet
 # ----------------------------------------------------------
 
 SSR_RB_TYPE     = 0x53535201
-SSR_RB_VERSION  = 0x00000800
+SSR_RB_VERSION  = 0x00000900
 
 # identity and build geometry
 REG_TYPE        = 0x000
@@ -95,9 +95,10 @@ REG_CORE_KICK         = 0x130   # W: any write restarts the watchdog
 # the proposal ring (ssr_proposal_dma_reader). The host owns a ring of
 # 2**depth_log2 entries of one page each. To propose it writes entries at its
 # producer index and then writes the new index to PRODUCER: one MMIO write, the
-# doorbell. CONSUMER says how many entries are whole on the NIC; an entry below
-# it may be overwritten. The same value is in every verdict record
-# (proposal_consumer), so a driver need not read it here.
+# doorbell. CONSUMER says how many entries are whole on the NIC. With local
+# delivery an entry stays the host's until its round is decided: every commit
+# record says which entries its round sent (own_first + frag_count[self]), and
+# NEXT is the next entry to start on the wire (docs/local_delivery.md).
 REG_PROP_CONTROL      = 0x200   # bit 0 enable; W bit 1 flush, bit 2 clear error (one-shot)
 REG_PROP_STATUS       = 0x204   # bit 0 enabled, 1 idle, 2 error, 3 pending
 REG_PROP_ERROR_CODE   = 0x208
@@ -108,6 +109,7 @@ REG_PROP_PRODUCER     = 0x218
 REG_PROP_CONSUMER     = 0x21C
 REG_PROP_FETCH        = 0x220
 REG_PROP_INFLIGHT     = 0x224
+REG_PROP_NEXT         = 0x228   # the ring index of the next entry to start on the wire (local delivery)
 
 # delivery: two host rings - pages as they arrive, verdict records when a round
 # is decided
@@ -352,6 +354,9 @@ class ProposalRing:
 
     async def read_consumer(self) -> int:
         return int(await self.rb.read_dword(REG_PROP_CONSUMER))
+
+    async def read_next(self) -> int:
+        return int(await self.rb.read_dword(REG_PROP_NEXT))
 
     async def read_fetch(self) -> int:
         return int(await self.rb.read_dword(REG_PROP_FETCH))

@@ -16,13 +16,15 @@
  *
  *   0x000  identity and build geometry
  *     0x000 TYPE            RO 0x53535201 ("SSR" + 1), the Corundum rb type
- *     0x004 VERSION         RO 0x00000800 (this map; 0x400 since rev104, docs/rev104.md;
+ *     0x004 VERSION         RO 0x00000900 (this map; 0x400 since rev104, docs/rev104.md;
  *                              0x500: the sound set in the control frame, the stop at a
  *                              round boundary, HALT_SELF_ACK - docs/count_ack.md 11;
  *                              0x600: 1 KiB pages, CFG_PIPE_DEPTH - docs/pipeline.md;
  *                              0x700: the control frame at any offset, CFG_PAY_PRE_END_NS -
  *                              docs/pipeline.md "The control-frame offset x";
- *                              0x800: CFG_ROUND_OFFSET - docs/run_timebase.md)
+ *                              0x800: CFG_ROUND_OFFSET - docs/run_timebase.md;
+ *                              0x900: local delivery, the record's own_first and the
+ *                              events' sent counts, PROP_NEXT - docs/local_delivery.md)
  *     0x008 NEXT_PTR        RO 0: no further register blocks
  *     0x00C SCRATCH         RW nothing reads it; a bus sanity check
  *     0x010 NODE            RO CFG_NODE as configured (the driver's identity read)
@@ -150,6 +152,8 @@
  *     0x21C PROP_CONSUMER   RO entries whole on the NIC
  *     0x220 PROP_FETCH      RO reads issued
  *     0x224 PROP_INFLIGHT   RO
+ *     0x228 PROP_NEXT       RO the ring index of the next entry to start on the wire
+ *                              (ssr_own_log): entries below it have been sent
  *
  *   0x300  delivery to the host (payload stage, writers, presence, verdict)
  *     0x300 DLV_CONTROL     RW bit 0 payload DMA, bit 1 verdict DMA
@@ -337,6 +341,7 @@ module ssr_csr #
     input  wire [31:0]                  i_prop_consumer,
     input  wire [31:0]                  i_prop_fetch,
     input  wire [31:0]                  i_prop_inflight,
+    input  wire [31:0]                  i_prop_next,
     input  wire [31:0]                  i_prop_reads,
     input  wire [31:0]                  i_prop_read_errors,
 
@@ -400,7 +405,7 @@ localparam integer MAX_FRAGS  = 1 << (P_REGION_SHIFT_MAX - P_PAGE_SHIFT);
 // The tracker holds four rounds: R's counts stay readable until R+D's decision
 // only for D <= 3 (ssr_presence_tracker, docs/pipeline.md).
 localparam integer PIPE_MAX   = (P_PIPE_MAX_DEPTH < 1) ? 1 : (P_PIPE_MAX_DEPTH > 3) ? 3 : P_PIPE_MAX_DEPTH;
-localparam [31:0] RB_VERSION = 32'h00000800;   // 0x800: CFG_ROUND_OFFSET (docs/run_timebase.md)
+localparam [31:0] RB_VERSION = 32'h00000900;   // 0x900: local delivery (docs/local_delivery.md)
                                                 // (0x700: the control frame at any offset, CFG_PAY_PRE_END_NS, rev107)
                                                 // (0x600: 1 KiB pages, CFG_PIPE_DEPTH, rev106)
                                                 // (0x500: sound set in the control frame, boundary stop)
@@ -520,7 +525,7 @@ always @(posedge clk) begin
             // read-only registers take the write and ignore it
             12'h000, 12'h004, 12'h008, 12'h010, 12'h014, 12'h018, 12'h01C, 12'h020, 12'h024, 12'h028, 12'h02C,
             12'h104, 12'h118, 12'h11C, 12'h120, 12'h124, 12'h128,
-            12'h204, 12'h208, 12'h21C, 12'h220, 12'h224,
+            12'h204, 12'h208, 12'h21C, 12'h220, 12'h224, 12'h228,
             12'h304, 12'h318, 12'h31C: ;
 
             default: reg_wr_ack <= 1'b0;
@@ -597,6 +602,7 @@ always @(posedge clk) begin
             12'h21C: reg_rd_data <= i_prop_consumer;
             12'h220: reg_rd_data <= i_prop_fetch;
             12'h224: reg_rd_data <= i_prop_inflight;
+            12'h228: reg_rd_data <= i_prop_next;
 
             12'h300: reg_rd_data <= {30'd0, o_ver_enable, o_pay_enable};
             12'h304: reg_rd_data <= {16'd0, i_tag_high_water, i_unit_idle};

@@ -99,6 +99,7 @@ SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_tx_mux.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_rx_demux.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_proposal_dma_reader.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_proposal_buffer.v
+SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_own_log.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_payload_stage.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_payload_dma_writer.v
 SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_dma_tag_pool.v

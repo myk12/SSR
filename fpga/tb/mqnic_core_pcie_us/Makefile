@@ -67,6 +67,7 @@ VERILOG_SOURCES += ../../rtl/ssr_tx_mux.v
 VERILOG_SOURCES += ../../rtl/ssr_rx_demux.v
 VERILOG_SOURCES += ../../rtl/ssr_proposal_dma_reader.v
 VERILOG_SOURCES += ../../rtl/ssr_proposal_buffer.v
+VERILOG_SOURCES += ../../rtl/ssr_own_log.v
 VERILOG_SOURCES += ../../rtl/ssr_payload_stage.v
 VERILOG_SOURCES += ../../rtl/ssr_payload_dma_writer.v
 VERILOG_SOURCES += ../../rtl/ssr_dma_tag_pool.v

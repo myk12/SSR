@@ -133,8 +133,20 @@ module ssr_verdict_dma_writer #
     input  wire [7:0]                       i_event_used_set,
     input  wire [63:0]                      i_event_row,
     input  wire [31:0]                      i_run_id,
-    // ssr_proposal_dma_reader's consumer index, sampled when the record is built.
-    input  wire [31:0]                      i_prop_consumer,
+    /*
+     * Local delivery (ssr_own_log, docs/local_delivery.md): a commit's
+     * own_first, taken with the decision; an event's own_first and the counts
+     * of the rounds it leaves unjudged, for the head event (o_head_*), valid
+     * once the head has waited EVENT_SETTLE cycles. o_hold: a halt or leave is
+     * queued, so ssr_own_log keeps its latches as they are until it is written.
+     */
+    input  wire [31:0]                      i_commit_own_first,
+    input  wire [31:0]                      i_event_own_first,
+    input  wire [31:0]                      i_event_own_counts,
+    output wire [1:0]                       o_head_kind,
+    output wire [7:0]                       o_head_reason,
+    output wire [63:0]                      o_head_round_id,
+    output wire                             o_hold,
 
     /*
      * The fence, from ssr_payload_dma_writer.
@@ -223,6 +235,7 @@ reg [1:0]  q_kind   [0:QUEUE_DEPTH-1];
 reg [7:0]  q_reason [0:QUEUE_DEPTH-1];
 reg [7:0]  q_wit    [0:QUEUE_DEPTH-1];
 reg [63:0] q_row    [0:QUEUE_DEPTH-1];
+reg [31:0] q_own    [0:QUEUE_DEPTH-1];   // a commit's own_first
 reg [QW:0] q_wr_reg = 0, q_rd_reg = 0;      // one extra bit tells full from empty
 
 wire [QW:0] q_count = q_wr_reg - q_rd_reg;
@@ -244,7 +257,20 @@ wire [1:0]  head_kind  = q_kind[q_rd_reg[QW-1:0]];
 wire [7:0]  head_reason= q_reason[q_rd_reg[QW-1:0]];
 wire [7:0]  head_wit   = q_wit[q_rd_reg[QW-1:0]];
 wire [63:0] head_row   = q_row[q_rd_reg[QW-1:0]];
+wire [31:0] head_own   = q_own[q_rd_reg[QW-1:0]];
 wire        head_event = (head_kind != 2'd0);
+
+// Local delivery: the head event's rounds go to ssr_own_log; a halt or leave
+// in the queue holds its latches (counted from the cycle it is pushed).
+localparam integer EVENT_SETTLE = 8;   // cycles: a fragment admitted on the event's cycle has reached NEXT
+reg  [3:0]  settle_reg   = 4'd0;
+reg  [QW:0] hold_cnt_reg = 0;
+wire push_hold = q_push && i_event_valid && (i_event_kind == 2'd1 || i_event_kind == 2'd2);
+wire head_hold = (head_kind == 2'd1 || head_kind == 2'd2);
+assign o_head_kind     = head_kind;
+assign o_head_reason   = head_reason;
+assign o_head_round_id = head_round;
+assign o_hold          = (hold_cnt_reg != 0) || push_hold;
 
 // ---------------------------------------------------------------- the FSM
 localparam [1:0] S_IDLE  = 2'd0,   // nothing queued, or disabled
@@ -257,7 +283,7 @@ reg [63:0] seq_reg   = 64'd0;
 
 wire [UNIT_SEL_W-1:0] head_unit = head_round[UNIT_SEL_W-1:0];
 // An event has no pages: its fence is always open.
-wire                  fence_open = head_event || i_unit_idle[head_unit];
+wire                  fence_open = head_event ? (settle_reg == 4'd0) : i_unit_idle[head_unit];
 
 // ssr_presence_tracker is asked about the head round. The answer is used on the
 // cycle the fence opens, and only then.
@@ -282,9 +308,10 @@ always @* begin
     record_next[SSRV_OFF_USED_SET*8    +: 8]  = head_used;
     record_next[SSRV_OFF_NODE_COUNT*8  +: 8]  = i_cfg_node_count;
     record_next[SSRV_OFF_SELF_INDEX*8  +: 8]  = i_cfg_node_id;
-    record_next[SSRV_OFF_PROP_CONSUMER*8 +: 32] = be32(i_prop_consumer);
+    record_next[SSRV_OFF_OWN_FIRST*8    +: 32] = be32(head_event ? i_event_own_first : head_own);
     record_next[SSRV_OFF_DECIDE_TS*8    +: 32] = be32({2'b10, head_tod[29:0]});
-    record_next[SSRV_OFF_LANDED_TS*8    +: 32] = head_event ? 32'd0 : be32(i_q_landed_ts);
+    // an event's 48..51: sent(U) .. sent(U+3), one byte each (ssr_verdict.vh)
+    record_next[SSRV_OFF_LANDED_TS*8    +: 32] = head_event ? be32(i_event_own_counts) : be32(i_q_landed_ts);
     record_next[SSRV_OFF_LAST_FRAG_TS*8 +: 32] = (!head_event && i_q_hit) ? be32(i_q_last_frag_ts) : 32'd0;
     record_next[SSRV_OFF_LAST_CTRL_TS*8 +: 32] = head_event ? 32'd0 : be32(head_ctrl);
     // A commit's counts are the tracker's, masked by the set it compared
@@ -335,22 +362,28 @@ always @(posedge clk) begin
         q_reason[q_wr_reg[QW-1:0]]<= i_event_valid ? i_event_reason   : 8'd0;
         q_wit[q_wr_reg[QW-1:0]]   <= i_event_valid ? i_event_witness  : 8'd0;
         q_row[q_wr_reg[QW-1:0]]   <= i_event_valid ? i_event_row      : 64'd0;
+        q_own[q_wr_reg[QW-1:0]]   <= i_event_valid ? 32'd0            : i_commit_own_first;
         q_wr_reg <= q_wr_reg + 1;
     end
     if (q_drop) overflow_count_reg <= overflow_count_reg + 32'd1;
+    // (a held event leaving on this very cycle is accounted for in S_FENCE below)
+    if (push_hold) hold_cnt_reg <= hold_cnt_reg + 1;
 
     case (state_reg)
         S_IDLE: begin
             if (!q_empty && i_enable) state_reg <= S_FENCE;
+            settle_reg <= EVENT_SETTLE[3:0];
         end
 
         S_FENCE: begin
+            if (settle_reg != 4'd0) settle_reg <= settle_reg - 4'd1;
             if (fence_open) begin
                 record_reg     <= record_next;
                 desc_addr_reg  <= i_ring_base + ring_offset;
                 desc_valid_reg <= 1'b1;
                 if (!head_event && !i_q_hit) stale_count_reg <= stale_count_reg + 32'd1;
                 state_reg <= S_DESC;
+                if (head_hold) hold_cnt_reg <= hold_cnt_reg - 1 + (push_hold ? 1 : 0);
             end
         end
 
@@ -375,6 +408,8 @@ always @(posedge clk) begin
     if (rst) begin
         q_wr_reg           <= 0;
         q_rd_reg           <= 0;
+        hold_cnt_reg       <= 0;
+        settle_reg         <= 4'd0;
         state_reg          <= S_IDLE;
         seq_reg            <= 64'd0;
         desc_valid_reg     <= 1'b0;

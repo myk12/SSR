@@ -381,6 +381,17 @@ long ssr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&ssr->prop_lock);
 		return 0;
 	}
+	case SSR_IOC_POST_OUTCOME: {
+		struct ssr_outcome o;
+		int ret;
+
+		if (copy_from_user(&o, uarg, sizeof(o)))
+			return -EFAULT;
+		mutex_lock(&ssr->lock);
+		ret = ssr_outcome_post(ssr, &o);
+		mutex_unlock(&ssr->lock);
+		return ret;
+	}
 	case SSR_IOC_SET_RX_BATCH: {
 		u32 n;
 

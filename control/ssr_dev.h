@@ -8,7 +8,22 @@
  *   zero-copy path ssr_dev_map(), then ssr_zc_propose() (= ssr_zc_post() +
  *                  ssr_zc_doorbell()) writes the ring entry and the doorbell from user space, ssr_zc_poll() finds the next
  *                  record in the mapped verdict ring, ssr_zc_page() addresses a
- *                  page in the mapped payload ring. No syscall on the fast path.
+ *                  page in the mapped payload ring, ssr_zc_own() one of our own
+ *                  committed pieces in the proposal ring (LOCAL DELIVERY), and
+ *                  ssr_zc_done() gives a record's entries back. No syscall on the fast path.
+ *
+ * LOCAL DELIVERY (docs/local_delivery.md). The NIC never writes our own
+ * fragments back: a commit record names them (own_first .. + frag_count[self]
+ * - 1 of the proposal ring) and the application reads them where it wrote
+ * them. So an entry is the producer's again only once its round is decided
+ * and the application is done with the record: call ssr_zc_done() for EVERY
+ * record ssr_zc_poll() returns, in order. A HALT or LEAVE leaves up to four
+ * rounds sent but not judged here; ssr_zc_poll() copies their pieces aside
+ * (the entries are free once the event is done) and later returns one record
+ * of kind SSR_VERDICT_KIND_OUTCOME a round, when the control plane has posted
+ * what became of it (the outcome ring): frag_count[self] of own_sent[0]
+ * committed, reason SSR_OUTCOME_*; ssr_zc_own() reads its pieces, ssr_zc_done()
+ * drops them.
  *
  * Every function returns 0 or a size on success and -errno on failure.
  */
@@ -34,11 +49,8 @@ struct ssr_dev {
 	uint8_t *prop_ring;
 	uint8_t *pay_ring;
 	uint8_t *ver_ring;
+	const struct ssr_outcome *out_ring;   /* the outcome ring (ssr_uapi.h), read-only */
 	volatile uint32_t *regs;    /* the SSR register page, 4 KiB, uncached */
-	int zc_room_from_records;   /* 1: a full ring is judged from the records' consumer, and
-	                             * PROP_CONSUMER (a PCIe read, 1-2 us) is read only on every 16th
-	                             * consecutive full: an open-loop producer rejecting at 1 us
-	                             * intervals fell behind its schedule on the register reads */
 
 	/* The producer's fields and the consumer's on cache lines of their own: in
 	 * one line (with the ring pointers the poller reads), a consumer spinning
@@ -47,11 +59,17 @@ struct ssr_dev {
 	 * (perf on -12, 2026-10-12), which was taken for the NIC's. */
 	uint32_t zc_producer __attribute__((aligned(64)));  /* entries written (ssr_zc_post) */
 	uint32_t zc_rung;           /* what the doorbell last told the NIC: PROP_PRODUCER */
-	uint32_t zc_full_streak;
 
-	/* the consumer's (ssr_zc_poll); zc_consumer is also read by the producer,
-	 * written once a record */
-	uint32_t zc_consumer __attribute__((aligned(64)));  /* last CONSUMER seen (from a record or the register) */
+	/* the consumer's (ssr_zc_poll, ssr_zc_done); zc_free is also read by the
+	 * producer, written once a record */
+	uint32_t zc_free __attribute__((aligned(64)));      /* entries below are the producer's again (ssr_zc_done) */
+	uint32_t zc_seen_end;       /* own_first + frag_count[self] of the last commit polled */
+	uint64_t zc_own_gap;        /* entries freed with no record naming them: lost records, a flush */
+	uint64_t zc_out_next;       /* the outcome ssr_zc_poll() waits for */
+	struct ssr_own_pending *zc_pend;   /* rounds a HALT / LEAVE left open, their pieces copied */
+	uint32_t zc_pend_n;
+	uint64_t zc_pend_lost;      /* open rounds dropped: more than SSR_OWN_PENDING_MAX at once */
+	uint8_t zc_out_raw[64];     /* an OUTCOME record as ssr_zc_poll()'s raw */
 	uint64_t zc_next_seq;       /* the record ssr_zc_poll() waits for */
 	uint64_t zc_lapped;         /* records the ring overwrote before we read them (ssr_zc_poll) */
 	uint32_t zc_torn_streak;    /* polls of one record judged torn; past 1000 it is taken as is */
@@ -61,6 +79,15 @@ struct ssr_dev {
 	uint64_t zc_torn;           /* records seen with the new seq but the old body, re-read later */
 };
 
+/* A round a HALT or LEAVE left open, with its pieces (ssr_zc_poll copies them). */
+#define SSR_OWN_PENDING_MAX 64
+struct ssr_own_pending {
+	uint64_t round_id;
+	uint32_t run_id;
+	uint32_t own_first;
+	uint32_t sent;
+	uint8_t *bytes;             /* sent x SSR_PROPOSAL_PIECE_BYTES */
+};
 /* A decoded verdict record, host order. */
 struct ssr_record {
 	uint64_t round_id;
@@ -71,12 +98,15 @@ struct ssr_record {
 	uint8_t node_count;
 	uint8_t self_index;
 	uint16_t frag_count[SSR_VERDICT_MAX_NODES];
-	uint32_t prop_consumer;
+	uint32_t own_first;         /* our first proposal-ring entry of the round (of U for a HALT / LEAVE) */
+	uint8_t own_sent[4];        /* a commit: [0] = frag_count[self]; a HALT / LEAVE: what U .. U+3 sent;
+	                             * an OUTCOME: [0] what its round sent */
 	/* SSR_VERDICT_KIND_*: a commit, or one of the core's other state changes
-	 * in the same stream (a halt, a leave, a join; count_ack.md 12). Only a
-	 * commit has pages; a halt's frag_count is its row. */
+	 * in the same stream (a halt, a leave, a join; count_ack.md 12), or an
+	 * OUTCOME (the library's, from the outcome ring). Only a commit has
+	 * pages; a halt's frag_count is its row. */
 	uint8_t kind;
-	uint8_t reason;             /* halt reason or SSR_LEAVE_* */
+	uint8_t reason;             /* halt reason, SSR_LEAVE_*, or an OUTCOME's SSR_OUTCOME_* */
 	uint8_t used_set;           /* the sound set the decision compared under */
 };
 
@@ -103,6 +133,8 @@ int ssr_dev_wait_running(struct ssr_dev *d, uint32_t run_id, int timeout_ms);
  * (or falls) more than a ring behind, whose expected record is long gone. */
 int ssr_dev_reset_cursor(struct ssr_dev *d);
 int ssr_dev_prop_flush(struct ssr_dev *d);
+/* The control plane (ssrd): one round a HALT / LEAVE left open is settled. */
+int ssr_dev_post_outcome(struct ssr_dev *d, const struct ssr_outcome *o);
 int ssr_dev_prop_clear_error(struct ssr_dev *d);
 void ssr_record_decode(const uint8_t *raw, struct ssr_record *r);
 
@@ -128,7 +160,7 @@ int ssr_dev_map(struct ssr_dev *d);
  * cursor of its own. */
 int ssr_dev_map_observer(struct ssr_dev *d);
 void ssr_dev_unmap(struct ssr_dev *d);
-/* Entries free in the proposal ring right now (reads the CONSUMER register). */
+/* Entries free in the proposal ring: those ssr_zc_done() has given back. */
 uint32_t ssr_zc_room(struct ssr_dev *d);
 /* Write one piece (1..SSR_PROPOSAL_PIECE_BYTES, 960) into the next entry and ring the doorbell.
  * -EAGAIN if the ring is full. */
@@ -142,8 +174,17 @@ int ssr_zc_propose(struct ssr_dev *d, const void *piece, size_t len);
 int ssr_zc_post(struct ssr_dev *d, const void *piece, size_t len);
 void ssr_zc_doorbell(struct ssr_dev *d);
 /* The next record, if it has landed: fills *r, advances the cursor, returns 1;
- * returns 0 if not yet. raw, if not NULL, receives a pointer to the 64 bytes. */
+ * returns 0 if not yet. raw, if not NULL, receives a pointer to the 64 bytes.
+ * An OUTCOME for a round a HALT / LEAVE left open comes before the next record. */
 int ssr_zc_poll(struct ssr_dev *d, struct ssr_record *r, const uint8_t **raw);
+/* Our own piece i (0 .. frag_count[self] - 1) of a commit, in the proposal
+ * ring; or of an OUTCOME (0 .. own_sent[0] - 1, committed below
+ * frag_count[self]), from the copy. 960 bytes, NULL if there is none. */
+const uint8_t *ssr_zc_own(struct ssr_dev *d, const struct ssr_record *r, uint32_t i);
+/* The application is done with r (every record ssr_zc_poll returned, in
+ * order): a commit's or event's entries go back to the producer, an
+ * OUTCOME's copy is dropped. */
+void ssr_zc_done(struct ssr_dev *d, const struct ssr_record *r);
 /* Whether ssr_zc_poll() would find a record now (its seq field has landed), without
  * consuming it or touching the cursor: for a poller that takes a lock only when there
  * is something to read (ssrd's observer). */

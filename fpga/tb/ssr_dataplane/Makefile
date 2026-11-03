@@ -77,7 +77,12 @@ tb_ssr_rx_demux_SRC = $(RTL_DIR)/ssr_rx_demux.v $(AXIS_FIFO)
 # host ring and a read engine that completes out of order.
 tb_ssr_proposal_ring_SRC = $(RTL_DIR)/ssr_proposal_dma_reader.v $(RTL_DIR)/ssr_csr.v $(RTL_DIR)/ssr_proposal_buffer.v $(PSDPRAM)
 
-UNIT_BENCHES = tb_ssr_core_timing tb_ssr_dma_tag_pool tb_ssr_payload_stage \
+# ssr_own_log: which proposal-ring entries each round sent (local delivery,
+# docs/local_delivery.md): own_first per round and the event's counts, every
+# event kind and pipeline depth, against sums the bench computes.
+tb_ssr_own_log_SRC = $(RTL_DIR)/ssr_own_log.v
+
+UNIT_BENCHES = tb_ssr_own_log tb_ssr_core_timing tb_ssr_dma_tag_pool tb_ssr_payload_stage \
                tb_ssr_payload_dma_writer tb_ssr_presence_tracker \
                tb_ssr_verdict_dma_writer tb_ssr_tx_engine tb_ssr_rx_engine \
                tb_ssr_rx_demux tb_ssr_proposal_ring
@@ -102,6 +107,7 @@ SSR_DATAPLANE_SRC = $(RTL_DIR)/ssr_dataplane.v \
                     $(RTL_DIR)/ssr_rx_demux.v $(CORUNDUM_DIR)/fpga/lib/axis/rtl/axis_fifo.v \
                     $(RTL_DIR)/ssr_proposal_dma_reader.v \
                     $(RTL_DIR)/ssr_proposal_buffer.v \
+                    $(RTL_DIR)/ssr_own_log.v \
                     $(RTL_DIR)/ssr_payload_stage.v \
                     $(RTL_DIR)/ssr_payload_dma_writer.v \
                     $(RTL_DIR)/ssr_dma_tag_pool.v \
@@ -142,7 +148,7 @@ regress: SSR_WAVE :=
 regress: elab tb_ssr_core_timing tb_ssr_core_protocol tb_ssr_dma_tag_pool \
          tb_ssr_payload_stage tb_ssr_payload_dma_writer tb_ssr_presence_tracker \
          tb_ssr_verdict_dma_writer tb_ssr_tx_engine tb_ssr_rx_demux tb_ssr_rx_engine \
-         tb_ssr_proposal_ring tb_ssr_dataplane tb_ssr_dataplane_node1
+         tb_ssr_proposal_ring tb_ssr_own_log tb_ssr_dataplane tb_ssr_dataplane_node1
 	@echo "=================================================="
 	@echo "🟢 regression suite complete"
 	@echo "=================================================="

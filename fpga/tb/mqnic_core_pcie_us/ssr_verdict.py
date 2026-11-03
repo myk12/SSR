@@ -25,7 +25,12 @@ record - 64 bytes that say which of those pages the host may now read.
         23     1  self_index    this node's index: which region is its own
         24    16  frag_count[0..7]  2 bytes each: the COMMITTED PREFIX - pages
                                0..frag_count[k]-1 of node k's region are decided
-        40     4  proposal_consumer  the proposal ring's consumer index
+        40     4  own_first     local delivery: the proposal-ring index of this
+                               node's first fragment of the round; its fragments
+                               are own_first .. + frag_count[self_index] - 1
+                               (on a JOIN the next entry to go; on a HALT /
+                               LEAVE own_first(U) of the first unjudged round U,
+                               and bytes 48..51 = sent(U) .. sent(U+3))
     ---------------- reserved ----------------
         44    20  zero.
 
@@ -64,7 +69,8 @@ OFF_PRESENT_SET = 21
 OFF_NODE_COUNT = 22
 OFF_SELF_INDEX = 23
 OFF_FRAG_COUNTS = 24      # 2 bytes per node, node k at OFF_FRAG_COUNTS + 2*k
-OFF_PROP_CONSUMER = 40    # u32: the proposal ring's consumer index (flow control)
+OFF_OWN_FIRST = 40        # u32: our first proposal-ring entry of the round (local delivery)
+OFF_EVENT_SENT = 48       # HALT / LEAVE: sent(U) .. sent(U+3), a byte each
 # the latency probe: 4-byte stamps as in ssr_packet.py (ts_ns decodes them)
 OFF_DECIDE_TS = 44        # when the core committed
 OFF_LANDED_TS = 48        # when the round's last payload page landed (its DMA completion)
@@ -89,7 +95,7 @@ PAGE_PAYLOAD_OFFSET = 64  # the frame header sits on top of every page
 MAX_NODES = 8
 
 # round_id Q, seq Q, run_id I, commit_set B, present_set B, node_count B,
-# self_index B, then 8 counts H, then proposal_consumer I
+# self_index B, then 8 counts H, then own_first I
 RECORD_FIELDS = struct.Struct("!QQIBBBB" + "H" * MAX_NODES + "I")
 RECORD_USED_BYTES = RECORD_FIELDS.size          # 44
 
@@ -107,7 +113,8 @@ class VerdictRecord:
     node_count: int
     self_index: int
     frag_counts: tuple[int, ...]    # MAX_NODES entries
-    proposal_consumer: int = 0      # the proposal ring's consumer when written
+    own_first: int = 0              # our first proposal-ring entry of the round
+    event_sent: tuple[int, ...] = ()  # HALT / LEAVE: sent(U) .. sent(U+3)
     # the probe stamps, ns within the PHC's second (None: not written)
     decide_ts: int | None = None
     landed_ts: int | None = None
@@ -158,13 +165,13 @@ def record_offset(seq: int, *, verdict_depth_log2: int) -> int:
 
 def encode(*, round_id: int, seq: int, run_id: int, commit_set: int,
            present_set: int, node_count: int, self_index: int,
-           frag_counts, proposal_consumer: int = 0) -> bytes:
+           frag_counts, own_first: int = 0) -> bytes:
     """One complete 64-byte record, reserved bytes zeroed."""
     counts = list(frag_counts) + [0] * (MAX_NODES - len(frag_counts))
     if len(counts) != MAX_NODES:
         raise ValueError(f"at most {MAX_NODES} counts, got {len(frag_counts)}")
     rec = RECORD_FIELDS.pack(round_id, seq, run_id, commit_set, present_set,
-                             node_count, self_index, *counts, proposal_consumer)
+                             node_count, self_index, *counts, own_first)
     assert len(rec) == RECORD_USED_BYTES
     return rec + b"\x00" * (RECORD_BYTES - RECORD_USED_BYTES)   # stamps unwritten, reserved zero
 
@@ -177,7 +184,7 @@ def decode(raw: bytes) -> VerdictRecord:
     fields = RECORD_FIELDS.unpack(raw[:RECORD_USED_BYTES])
     round_id, seq, run_id, commit_set, present_set, node_count, self_index = fields[:7]
     frag_counts = fields[7:7 + MAX_NODES]
-    proposal_consumer = fields[7 + MAX_NODES]
+    own_first = fields[7 + MAX_NODES]
 
     if node_count > MAX_NODES:
         raise ValueError(f"record claims {node_count} nodes, the format holds {MAX_NODES}")
@@ -188,7 +195,8 @@ def decode(raw: bytes) -> VerdictRecord:
     return VerdictRecord(round_id=round_id, seq=seq, run_id=run_id,
                          commit_set=commit_set, present_set=present_set,
                          node_count=node_count, self_index=self_index,
-                         frag_counts=frag_counts, proposal_consumer=proposal_consumer,
+                         frag_counts=frag_counts, own_first=own_first,
+                         event_sent=tuple(raw[OFF_EVENT_SENT:OFF_EVENT_SENT + 4]) if raw[OFF_KIND] in (KIND_HALT, KIND_LEAVE) else (),
                          decide_ts=ts(OFF_DECIDE_TS), landed_ts=ts(OFF_LANDED_TS),
                          last_frag_ts=ts(OFF_LAST_FRAG_TS), last_ctrl_ts=ts(OFF_LAST_CTRL_TS),
                          kind=raw[OFF_KIND], reason=raw[OFF_REASON], used_set=raw[OFF_USED_SET])

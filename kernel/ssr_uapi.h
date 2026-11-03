@@ -23,17 +23,27 @@
  *                           rounds that are already decided, each a delivery
  *                           at an 8-byte-aligned offset (SSR_DLV_SIZE), as many
  *                           as fit in cap; it waits only for the first.
+ *                           Our own committed pieces are in it too (LOCAL
+ *                           DELIVERY, docs/local_delivery.md): copied from the
+ *                           proposal ring, where the NIC read them, not from
+ *                           the payload ring, which never holds them.
  *                           An event record (HALT / LEAVE / JOIN,
  *                           record[SSR_VERDICT_OFF_KIND] != 0) comes back the
- *                           same way with every node_len 0; a halt's frag_count
- *                           is its row, not pages.
+ *                           same way; a halt's frag_count is its row, not
+ *                           pages. A HALT or LEAVE carries, as our node's
+ *                           bytes, the pieces of the rounds it left unjudged
+ *                           (own_sent[] a round): their outcome comes later as
+ *                           an OUTCOME delivery (SSR_VERDICT_KIND_OUTCOME, no
+ *                           bytes) once the control plane knows it.
  *     poll()                POLLIN when read() would not block.
  *
  *   THE ZERO-COPY PATH              mmap() + SSR_IOC_GET_INFO
  *     The three rings and the register page are mapped into the process at the
  *     offsets GET_INFO reports. The application writes entries itself, rings
  *     the doorbell with one 32-bit store to the mapped PROP_PRODUCER register,
- *     polls the verdict ring's seq field and reads pages in place.
+ *     polls the verdict ring's seq field and reads pages in place - and its
+ *     own committed pieces in the proposal ring, where it wrote them; an entry
+ *     is its own again only once its round is decided (docs/local_delivery.md).
  *
  * Both paths share the driver's rings. The kernel path keeps its own cursor
  * into the verdict ring; a zero-copy application keeps its own. Nothing in the
@@ -57,6 +67,7 @@
 #define SSR_MMAP_PAY_RING       0x10000000ULL   /* pay_ring_bytes; in use 2^pay_depth_log2 * N regions of 2^region_shift */
 #define SSR_MMAP_VER_RING       0x20000000ULL   /* 2^ver_depth_log2 records of 64 B */
 #define SSR_MMAP_REGS           0x30000000ULL   /* the SSR register page, 4 KiB, uncached */
+#define SSR_MMAP_OUTCOME        0x40000000ULL   /* the outcome ring: one page, SSR_OUTCOME_SLOTS x struct ssr_outcome */
 
 struct ssr_info {
 	__u32 node_id;
@@ -183,7 +194,12 @@ struct ssr_counters {
  * What read() returns: this header, then payload. node_off[k] / node_len[k]
  * locate node k's committed bytes after the header (the pages' payloads
  * concatenated, each cut at the length its frame header carried). Our own
- * node has len 0: the host proposed those bytes itself.
+ * node's are the committed proposal-ring entries own_first .. + frag_count[self]
+ * - 1, a whole piece (960 B) each: an entry is sent whole, zero-padded.
+ * own_sent[]: a commit, own_sent[0] = frag_count[self]; a HALT / LEAVE, the
+ * entries each of rounds U .. U+3 sent (their bytes are ours in this delivery,
+ * in that order); an OUTCOME, own_sent[0] = what its round sent and
+ * frag_count[self] what of it committed.
  */
 /* One delivery's bytes in a batched read(): the next starts at the next multiple of 8. */
 #define SSR_DLV_SIZE(d)         ((sizeof(struct ssr_delivery) + (d)->total_len + 7) & ~(size_t)7)
@@ -198,7 +214,8 @@ struct ssr_delivery {
 	__u8  node_count;
 	__u8  self_index;
 	__u16 frag_count[8];
-	__u32 prop_consumer;
+	__u32 own_first;            /* our first proposal-ring entry of the round (of U for an event) */
+	__u8  own_sent[4];
 	__u32 node_off[8];
 	__u32 node_len[8];
 	__u32 total_len;            /* sum of node_len */
@@ -222,6 +239,36 @@ struct ssr_delivery {
 								    * node leaves at a boundary; 0 off */
 #define SSR_IOC_KICK            _IO(SSR_IOC_MAGIC, 0x0f)     /* restart the watchdog (the control plane, periodically) */
 #define SSR_IOC_SET_RX_BATCH    _IOW(SSR_IOC_MAGIC, 0x10, __u32)   /* read() returns up to this many rounds (1..64) */
+#define SSR_IOC_POST_OUTCOME    _IOW(SSR_IOC_MAGIC, 0x11, struct ssr_outcome)   /* the control plane: a round settled */
+
+/*
+ * THE OUTCOME RING (local delivery, docs/local_delivery.md). A HALT or LEAVE
+ * leaves up to four rounds this node sent in but never judged; their outcome
+ * is the control plane's to find (a peer's commit record, a recovery decision,
+ * or a new log). ssrd posts one entry a round (SSR_IOC_POST_OUTCOME); the
+ * application maps the page (SSR_MMAP_OUTCOME) and polls it like the verdict
+ * ring, seq for freshness (slots primed with ~0, seq from 0), or gets each one
+ * from read() as an OUTCOME delivery. Our entries own_first .. + committed - 1
+ * of the round are in the log; own_first + committed .. + sent - 1 were sent
+ * and are not (they failed: proposing them again is the application's call).
+ */
+#define SSR_OUTCOME_SLOTS       64
+#define SSR_OUTCOME_COMMITTED   1           /* committed own entries: `committed` of `sent` */
+#define SSR_OUTCOME_CUT         2           /* the log ends before this round: none committed */
+#define SSR_OUTCOME_UNKNOWN     3           /* nobody could say (in time): treat as not committed */
+#define SSR_VERDICT_KIND_OUTCOME 4          /* read()'s delivery of one; never written by the NIC */
+struct ssr_outcome {
+	__u64 seq;                  /* assigned by the driver */
+	__u64 run_id;               /* the control plane's 64-bit run id (records carry its low 32 bits) */
+	__u64 round_id;
+	__u32 own_first;
+	__u16 sent;
+	__u16 committed;
+	__u8  outcome;              /* SSR_OUTCOME_* */
+	__u8  pad[7];
+	__u16 frag_count[8];        /* the round's decided counts, where known */
+	__u8  pad2[8];
+};
 
 /* How write() finds room in the proposal ring. Both stay, so the two kernel
  * paths can be measured side by side (the bench's --mode copy / copyfast):

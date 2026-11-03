@@ -9,6 +9,16 @@
  *                    the kernel path as first built)
  *   --mode copyfast  the same, but write() keeps its own producer and reads the
  *                    consumer only when the ring looks full (SSR_TX_MODE_LAZY)
+ *   --mode copybatch copybusy, and write() takes every request already due in
+ *                    one call (up to TX_BATCH; the driver's batched write():
+ *                    one syscall, one lock, one doorbell for them). It never
+ *                    waits to fill a batch: on schedule a batch is one request.
+ *                    read() returns every round already decided (up to
+ *                    RX_BATCH, SSR_IOC_SET_RX_BATCH), and the reader polls
+ *                    it with O_NONBLOCK instead of being woken by the
+ *                    driver's poller. What is left is the copy itself
+ *                    (2026-10-13, 2 us rounds: copybusy saturated at ~35 %
+ *                    by write(), copybatch at ~60-65 % by the reader's copy)
  *   --mode copybusy  copyfast, and read() is woken by a poller that spins
  *                    instead of sleeping 5-10 us between looks (the module's
  *                    poll_us = 0, set for the run and restored after it), the
@@ -19,7 +29,8 @@
  *                 schedule the producer posts the due requests back to back
  *                 and rings once for up to DB_BATCH of them (main loop)
  *
- * A REQUEST IS ONE FRAGMENT. The bench proposes whole 1984-byte pieces, each
+ * A REQUEST IS ONE FRAGMENT. The bench proposes whole 960-byte pieces (1984 until
+ * rev105's 2 KiB pages), each
  * standing for a batch of application requests, and every piece starts with
  * the probe header below: an id (node, seq) that names the request on every
  * node, and its timestamps. The application writes t0 and t1; when the
@@ -27,9 +38,9 @@
  * writes t2, t3 and t4 into the same beat on the way (ssr_packet.vh, THE
  * LATENCY PROBE; offsets in ssr_regs.h); the verdict record that commits the
  * piece carries t5; t6 is when this program sees that record. All seven are
- * on the PHC: the hosts' CLOCK_REALTIME is phc2sys's mirror of it, and the
- * PHC's remaining offset from it (the UTC offset, when there is one) is read
- * once at start and taken out.
+ * on the PHC: the host's stamps (t0, t1, t6) are CLOCK_MONOTONIC_RAW mapped
+ * onto this card's PHC by control/ssr_clock.c (a least-squares fit over the
+ * last 100 ms of PHC/raw pairs); no system clock is involved.
  *
  *   t0  app        the request was created (the sender's clock_gettime)
  *   t1  handed     propose() was called: write() / the ring copy and the doorbell
@@ -128,7 +139,9 @@ struct opts {
 	const char *dev;
 	const char *out;
 	const char *series;         /* --series FILE: per-round commits, for the failure plots */
+	const char *series_ms;      /* --series-ms FILE: the same per millisecond (long runs: E11's 30 minutes) */
 	const char *hist;           /* --hist FILE: the whole commit-latency histogram (E1's CDF) */
+	const char *loghash;        /* --loghash FILE: a CRC of the log, per 4096 rounds (local delivery's check) */
 	int zc;
 	const char *mode;           /* zc, copy or copyfast: SUMMARY and the startup line */
 	int activate;
@@ -139,15 +152,20 @@ struct opts {
 	uint64_t interval_ns;       /* open loop: one request every so many ns; 0 = closed loop, as fast as the ring takes them */
 	uint32_t seconds;           /* run this long, then the summary (0: until ^C or --count) */
 	int poisson;                /* exponential inter-arrival times with the interval as the mean */
+	int fail_fast;              /* --fail-fast: at our node's halt / leave, fail what has not gone out (see own_out) */
+	int burst;                  /* --burst K: K requests at each arrival instant, the gaps K x longer (same mean rate) */
 	int verbose;
 	int monitor_s;
 	int enable;                 /* timing on, no run: makes CUR_ROUND visible in --monitor */
 	int pin_cpu;
+	int workers;                /* threads for the peers' requests (zero-copy, no --out); -1: 2 then, else 0 */
+	double lead_in_ms;          /* spinning before the first request (--lead-in-ms, default 300) */
+	uint64_t out_min_ns;        /* --out-min-ns N: CSV lines only for requests of t6 - t0 >= N (the tail alone) */
 };
 
 static struct opts o = {
 	.dev = "/dev/ssr0", .mode = "copy", .membership = 0x7, .rounds_ahead = 2500, .count = 0,
-	.interval_ns = 200000, .pin_cpu = -1,
+	.interval_ns = 200000, .pin_cpu = -1, .workers = -1, .lead_in_ms = 300,
 };
 
 static struct ssr_dev dev;
@@ -194,7 +212,7 @@ static int stamped(const uint8_t *p)
 }
 
 /* ---- histograms ----
- * Every segment goes into a histogram of 10 ns bins up to 4 ms (1.6 MB):
+ * Every segment goes into a histogram of 10 ns bins up to 4 ms (3.2 MB):
  * O(1) per sample, exact percentiles to 10 ns, no allocation and no sort on
  * the consumer's path - sample arrays with a realloc under a lock stalled
  * the consumer for a page fault at a time, and sorting a second of samples
@@ -208,7 +226,7 @@ static int stamped(const uint8_t *p)
 struct hist {
 	uint64_t n, below, above, sum;
 	int64_t min, max;
-	uint32_t bins[HIST_BINS];
+	uint64_t bins[HIST_BINS];   /* 64-bit (2026-11-01): a 24-h run puts ~2e11 hops into ~10 bins; 32 bits wrapped within hours */
 };
 enum { H_COMMIT, H_COMMIT_H, H_PROPOSE, H_APP_NIC, H_NIC_WIRE, H_HOP, H_RX_DECIDE, H_DECIDE_APP, H_TOTAL, H_GAP, H_N };
 static const char *hist_name[H_N] = { "commit latency", "  from hand-over", "propose()", "  app->nic", "  nic->wire", "  hop",
@@ -316,6 +334,56 @@ static void hists_init(void)
 	hist_clear(prod_win[0]); hist_clear(prod_win[1]);
 }
 
+/* The peer workers' state (see "the peers' requests" below): here, for the reporter. */
+struct peer_stats {
+	uint64_t reqs, unstamped, disordered;
+	uint64_t stale;                 /* a worker so far behind that the payload ring may have lapped the page: skipped */
+};
+static struct peer_stats peer_inline;   /* the consumer's, without workers */
+
+struct work {
+	struct ssr_record r;
+	uint64_t t5, t6, t_land, t_lfrag, t_lctrl;
+	const uint8_t *(*page)(void *, uint64_t, uint32_t, uint32_t);
+	void *ctx;
+	volatile int *release;          /* the kernel paths' read buffer: cleared when done; NULL in place (zero-copy) */
+};
+#define WQ_N 16384                      /* records: 33 ms at 2 us rounds */
+#define MAX_WORKERS 8
+struct worker {
+	uint64_t head __attribute__((aligned(64)));     /* written by the consumer */
+	uint64_t dropped;                               /* the queue was full: the consumer's */
+	uint64_t tail __attribute__((aligned(64)));     /* written by the worker */
+	struct peer_stats st;
+	pthread_mutex_t lock __attribute__((aligned(64)));      /* the worker's per record, the reporter's once a second */
+	struct hist *win[2];
+	int active;
+	int cpu;
+	pthread_t tid;
+	struct work q[WQ_N];
+};
+static struct worker *workers;
+static int nworkers;
+static volatile int workers_stop;       /* set once the consumer has finished: drain, then return */
+
+static struct peer_stats peer_sum(uint64_t *dropped)
+{
+	struct peer_stats s = peer_inline;
+	int i;
+
+	if (dropped)
+		*dropped = 0;
+	for (i = 0; i < nworkers; i++) {
+		s.reqs += workers[i].st.reqs;
+		s.unstamped += workers[i].st.unstamped;
+		s.disordered += workers[i].st.disordered;
+		s.stale += workers[i].st.stale;
+		if (dropped)
+			*dropped += workers[i].dropped;
+	}
+	return s;
+}
+
 /* The reporter's turn: swap the windows, return the one just filled. */
 static struct hist *hists_swap(void)
 {
@@ -327,6 +395,19 @@ static struct hist *hists_swap(void)
 	filled = win[active];
 	active ^= 1;
 	pthread_mutex_unlock(&stats_lock);
+	for (int i = 0; i < nworkers; i++) {
+		struct worker *w = &workers[i];
+		struct hist *wf;
+
+		pthread_mutex_lock(&w->lock);
+		wf = w->win[w->active];
+		w->active ^= 1;
+		pthread_mutex_unlock(&w->lock);
+		for (int k = H_APP_NIC; k <= H_TOTAL; k++) {
+			hist_merge(&filled[k], &wf[k]);
+			hist_clear(&wf[k]);
+		}
+	}
 	__atomic_store_n(&prod_swap_req, 1, __ATOMIC_RELEASE);
 	give_up = now_ns() + 2000000;
 	while (__atomic_load_n(&prod_swap_req, __ATOMIC_ACQUIRE) && now_ns() < give_up)
@@ -346,15 +427,42 @@ static struct hist *hists_swap(void)
 /* ---- shared state between the producer and the consumer ---- */
 #define OWN_N 65536                  /* far more than can be in flight */
 static struct probe_hdr own[OWN_N];  /* our requests' headers, by seq: t0 and t1 */
-static uint64_t proposed, committed;
-static uint32_t consumer_base;       /* PROP_CONSUMER when we started: the record's consumer minus
-                                      * this is how many of OUR entries the NIC has taken */
-static uint64_t rejected;            /* open loop: the ring was full, the request was not sent */
+static uint32_t ring_base;           /* the proposal ring's producer when we started: request i is entry ring_base + i */
+/* --fail-fast (2026-10-18, E11, the author): our node knows exactly when it is out of the cluster (its own HALT or
+ * LEAVE record) and exactly which of its requests went out before (TX_PAY_FRAMES). Without it the requests still
+ * in the proposal ring wait until the node is brought back (~5 ms under the incast) and commit then, and the
+ * application sees milliseconds; with it the consumer, at our halt / leave, sets own_out, waits for the producer
+ * to ring what it posted and park, flushes the ring (PROP_FLUSH drops everything not yet on the wire) and fails
+ * those requests at once (aborted_flush); while own_out the producer fails every new request at once (aborted,
+ * like a rejection: no request number), until our JOIN. Failed requests have no latency; they are counted. */
+static volatile int own_out, prod_parked;
+static uint64_t aborted, aborted_flush;
+
+/* Our frames on the wire since the start, from the 32-bit TX_PAY_FRAMES: the consumer adds each 32-bit difference
+ * to a 64-bit count (it reads the register at every halt / leave and every 2^20 records, far fewer frames than
+ * 2^32 apart; the bare difference from the start wrapped at 2^32 frames, 40 minutes at 1.8 M/s). */
+static uint64_t tx_sent64;
+static uint32_t tx_last;
+static uint64_t tx_sent(void)
+{
+	uint32_t r = dev.regs[SSR_REG_TX_PAY_FRAMES / 4];
+
+	tx_sent64 += (uint32_t)(r - tx_last);
+	tx_last = r;
+	return tx_sent64;
+}
 /* How far the producer was behind its schedule when it handed a request:
  * an open-loop measurement is only that if this stays small (t0 is the
  * scheduled time, so a producer behind schedule shows up as latency). */
-static uint64_t sched_late, sched_lag_max;      /* sends > 20 us behind; the worst lag, ns */
-static uint64_t sched_stalls, sched_lag_max_at; /* episodes of lateness (one stall makes many late sends); when the worst was, ns after t0 */
+/* The producer's per-request state, on cache lines of its own, apart from what the consumer reads every
+ * record (ring_base, nworkers sat in the line `proposed` is written in every request: a miss each way per
+ * request, which held a producer that had fallen behind at ~3.3 M/s, below 90 % of 2 us; 2026-11-01). */
+static struct __attribute__((aligned(128))) {   /* a whole number of lines: nothing else in them */
+	uint64_t proposed;
+	uint64_t rejected;               /* open loop: the ring was full, the request was not sent */
+	uint64_t sched_late, sched_lag_max;      /* sends > 20 us behind; the worst lag, ns */
+	uint64_t sched_stalls, sched_lag_max_at; /* episodes of lateness (one stall makes many late sends); when the worst was, ns after t0 */
+} pst;
 /* The producer waits for this: the consumer resets its cursor to the
  * hardware's next record when it starts, and a record written before that
  * is skipped - if it committed one of our first requests, the own-request
@@ -362,29 +470,32 @@ static uint64_t sched_stalls, sched_lag_max_at; /* episodes of lateness (one sta
  * reached its core ~150 us after the producer started; 12 requests, +133 us
  * on every own latency). */
 static int consumer_ready;
-static uint64_t seen_lapped;         /* dev.zc_lapped when the last loss was noticed */
-/* Our own pages never come back, so our requests are matched to records by
- * counting frag_count[self] off in order; a lost record loses its count, and
- * every later latency used to be charged to the wrong request (p50 647 us on
- * -14, 2026-10-06, after one lap). After a loss the count is suspended
- * (own_synced = 0) until it can be set EXACTLY from three consecutive records
- * R-2, R-1, R (prop_consumer c, own fragments F; record R is written ~2 us
- * into round R+1):
- *   c(R-2) == c(R)        the NIC fetched nothing after ~2 us into R-1, so
- *                         every fetch completed long before R-1's cutoff;
- *   F(R-1) == F(R) == 0   nothing of ours went out in R-1 or R, so its slots
- *                         were empty at R-1's window (anything waiting would
- *                         have gone then) and nothing reached R either.
- * Then every entry the NIC has fetched has committed: committed = c(R). At
- * 4000 req/s that holds within a few records; at full load it may not until
- * the load drops. The requests committed in between are not matched
- * (own_unmatched): their latencies are missing, and they are the ones the
- * stall delayed, so a run with own_unmatched > 0 understates its own tail. */
-static int own_synced = 1;
-static uint64_t own_unmatched;
-static struct { uint64_t round; uint32_t c; uint16_t f; } own_prev[2];
-static int own_nprev;
-static uint64_t records_seen, peer_reqs, peer_unstamped, peer_disordered;
+/* LOCAL DELIVERY (docs/local_delivery.md, 2026-11-01): our own requests are named exactly. A commit
+ * record's own_first .. + frag_count[self] - 1 are proposal-ring entries, request number = entry - ring_base,
+ * and they are read back where we wrote them (zero-copy: ssr_zc_own; kernel paths: read() copies them like the
+ * peers'), so each piece's probe header must carry the request number it should: own_bad counts those that do
+ * not (a stale or overwritten entry - the 2026-10-04 MRRS bug would show here). Latency comes from the
+ * delivered piece's own t0 / t1. A HALT or LEAVE leaves rounds open (own_open); each is settled by an OUTCOME
+ * from the control plane: own_late committed late (latency to the outcome, own_late_*_us, not in the
+ * histograms), own_failed not committed, own_unknown nobody could say. own_gap: entries no record named (lost
+ * records, a flush: --fail-fast's are also in aborted_flush). Until 2026-11-01 the bench counted
+ * frag_count[self] off in order and resynchronised heuristically after a loss or halt (own_synced). */
+/* The consumer's per-record and per-request counts, on cache lines of their own: next to the producer's
+ * globals (proposed, sched_late) they cost the producer a miss a request, and a producer behind its schedule
+ * (writing sched_late every request) then stayed behind - at 90 % of 2 us, D = 2 it settled at 3.3 M/s for a
+ * whole run, or lost a third of a second at the start (2026-11-01, perf: the hot loads and stores were these). */
+static struct __attribute__((aligned(128))) {   /* a whole number of lines: nothing else in them */
+	uint64_t committed;
+	uint64_t next;                   /* the request after the last one a record named */
+	uint64_t checked, bad, gap, open, late, failed, unknown, unseen;
+	double late_sum_us, late_max_us;
+	uint64_t records_seen, seen_late, last_record_ns;
+} ost;
+
+static uint64_t own_req(uint32_t entry)
+{
+	return ost.next + (uint64_t)(int64_t)(int32_t)(entry - (uint32_t)(ring_base + ost.next));
+}
 /* Records seen more than 50 us after their decision (normal: 0.5 us): the
  * consumer was off its core for that long. Counted, NOT excluded - they are
  * real latency. (Until 2026-10-05 this flag excluded samples, because then
@@ -392,8 +503,6 @@ static uint64_t records_seen, peer_reqs, peer_unstamped, peer_disordered;
  * mapped from CLOCK_MONOTONIC_RAW nothing steps it, and excluding would only
  * hide the tail.) */
 #define SEEN_LATE_NS 50000
-static uint64_t seen_late;
-static uint64_t last_record_ns;
 
 /* ---- the CSV ----
  * The consumer must never block: the verdict ring laps in 2 ms and a write()
@@ -417,6 +526,13 @@ static void csv_line(uint32_t node, uint32_t seq, uint64_t round, const uint64_t
 
 	if (!out)
 		return;
+	/* --out-min-ns (2026-10-15, the tail floor): only the slow requests, so the bench keeps its normal
+	 * shape (workers, no CSV load) and the lines are rare enough for a lock among the writers */
+	if (o.out_min_ns && (!t[0] || t[6] - t[0] < o.out_min_ns))
+		return;
+	static pthread_mutex_t csv_lock = PTHREAD_MUTEX_INITIALIZER;
+	if (o.out_min_ns)
+		pthread_mutex_lock(&csv_lock);
 	len = snprintf(line, sizeof line, "%u,%u,%" PRIu64, node, seq, round);
 	for (i = 0; i < CSV_T; i++)
 		if (t[i]) len += snprintf(line + len, sizeof line - len, ",%" PRIu64, t[i]);
@@ -428,12 +544,14 @@ static void csv_line(uint32_t node, uint32_t seq, uint64_t round, const uint64_t
 	free_space = CSV_RING - (head - tail);
 	if (free_space <= (size_t)len) {
 		csv_dropped++;
-		return;
+	} else {
+		for (i = 0; i < len; i++)
+			csv_ring[(head + i) % CSV_RING] = line[i];
+		__sync_synchronize();
+		csv_head = head + len;
 	}
-	for (i = 0; i < len; i++)
-		csv_ring[(head + i) % CSV_RING] = line[i];
-	__sync_synchronize();
-	csv_head = head + len;
+	if (o.out_min_ns)
+		pthread_mutex_unlock(&csv_lock);
 }
 
 static void *csv_writer(void *arg)
@@ -463,6 +581,7 @@ static void *csv_writer(void *arg)
  * counted and logged, never taken for a commit - a halt's frag_count is its
  * row, not pages, and counting it as one would mismatch our own requests. */
 static uint64_t ev_halt, ev_leave, ev_join;
+static uint64_t join_round;       /* the last JOIN's effective round (gap_check: the quiet rounds before it) */
 
 /* Rounds this node did not commit (the failure experiments, F1-F6): between
  * two commits the round ids should be consecutive - across a run change too,
@@ -481,14 +600,77 @@ static double since_start_s(void)
 
 static void on_event(const struct ssr_record *r)
 {
-	static const char *kind[] = { "commit", "HALT", "LEAVE", "JOIN" };
+	static const char *kind[] = { "commit", "HALT", "LEAVE", "JOIN", "OUTCOME" };
 
 	if (r->kind == SSR_VERDICT_KIND_HALT) ev_halt++;
 	else if (r->kind == SSR_VERDICT_KIND_LEAVE) ev_leave++;
-	else if (r->kind == SSR_VERDICT_KIND_JOIN) ev_join++;
-	fprintf(stderr, "EVENT t=%.6f %s reason %u round %" PRIu64 " run 0x%x set 0x%02x used 0x%02x seq %" PRIu64 "\n",
-		since_start_s(), r->kind < 4 ? kind[r->kind] : "?", r->reason, r->round_id, r->run_id, r->commit_set,
-		r->used_set, r->seq);
+	else if (r->kind == SSR_VERDICT_KIND_JOIN) {
+		ev_join++, join_round = r->round_id;
+		__atomic_store_n(&own_out, 0, __ATOMIC_RELEASE);   /* our core runs again (--fail-fast) */
+	}
+	if (r->kind == SSR_VERDICT_KIND_HALT || r->kind == SSR_VERDICT_KIND_LEAVE) {
+		/* The rounds it left open: their requests wait for an OUTCOME (local delivery). */
+		uint32_t end = r->own_first, i;
+		uint64_t first = own_req(r->own_first), last;
+
+		for (i = 0; i < 4; i++)
+			end += r->own_sent[i];
+		last = own_req(end);
+		if (o.fail_fast && o.zc) {
+			uint64_t t = now_ns();
+			__atomic_store_n(&own_out, 1, __ATOMIC_SEQ_CST);
+			while (!__atomic_load_n(&prod_parked, __ATOMIC_ACQUIRE) && now_ns() - t < 50000000ULL && !stop_flag)
+				;
+			ssr_dev_prop_flush(&dev);
+		}
+		pthread_mutex_lock(&stats_lock);
+		if ((int64_t)(first - ost.next) > 0)
+			ost.gap += first - ost.next;
+		if ((int64_t)(last - ost.next) > 0) {
+			ost.open += last - ((int64_t)(first - ost.next) > 0 ? first : ost.next);
+			ost.next = last;
+		}
+		/* --fail-fast flushed what was posted and not yet sent: failed now, and
+		 * the next commit's own_first starts after it (not a gap) */
+		if (o.fail_fast && o.zc && pst.proposed > ost.next) {
+			aborted_flush += pst.proposed - ost.next;
+			ost.next = pst.proposed;
+		}
+		pthread_mutex_unlock(&stats_lock);
+	}
+	if (r->kind == SSR_VERDICT_KIND_OUTCOME) {
+		/* an open round settled: frag_count[self] of own_sent[0] committed */
+		uint32_t n = r->own_sent[0], c = r->frag_count[r->self_index], i;
+		uint64_t t = now_ns();
+
+		pthread_mutex_lock(&stats_lock);
+		ost.open -= n;
+		if (r->reason == SSR_OUTCOME_COMMITTED) {
+			ost.late += c;
+			ost.committed += c;
+			ost.failed += n - c;
+			for (i = 0; i < c && o.zc; i++) {
+				const struct probe_hdr *h = (const struct probe_hdr *)ssr_zc_own(&dev, r, i);
+				double us;
+
+				if (!h || h->magic != PROBE_MAGIC)
+					continue;
+				us = (int64_t)(t - h->t0_ns) / 1e3;
+				ost.late_sum_us += us;
+				if (us > ost.late_max_us)
+					ost.late_max_us = us;
+			}
+		} else if (r->reason == SSR_OUTCOME_CUT) {
+			ost.failed += n;
+		} else {
+			ost.unknown += n;
+		}
+		pthread_mutex_unlock(&stats_lock);
+	}
+	fprintf(stderr, "EVENT t=%.6f %s reason %u round %" PRIu64 " run 0x%x set 0x%02x used 0x%02x seq %" PRIu64
+		" own %u+%u/%u/%u/%u\n",
+		since_start_s(), r->kind < 5 ? kind[r->kind] : "?", r->reason, r->round_id, r->run_id, r->commit_set,
+		r->used_set, r->seq, r->own_first, r->own_sent[0], r->own_sent[1], r->own_sent[2], r->own_sent[3]);
 }
 
 /* --series: what this node's application saw committed, round by round, for
@@ -501,6 +683,32 @@ static void on_event(const struct ssr_record *r)
 static uint8_t *series;
 static uint64_t series_first, series_rounds;
 static uint32_t series_stride;
+
+/* --series-ms (2026-10-18, the burst experiment's 30-minute runs, where --series at 2-us rounds would hold
+ * 3.6 GB a node): per millisecond of round time (the round id is PHC time), the number of rounds that had a
+ * commit record here, then each node's committed requests, uint32 each. Bins from the first record's round,
+ * written raw at the end, the layout on the SERIESMS line. */
+static uint32_t *sms;
+static uint64_t sms_first, sms_bins;
+static uint32_t sms_stride;
+
+static void sms_add(const struct ssr_record *r)
+{
+	uint64_t i;
+	uint32_t *p, k;
+
+	if (!sms_first)
+		sms_first = r->round_id;
+	if (r->round_id < sms_first)
+		return;
+	i = (r->round_id - sms_first) * dev.info.round_ns / 1000000ULL;
+	if (i >= sms_bins)
+		return;
+	p = sms + i * sms_stride;
+	p[0]++;
+	for (k = 0; k < r->node_count && k + 1 < sms_stride; k++)
+		p[1 + k] += r->frag_count[k];
+}
 
 static void series_add(const struct ssr_record *r)
 {
@@ -526,6 +734,10 @@ static void gap_check(const struct ssr_record *r)
 
 		gaps++;
 		gap_rounds += n;
+		/* The rounds right before a JOIN's effective round, up to the pipeline's depth, carry no payload by
+		 * design (an activation's quiet rounds, count_ack.md 12): none of our requests went out in them and
+		 * the own count is still exact. Resyncing there (until 2026-10-17) suspended own-request matching
+		 * after every rejoin of a peer: in E9 at a rejoin every 100 ms, 1 % of the requests went unmeasured. */
 		if (n > gap_max)
 			gap_max = n;
 		fprintf(stderr, "GAP t=%.6f %" PRIu64 " rounds not committed (%" PRIu64 "..%" PRIu64 ") run 0x%x -> 0x%x set 0x%02x\n",
@@ -535,74 +747,30 @@ static void gap_check(const struct ssr_record *r)
 	gap_prev_run = r->run_id;
 }
 
-static void on_record(const struct ssr_record *r, const uint8_t *raw,
-		      const uint8_t *(*page)(void *, uint64_t, uint32_t, uint32_t), void *ctx)
+/* ---- the peers' requests: on the consumer, or on worker threads ----
+ * At 2 us rounds and 90 % load a node sees ~8 M peer requests a second, and
+ * each costs a page read and six histogram adds (~100 ns): one consumer
+ * thread was at its limit there, and a short stall then put it behind for
+ * good (2026-10-13: 40k-140k records seen > 50 us late and a max of 1.6 ms,
+ * on one node at 90 or 99 % of 2 us, D = 2; the dataplane's segments were
+ * normal). So with --workers N (2 by default, not with --out) the
+ * consumer keeps what has to be in order - the record stream, our own
+ * requests, t6 - and hands each commit record with peers' pages to a
+ * worker, round-robin, through a queue of the worker's own; the worker
+ * reads the pages in place and fills its own histograms, which the reporter
+ * merges. t6 stays the consumer's: when the application saw the decision.
+ * Records are independent of each other, so their order across workers
+ * does not matter. Not with --out: the CSV ring has one writer. On the kernel
+ * paths the pages are in the read() buffer, so the reader cycles through
+ * RX_BUFS buffers and a worker hands its buffer back when done (at 2 us
+ * rounds this work was a quarter of the reader's core, 2026-10-13). */
+/* The peers' requests of one commit record: the whole journey of each. */
+static void peer_requests(const struct ssr_record *r, uint64_t t5, uint64_t t6, uint64_t t_land, uint64_t t_lfrag,
+			  uint64_t t_lctrl, struct hist *H, struct peer_stats *st,
+			  const uint8_t *(*page)(void *, uint64_t, uint32_t, uint32_t), void *ctx)
 {
-	if (r->kind != SSR_VERDICT_KIND_COMMIT) {
-		on_event(r);
-		return;
-	}
-	uint64_t t6 = now_ns();
-	uint64_t t5 = ts32_ns(raw + SSR_VERDICT_OFF_DECIDE_TS, t6);
+	uint32_t self = r->self_index, k, f;
 
-	gap_check(r);
-	if (series)
-		series_add(r);
-	/* the round's own stamps, on every CSV line of it */
-	uint64_t t_land = ts32_ns(raw + SSR_VERDICT_OFF_LANDED_TS, t6);
-	uint64_t t_lfrag = ts32_ns(raw + SSR_VERDICT_OFF_LAST_FRAG_TS, t6);
-	uint64_t t_lctrl = ts32_ns(raw + SSR_VERDICT_OFF_LAST_CTRL_TS, t6);
-	uint32_t self = r->self_index, k, f, n;
-	int late = (int64_t)(t6 - t5) > SEEN_LATE_NS;
-
-	struct hist *H;
-
-	if (late)
-		seen_late++;
-
-	pthread_mutex_lock(&stats_lock);
-	H = win[active];
-	records_seen++;
-	if (last_record_ns)
-		hist_add(&H[H_GAP], t6 - last_record_ns);
-	last_record_ns = t6;
-
-	/* our own requests commit in order: frag_count[self] counts them off */
-	if (dev.zc_lapped != seen_lapped) {
-		seen_lapped = dev.zc_lapped;
-		own_synced = 0;
-		own_nprev = 0;
-	}
-	if (own_synced) {
-		for (n = r->frag_count[self]; n; n--, committed++)
-			if (committed < proposed) {
-				const struct probe_hdr *h = &own[committed % OWN_N];
-				uint64_t t[CSV_T] = { h->t0_ns, h->t1_ns, 0, 0, 0, t5, t6, 0, 0, 0, t_land, t_lfrag, t_lctrl };
-				hist_add(&H[H_COMMIT], t6 - t[0]);
-				hist_add(&H[H_COMMIT_H], t6 - t[1]);
-				csv_line(self, (uint32_t)committed, r->round_id, t);
-			}
-	} else {
-		if (own_nprev == 2 && own_prev[0].round + 2 == r->round_id && own_prev[1].round + 1 == r->round_id &&
-		    own_prev[0].c == r->prop_consumer && own_prev[1].f == 0 && r->frag_count[self] == 0) {
-			uint64_t c = (uint32_t)(r->prop_consumer - consumer_base);
-
-			if (c > committed)
-				own_unmatched += c - committed;
-			committed = c;
-			own_synced = 1;
-		} else {
-			if (own_nprev == 2)
-				own_prev[0] = own_prev[1];
-			else
-				own_nprev++;
-			own_prev[own_nprev - 1].round = r->round_id;
-			own_prev[own_nprev - 1].c = r->prop_consumer;
-			own_prev[own_nprev - 1].f = r->frag_count[self];
-		}
-	}
-
-	/* the peers' requests: the whole journey */
 	for (k = 0; k < r->node_count; k++) {
 		if (k == self || !(r->present_set & (1u << k)))
 			continue;
@@ -613,7 +781,7 @@ static void on_record(const struct ssr_record *r, const uint8_t *raw,
 
 			if (!p || h->magic != PROBE_MAGIC)
 				continue;
-			peer_reqs++;
+			st->reqs++;
 			t[0] = h->t0_ns;
 			t[1] = h->t1_ns;
 			t[5] = t5;
@@ -622,7 +790,7 @@ static void on_record(const struct ssr_record *r, const uint8_t *raw,
 			t[11] = t_lfrag;
 			t[12] = t_lctrl;
 			if (!stamped(h->t2_arrive)) {           /* the cluster runs without CFG_PROBE */
-				peer_unstamped++;
+				st->unstamped++;
 				csv_line(k, h->seq, r->round_id, t);
 				hist_add(&H[H_TOTAL], (int64_t)(t6 - t[0]));
 				continue;
@@ -639,7 +807,7 @@ static void on_record(const struct ssr_record *r, const uint8_t *raw,
 			 * cross from a host's clock model to the PHC and carry that
 			 * model's error (tens of ns): they are kept SIGNED. */
 			if (!(t[2] <= t[3] && t[3] <= t[4] && t[4] <= t[5])) {
-				peer_disordered++;              /* a stamp from another second, or a torn record */
+				st->disordered++;               /* a stamp from another second, or a torn record */
 				continue;
 			}
 			hist_add(&H[H_NIC_WIRE],   (int64_t)(t[3] - t[2]));
@@ -650,12 +818,214 @@ static void on_record(const struct ssr_record *r, const uint8_t *raw,
 			hist_add(&H[H_TOTAL],      (int64_t)(t[6] - t[0]));
 		}
 	}
+}
+
+/* The consumer's side: never blocks; a full queue drops the record's peer
+ * requests (counted: peer_dropped) rather than stall the record stream. */
+static void dispatch(const struct ssr_record *r, uint64_t t5, uint64_t t6, uint64_t t_land, uint64_t t_lfrag, uint64_t t_lctrl,
+		     const uint8_t *(*page)(void *, uint64_t, uint32_t, uint32_t), void *ctx, volatile int *release)
+{
+	static uint64_t next;
+	struct worker *w = &workers[next++ % nworkers];
+	uint64_t head = w->head;
+	struct work *x;
+
+	if (head - __atomic_load_n(&w->tail, __ATOMIC_ACQUIRE) >= WQ_N) {
+		w->dropped++;
+		return;
+	}
+	x = &w->q[head % WQ_N];
+	x->r = *r;
+	x->t5 = t5;
+	x->t6 = t6;
+	x->t_land = t_land;
+	x->t_lfrag = t_lfrag;
+	x->t_lctrl = t_lctrl;
+	x->page = page;
+	x->ctx = ctx;
+	x->release = release;
+	if (release)
+		__atomic_add_fetch(release, 1, __ATOMIC_RELAXED);      /* the reader keeps off this buffer until it is 0 */
+	__atomic_store_n(&w->head, head + 1, __ATOMIC_RELEASE);
+}
+
+/* ---- --loghash: is the log the same on every node? (local delivery, 2026-11-01) ----
+ * Every node delivers its own pieces from its proposal ring and the peers'
+ * from its payload ring; the log is the same everywhere only if those bytes
+ * are. Per block of 4096 rounds (round_id >> 12, the same blocks on every node:
+ * round ids are PHC time) a CRC32C over each committed round in order: its id,
+ * its counts, then every node's pieces in node order, each without bytes 32..63
+ * (the NICs write their stamps there: the sender's are only in the frame, the
+ * receiver's only in its copy). One line a block, "block first_round rounds
+ * crc"; scripts compare the blocks every node has whole. With --loghash the
+ * producer fills each request's body from (node, request) so the bytes differ. */
+static FILE *loghash_f;
+static uint64_t lh_block = ~0ULL, lh_first, lh_rounds, lh_stale;
+static uint32_t lh_crc;
+
+__attribute__((target("sse4.2")))
+static uint32_t crc32c(uint32_t c, const uint8_t *p, size_t n)
+{
+	for (; n >= 8; n -= 8, p += 8) {
+		uint64_t v;
+		memcpy(&v, p, 8);
+		c = (uint32_t)__builtin_ia32_crc32di(c, v);
+	}
+	for (; n; n--, p++)
+		c = __builtin_ia32_crc32qi(c, *p);
+	return c;
+}
+
+static void loghash_flush(void)
+{
+	if (lh_block != ~0ULL)
+		fprintf(loghash_f, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %08x%s\n", lh_block, lh_first, lh_rounds, lh_crc,
+			lh_stale ? " stale" : "");
+}
+
+static void loghash_round(const struct ssr_record *r, const uint8_t *(*page)(void *, uint64_t, uint32_t, uint32_t), void *ctx)
+{
+	uint32_t k, f;
+	uint8_t hdr[8 + 2 * SSR_VERDICT_MAX_NODES];
+
+	if (r->round_id >> 12 != lh_block) {
+		loghash_flush();
+		lh_block = r->round_id >> 12;
+		lh_first = r->round_id;
+		lh_rounds = 0;
+		lh_stale = 0;
+		lh_crc = ~0u;
+	}
+	lh_rounds++;
+	memcpy(hdr, &r->round_id, 8);
+	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++)
+		memcpy(hdr + 8 + 2 * k, &r->frag_count[k], 2);
+	lh_crc = crc32c(lh_crc, hdr, sizeof hdr);
+	for (k = 0; k < r->node_count; k++) {
+		if (k != r->self_index && !(r->present_set & (1u << k))) {
+			lh_crc = crc32c(lh_crc, (const uint8_t *)"MISSING", 7);   /* a local loss: this block will differ */
+			continue;
+		}
+		for (f = 0; f < r->frag_count[k]; f++) {
+			const uint8_t *p = k == r->self_index ? (o.zc ? ssr_zc_own(&dev, r, f) : page(ctx, r->round_id, k, f))
+							      : page(ctx, r->round_id, k, f);
+			if (!p) {
+				lh_crc = crc32c(lh_crc, (const uint8_t *)"MISSING", 7);
+				continue;
+			}
+			/* a peer's page in place already holds a later round: this checker fell more than
+			 * the payload ring behind (the CRC is a core's worth at high load), not a delivery
+			 * fault; the block is marked and not compared */
+			if (o.zc && k != r->self_index) {
+				uint64_t pr = 0;
+				for (int b = 0; b < 8; b++)
+					pr = pr << 8 | p[-SSR_PAGE_PAYLOAD_OFFSET + 20 + b];
+				if (pr != r->round_id)
+					lh_stale = 1;
+			}
+			lh_crc = crc32c(lh_crc, p, 32);
+			lh_crc = crc32c(lh_crc, p + 64, REQ_BYTES - 64);
+		}
+	}
+}
+
+/* the body of request (node, seq) under --loghash: 8-byte words of a splitmix64 stream */
+static void loghash_fill(uint8_t *piece, uint32_t node, uint64_t seq)
+{
+	uint64_t x = ((uint64_t)node << 48) ^ seq;
+
+	for (size_t i = sizeof(struct probe_hdr); i + 8 <= REQ_BYTES; i += 8) {
+		uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+		z ^= z >> 31;
+		memcpy(piece + i, &z, 8);
+	}
+}
+
+static void on_record(const struct ssr_record *r, const uint8_t *raw,
+		      const uint8_t *(*page)(void *, uint64_t, uint32_t, uint32_t), void *ctx, volatile int *release)
+{
+	if (r->kind != SSR_VERDICT_KIND_COMMIT) {
+		on_event(r);
+		return;
+	}
+	uint64_t t6 = now_ns();
+	uint64_t t5 = ts32_ns(raw + SSR_VERDICT_OFF_DECIDE_TS, t6);
+
+	gap_check(r);
+	if (loghash_f)
+		loghash_round(r, page, ctx);
+	if (series)
+		series_add(r);
+	if (sms)
+		sms_add(r);
+	/* the round's own stamps, on every CSV line of it */
+	uint64_t t_land = ts32_ns(raw + SSR_VERDICT_OFF_LANDED_TS, t6);
+	uint64_t t_lfrag = ts32_ns(raw + SSR_VERDICT_OFF_LAST_FRAG_TS, t6);
+	uint64_t t_lctrl = ts32_ns(raw + SSR_VERDICT_OFF_LAST_CTRL_TS, t6);
+	uint32_t self = r->self_index, k, n;
+	int late = (int64_t)(t6 - t5) > SEEN_LATE_NS;
+
+	struct hist *H;
+
+	if (late)
+		ost.seen_late++;
+
+	pthread_mutex_lock(&stats_lock);
+	H = win[active];
+	ost.records_seen++;
+	if (dev.regs && !(ost.records_seen & ((1u << 20) - 1)))
+		tx_sent();               /* keep the 64-bit count of our frames current (tx_sent) */
+	if (ost.last_record_ns)
+		hist_add(&H[H_GAP], t6 - ost.last_record_ns);
+	ost.last_record_ns = t6;
+
+	/* Our own requests: exactly the entries the record names, read where we
+	 * wrote them (local delivery). The piece is the evidence: its probe
+	 * header must be this request's, and its t0 / t1 give the latency. */
+	{
+		uint64_t first = own_req(r->own_first), seq;
+
+		n = r->own_sent[0];
+		if (n && (int64_t)(first - ost.next) > 0)
+			ost.gap += first - ost.next;
+		for (k = 0; k < n; k++) {
+			const struct probe_hdr *h = (const struct probe_hdr *)(o.zc ? ssr_zc_own(&dev, r, k)
+										   : page(ctx, r->round_id, self, k));
+			seq = first + k;
+			ost.checked++;
+			if (!h || h->magic != PROBE_MAGIC || h->node != self || h->seq != (uint32_t)seq) {
+				ost.bad++;
+				continue;
+			}
+			ost.committed++;
+			uint64_t t[CSV_T] = { h->t0_ns, h->t1_ns, 0, 0, 0, t5, t6, 0, 0, 0, t_land, t_lfrag, t_lctrl };
+			hist_add(&H[H_COMMIT], t6 - t[0]);
+			hist_add(&H[H_COMMIT_H], t6 - t[1]);
+			csv_line(self, (uint32_t)seq, r->round_id, t);
+		}
+		if (n && (int64_t)(first + n - ost.next) > 0)
+			ost.next = first + n;
+	}
+
+	/* the peers' requests: here, or on a worker */
+	if (!nworkers)
+		peer_requests(r, t5, t6, t_land, t_lfrag, t_lctrl, H, &peer_inline, page, ctx);
 	pthread_mutex_unlock(&stats_lock);
+	if (nworkers) {
+		uint32_t peer_frags = 0;
+		for (k = 0; k < r->node_count; k++)
+			if (k != self && (r->present_set & (1u << k)))
+				peer_frags += r->frag_count[k];
+		if (peer_frags)
+			dispatch(r, t5, t6, t_land, t_lfrag, t_lctrl, page, ctx, release);
+	}
 
 	if (o.verbose)
-		printf("seq %" PRIu64 " round %" PRIu64 " run 0x%x commit 0x%02x present 0x%02x frags [%u %u %u] consumer %u\n",
+		printf("seq %" PRIu64 " round %" PRIu64 " run 0x%x commit 0x%02x present 0x%02x frags [%u %u %u] own_first %u\n",
 		       r->seq, r->round_id, r->run_id, r->commit_set, r->present_set,
-		       r->frag_count[0], r->frag_count[1], r->frag_count[2], r->prop_consumer);
+		       r->frag_count[0], r->frag_count[1], r->frag_count[2], r->own_first);
 }
 
 /* ---- the zero-copy path: the page in place, header skipped ---- */
@@ -676,11 +1046,73 @@ static void *zc_consumer(void *arg)
 
 	while (!stop_flag) {
 		const uint8_t *raw;
-		if (ssr_zc_poll(&dev, &r, &raw))
-			on_record(&r, raw, zc_page, &dev);
+		if (ssr_zc_poll(&dev, &r, &raw)) {
+			on_record(&r, raw, zc_page, &dev, NULL);
+			ssr_zc_done(&dev, &r);   /* our entries back to the producer (local delivery) */
+		}
 		/* and otherwise spin: the core is ours */
 	}
 	return NULL;
+}
+
+/* A worker: the peers' pages of the records the consumer hands it. A page is
+ * read in place, so a worker more than half the payload ring behind its
+ * record skips it (counted: peer_stale) instead of reading a later round's
+ * page under this record's name. */
+static void *peer_worker(void *arg)
+{
+	struct worker *w = arg;
+	const uint64_t stale_ns = ((uint64_t)1 << dev.info.pay_depth_log2) * dev.info.round_ns / 2;
+
+	pin_this_thread(w->cpu);
+	for (;;) {
+		uint64_t tail = w->tail;
+		struct work *x;
+
+		if (tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE)) {
+			if (workers_stop)
+				return NULL;
+			continue;               /* spin: the core is ours */
+		}
+		x = &w->q[tail % WQ_N];
+		if (!x->release && now_ns() - x->t6 > stale_ns) {
+			w->st.stale++;          /* in place, and the payload ring may have lapped it */
+		} else {
+			pthread_mutex_lock(&w->lock);
+			peer_requests(&x->r, x->t5, x->t6, x->t_land, x->t_lfrag, x->t_lctrl, w->win[w->active], &w->st,
+				      x->page, x->ctx);
+			pthread_mutex_unlock(&w->lock);
+		}
+		if (x->release)
+			__atomic_sub_fetch(x->release, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&w->tail, tail + 1, __ATOMIC_RELEASE);
+	}
+}
+
+static void workers_init(void)
+{
+	int i, b, k;
+
+	if (!nworkers)
+		return;
+	workers = aligned_alloc(64, sizeof(struct worker) * nworkers);
+	if (!workers) {
+		perror("workers");
+		exit(1);
+	}
+	memset(workers, 0, sizeof(struct worker) * nworkers);
+	for (i = 0; i < nworkers; i++) {
+		pthread_mutex_init(&workers[i].lock, NULL);
+		for (b = 0; b < 2; b++) {
+			workers[i].win[b] = calloc(H_N, sizeof(struct hist));
+			if (!workers[i].win[b]) {
+				perror("calloc");
+				exit(1);
+			}
+			for (k = 0; k < H_N; k++)
+				hist_clear(&workers[i].win[b][k]);      /* every page now, not on the worker's path */
+		}
+	}
 }
 
 /* ---- the kernel path: read() concatenated each node's pieces ---- */
@@ -698,25 +1130,52 @@ static const uint8_t *copy_page(void *ctx, uint64_t round, uint32_t node, uint32
 	return c->payload + c->d->node_off[node] + (size_t)frag * REQ_BYTES;
 }
 
+/* read() copies rounds into a buffer; with workers the buffer stays theirs
+ * until they have read the peers' requests out of it, so the reader cycles
+ * through RX_BUFS of them (and waits, never reads into one still in use).
+ * Few and small enough to stay in the cache: 256 of them made every read()
+ * copy into cold memory and the reader slower than with one (2026-10-13).
+ * copybatch: up to RX_BATCH rounds a read() (SSR_IOC_SET_RX_BATCH). */
+#define RX_BUFS 8
+#define RX_BATCH 16
 static void *copy_consumer(void *arg)
 {
-	// TODO: calculate the maximum size based on the number of nodes and fragments
-	// For now, we'll use a conservative estimate
-	size_t cap = sizeof(struct ssr_delivery) + (size_t)dev.info.node_count * dev.info.region_pages * REQ_BYTES;
-	uint8_t *buf = malloc(cap);
-	uint64_t last_seq = 0;
+	const int batch = !strcmp(o.mode, "copybatch") ? RX_BATCH : 1;
+	/* the most one delivery can carry: every node's region full; a batch at least 128 KiB */
+	size_t one = sizeof(struct ssr_delivery) + (size_t)dev.info.node_count * dev.info.region_pages * REQ_BYTES;
+	size_t cap = batch > 1 && one < (128u << 10) ? (128u << 10) : one;
+	uint8_t *bufs = malloc(cap * RX_BUFS);
+	struct copy_ctx (*ctx)[RX_BATCH] = calloc(RX_BUFS, sizeof(*ctx));
+	static volatile int busy[RX_BUFS];     /* static: the workers drain after this thread returns */
+	uint64_t last_seq = 0, next = 0;
 	(void)arg;
+	if (!bufs || !ctx) {
+		perror("rx buffers");
+		exit(1);
+	}
+	/* the device's setting, so every kernel-path run sets it (back to 1 too);
+	 * a module before 2026-10-13 has no such ioctl and reads one round a call */
+	{
+		int ret = ssr_dev_set_rx_batch(&dev, batch);
+		if (ret && !(ret == -ENOTTY && batch == 1)) {
+			fprintf(stderr, "SSR_IOC_SET_RX_BATCH: %s (load the module of 2026-10-13)\n", strerror(-ret));
+			exit(1);
+		}
+	}
 	pin_this_thread(consumer_cpu);
 	ssr_dev_reset_cursor(&dev);
 	__atomic_store_n(&consumer_ready, 1, __ATOMIC_RELEASE);
 
 	while (!stop_flag) {
-		int n = ssr_dev_recv_copy(&dev, buf, cap);
-		struct ssr_delivery *d = (struct ssr_delivery *)buf;
-		struct ssr_record r;
-		struct copy_ctx c = { d, buf + sizeof(*d) };
+		const int b = next % RX_BUFS;
+		uint8_t *buf = bufs + b * cap;
+		size_t off;
+		int n;
 
-		if (n == -EINTR)
+		while (__atomic_load_n(&busy[b], __ATOMIC_ACQUIRE) && !stop_flag)
+			;
+		n = ssr_dev_recv_copy(&dev, buf, cap);
+		if (n == -EINTR || n == -EAGAIN)      /* EAGAIN: copybatch polls with O_NONBLOCK */
 			continue;
 		if (n == -EIO) {
 			/* The pages of the record we were on are gone: the payload ring
@@ -733,30 +1192,47 @@ static void *copy_consumer(void *arg)
 			fprintf(stderr, "read: %s\n", strerror(-n));
 			break;
 		}
-		ssr_record_decode(d->record, &r);
-		/* The driver skips ahead by itself when the verdict or the payload
-		 * ring lapped us (2026-10-06) and says nothing: a gap in seq is the
-		 * only trace. Count it like a lap of the zero-copy poller, so the
-		 * own-request count resynchronises and `lost` shows it. */
-		if (last_seq && r.seq != last_seq + 1)
-			dev.zc_lapped++;
-		last_seq = r.seq;
-		on_record(&r, d->record, copy_page, &c);
+		off = 0;
+		for (int i = 0; off < (size_t)n && i < RX_BATCH; i++) {
+			struct ssr_delivery *d = (struct ssr_delivery *)(buf + off);
+			struct copy_ctx *c = &ctx[b][i];
+			struct ssr_record r;
+
+			c->d = d;
+			c->payload = buf + off + sizeof(*d);
+			ssr_record_decode(d->record, &r);
+			/* The driver skips ahead by itself when the verdict or the payload
+			 * ring lapped us (2026-10-06) and says nothing: a gap in seq is the
+			 * only trace. Count it like a lap of the zero-copy poller, so the
+			 * own-request count resynchronises and `lost` shows it. */
+			if (r.kind != SSR_VERDICT_KIND_OUTCOME) {     /* (an outcome has its own seq) */
+				if (last_seq && r.seq != last_seq + 1)
+					dev.zc_lapped++;
+				last_seq = r.seq;
+			}
+			on_record(&r, d->record, copy_page, c, nworkers ? &busy[b] : NULL);
+			off += SSR_DLV_SIZE(d);
+		}
+		next++;
 	}
-	free(buf);
-	return NULL;
+	return NULL;               /* the buffers: the workers may still drain them; freed at exit */
 }
 
 /* ---- the producer ---- */
-static int propose_one(uint32_t seq, uint8_t *piece, uint64_t t0, uint64_t now)
+/* seq: the request number, 64 bits (the header keeps its low 32). As uint32_t (until 2026-10-18) `proposed`
+ * wrapped at 2^32 requests - an hour at 1.8 M/s (E10's 12-hour run) - and SUMMARY's proposed / offered_rps read
+ * 2.2e9 / 0.61 M/s instead of 6.5e9 / 1.8 M/s; the own-request matching (seq % OWN_N) was not affected. */
+static int propose_one(uint64_t seq, uint8_t *piece, uint64_t t0, uint64_t now)
 {
 	struct probe_hdr *h = (struct probe_hdr *)piece;
 	int ret;
 
 	h->magic = PROBE_MAGIC;
 	h->node = dev.info.node_id;
-	h->seq = seq;
+	h->seq = (uint32_t)seq;
 	h->t0_ns = t0;              /* created; a real application builds its batch between t0 and t1 */
+	if (o.loghash)
+		loghash_fill(piece, h->node, seq);
 	memset(h->t_db, 0, 32);         /* the dataplane's stamps: 32..63 */
 	for (;;) {
 		h->t1_ns = now;         /* the caller's clock read, the moment it decided to send */
@@ -768,14 +1244,14 @@ static int propose_one(uint32_t seq, uint8_t *piece, uint64_t t0, uint64_t now)
 		 * request before it: commit latency read one interval too high for
 		 * the whole run (2026-10-04). */
 		own[seq % OWN_N] = *h;
-		proposed = (uint64_t)seq + 1;
+		pst.proposed = seq + 1;
 		/* zero-copy: the entry only; the main loop rings the doorbell (DB_BATCH) */
 		ret = o.zc ? ssr_zc_post(&dev, piece, REQ_BYTES) : ssr_dev_propose_copy(&dev, piece, REQ_BYTES);
 		if (ret != -EAGAIN || stop_flag)
 			break;
 		if (o.zc)
 			ssr_zc_doorbell(&dev);  /* full: whatever is posted must reach the NIC to drain */
-		proposed = seq;         /* not in the ring yet */
+		pst.proposed = seq;         /* not in the ring yet */
 		/* Open loop (an interval): the ring is full, the request is lost,
 		 * the schedule goes on - that is what an overloaded node looks
 		 * like, and the rejection rate is the measurement. Closed loop
@@ -785,7 +1261,7 @@ static int propose_one(uint32_t seq, uint8_t *piece, uint64_t t0, uint64_t now)
 		now = now_ns();
 	}
 	if (ret < 0) {
-		proposed = seq;
+		pst.proposed = seq;
 		return ret;
 	}
 	/* The producer's own histogram, not stats_lock's: the consumer holds
@@ -795,6 +1271,75 @@ static int propose_one(uint32_t seq, uint8_t *piece, uint64_t t0, uint64_t now)
 	 * prod_swap_req). */
 	hist_add(prod_win[prod_active], now_ns() - h->t1_ns);
 	return 0;
+}
+
+/* ---- --mode copybatch: the requests already due, one write() ----
+ * At 2 us rounds a node commits up to 4.5 M requests/s; one write() a request
+ * (~0.5 us) held the producer to ~1.7 M/s (2026-10-13). The batch fills only
+ * with requests whose time has come (the main loop looks at the next one's due
+ * time), so on schedule it is one request and adds no wait; behind schedule,
+ * or in a Poisson burst, the due ones go together. */
+#define TX_BATCH 16
+static uint8_t *batch_buf;
+static uint32_t batch_n;
+
+static void batch_add(uint64_t t0, uint64_t now)
+{
+	struct probe_hdr *h = (struct probe_hdr *)(batch_buf + (size_t)batch_n * REQ_BYTES);
+
+	h->magic = PROBE_MAGIC;
+	h->node = dev.info.node_id;
+	h->seq = (uint32_t)(pst.proposed + batch_n);
+	h->t0_ns = t0;
+	if (o.loghash)
+		loghash_fill((uint8_t *)h, h->node, pst.proposed + batch_n);
+	h->t1_ns = now;
+	memset(h->t_db, 0, 32);
+	own[(pst.proposed + batch_n) % OWN_N] = *h;   /* published before the write, as propose_one() does */
+	batch_n++;
+}
+
+/* Returns 0 or a negative errno other than EAGAIN; a short write's remainder
+ * is rejected (open loop: the ring was full). */
+static int batch_flush(void)
+{
+	uint64_t base = pst.proposed, now;
+	uint32_t k, j;
+	int ret;
+
+	if (!batch_n)
+		return 0;
+	pst.proposed = base + batch_n;
+	ret = ssr_dev_propose_copy(&dev, batch_buf, (size_t)batch_n * REQ_BYTES);
+	if (ret < 0 && ret != -EAGAIN) {
+		pst.proposed = base;
+		batch_n = 0;
+		return ret;
+	}
+	k = ret > 0 ? (uint32_t)(ret / REQ_BYTES) : 0;
+	pst.proposed = base + k;
+	pst.rejected += batch_n - k;
+	now = now_ns();
+	for (j = 0; j < k; j++)
+		hist_add(prod_win[prod_active], now - ((struct probe_hdr *)(batch_buf + (size_t)j * REQ_BYTES))->t1_ns);
+	batch_n = 0;
+	return 0;
+}
+
+/* Request i's due time: Poisson (exponential gaps around the interval) or periodic. --burst K (2026-10-17, the
+ * burst experiment): a compound process, K requests due at each instant and the instants K intervals apart on
+ * average, so the mean rate is the same and only its burstiness changes. */
+static uint64_t next_due(uint64_t prev, uint64_t t0, uint64_t i, uint64_t *rng)
+{
+	double u;
+	const uint64_t k = o.burst > 1 ? (uint64_t)o.burst : 1;
+
+	if (i % k) return prev;
+	if (!o.poisson)
+		return t0 + i * o.interval_ns;
+	*rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;           /* xorshift64 */
+	u = (double)(*rng >> 11) / 9007199254740992.0;                      /* (0, 1) */
+	return prev + (uint64_t)(-log(1.0 - u) * (double)o.interval_ns * (double)k);
 }
 
 /* ---- cores ---- */
@@ -930,6 +1475,35 @@ static void pin_this_thread(int cpu)
 	pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 }
 
+/* Worker i's core: with --cpu C the next ones of the pattern, C+4, C+6, ...
+ * (a NUMA node's cores are every other number on these hosts); otherwise the
+ * NIC node's next free core below the two pick_cores() took. -1 if none. */
+static int pick_worker_core(int i)
+{
+	int node = nic_numa_node(o.dev), n, seen = 0, low = consumer_cpu < producer_cpu ? consumer_cpu : producer_cpu;
+	cpu_set_t avail;
+	char path[128];
+
+	if (o.pin_cpu >= 0)
+		return o.pin_cpu + 4 + 2 * i;
+	sched_getaffinity(0, sizeof avail, &avail);
+	for (n = low - 1; n >= 0; n--) {
+		FILE *f;
+		if (!CPU_ISSET(n, &avail))
+			continue;
+		if (node >= 0) {
+			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/node%d", n, node);
+			f = fopen(path, "r");
+			if (!f)
+				continue;
+			fclose(f);
+		}
+		if (seen++ == i)
+			return n;
+	}
+	return -1;
+}
+
 /* ---- one line a second ---- */
 static uint64_t rep_proposed, rep_committed, rep_peers, rep_records, rep_lapped, rep_late, rep_rejected;
 static void report_line(uint64_t sec);
@@ -961,12 +1535,13 @@ static void report_line(uint64_t sec)
 {
 	struct hist *w = hists_swap();
 	int k;
-	uint64_t dp = proposed - rep_proposed, dc = committed - rep_committed;
-	uint64_t dpeer = peer_reqs - rep_peers, dlost = dev.zc_lapped - rep_lapped;
-	uint64_t dclk = seen_late - rep_late, drej = rejected - rep_rejected;
+	uint64_t dp = pst.proposed - rep_proposed, dc = ost.committed - rep_committed;
+	uint64_t peers_now = peer_sum(NULL).reqs;
+	uint64_t dpeer = peers_now - rep_peers, dlost = dev.zc_lapped - rep_lapped;
+	uint64_t dclk = ost.seen_late - rep_late, drej = pst.rejected - rep_rejected;
 
-	rep_proposed = proposed; rep_committed = committed; rep_peers = peer_reqs; rep_records = records_seen;
-	rep_lapped = dev.zc_lapped; rep_late = seen_late; rep_rejected = rejected;
+	rep_proposed = pst.proposed; rep_committed = ost.committed; rep_peers = peers_now; rep_records = ost.records_seen;
+	rep_lapped = dev.zc_lapped; rep_late = ost.seen_late; rep_rejected = pst.rejected;
 
 	printf("%6" PRIu64 " | %7" PRIu64 " %7" PRIu64 " %6" PRIu64 "  %7.1f/%-7.1f | %7" PRIu64 "  %6.2f/%-6.2f  %6.2f  %8.2f  %6.2f  %6.2f  %7.1f | %4" PRIu64 "  %" PRIu64 "\n",
 	       sec, dp, dc, drej, hist_pct(&w[H_COMMIT], 500), hist_pct(&w[H_COMMIT], 990), dpeer,
@@ -998,14 +1573,16 @@ static void print_status(void)
 static void usage(const char *p)
 {
 	fprintf(stderr,
-		"usage: %s [--dev /dev/ssr0] [--mode zc|copy|copyfast|copybusy] [--activate RUN --membership M [--rounds-ahead N]]\n"
-		"          [--count N] [--seconds S] [--interval-us U | --interval-ns N] [--poisson] [--out FILE.csv] [--series FILE] [--verbose] [--cpu C]\n"
+		"usage: %s [--dev /dev/ssr0] [--mode zc|copy|copyfast|copybusy|copybatch] [--activate RUN --membership M [--rounds-ahead N]]\n"
+		"          [--count N] [--seconds S] [--interval-us U | --interval-ns N] [--poisson] [--burst K] [--fail-fast] [--out FILE.csv] [--series FILE] [--series-ms FILE] [--loghash FILE] [--verbose] [--cpu C]\n"
+		"          [--workers N]\n"
 		"  runs until ^C, --count N requests or --seconds S, one line of rates and percentiles a second,\n"
 		"  then the whole run's distributions and one SUMMARY line; an interval is open loop (a full ring\n"
 		"  rejects the request and the schedule goes on), no interval is closed loop\n"
 		"       %s [--enable] --monitor SECONDS\n"
 		"  a request is one %d-byte fragment; --out writes node,seq,round,t0..t6 (PHC ns) per request seen\n"
-		"  --enable turns the timing on without joining a run, so --monitor shows the round advancing\n",
+		"  --enable turns the timing on without joining a run, so --monitor shows the round advancing\n"
+		"  --workers N: threads for the peers' requests (default 2 without --out, on cores C+4, C+6, ...)\n",
 		p, p, REQ_BYTES);
 	exit(2);
 }
@@ -1015,22 +1592,23 @@ int main(int argc, char **argv)
 	static const struct option lo[] = {
 		{ "dev", 1, 0, 'd' }, { "mode", 1, 0, 'm' }, { "activate", 1, 0, 'a' },
 		{ "membership", 1, 0, 'M' }, { "rounds-ahead", 1, 0, 'r' }, { "count", 1, 0, 'c' },
-		{ "interval-us", 1, 0, 'i' }, { "interval-ns", 1, 0, 'I' }, { "seconds", 1, 0, 'S' }, { "poisson", 0, 0, 'P' }, { "out", 1, 0, 'o' },
-		{ "verbose", 0, 0, 'v' }, { "monitor", 1, 0, 'w' }, { "cpu", 1, 0, 'C' }, { "series", 1, 0, 'Z' }, { "hist", 1, 0, 'H' },
-		{ "enable", 0, 0, 'e' }, { 0, 0, 0, 0 },
+		{ "interval-us", 1, 0, 'i' }, { "interval-ns", 1, 0, 'I' }, { "seconds", 1, 0, 'S' }, { "poisson", 0, 0, 'P' }, { "burst", 1, 0, 'K' }, { "out", 1, 0, 'o' },
+		{ "verbose", 0, 0, 'v' }, { "monitor", 1, 0, 'w' }, { "cpu", 1, 0, 'C' }, { "series", 1, 0, 'Z' }, { "series-ms", 1, 0, 'Q' }, { "fail-fast", 0, 0, 'F' }, { "hist", 1, 0, 'H' },
+		{ "enable", 0, 0, 'e' }, { "workers", 1, 0, 'W' }, { "lead-in-ms", 1, 0, 'L' }, { "out-min-ns", 1, 0, 'T' }, { "loghash", 1, 0, 'G' }, { 0, 0, 0, 0 },
 	};
 	int c, ret;
 	pthread_t consumer, csv_thread, rep_thread, clk_tid;
 	uint8_t *piece;
-	uint64_t t0, t1, deadline;
+	uint64_t t0, t1, deadline, peer_dropped;
 
-	while ((c = getopt_long(argc, argv, "d:m:a:M:r:c:i:I:S:Po:vw:C:eZ:", lo, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "d:m:a:M:r:c:i:I:S:Po:vw:C:eZ:W:", lo, NULL)) != -1) {
 		switch (c) {
 		case 'd': o.dev = optarg; break;
 		case 'm':
 			o.mode = optarg;
 			o.zc = strcmp(optarg, "zc") == 0;
-			if (!o.zc && strcmp(optarg, "copy") && strcmp(optarg, "copyfast") && strcmp(optarg, "copybusy"))
+			if (!o.zc && strcmp(optarg, "copy") && strcmp(optarg, "copyfast") && strcmp(optarg, "copybusy") &&
+			    strcmp(optarg, "copybatch"))
 				usage(argv[0]);
 			break;
 		case 'a': o.activate = 1; o.run_id = (uint32_t)strtoul(optarg, NULL, 0); break;
@@ -1041,18 +1619,35 @@ int main(int argc, char **argv)
 		case 'I': o.interval_ns = strtoull(optarg, NULL, 0); break;
 		case 'S': o.seconds = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 'P': o.poisson = 1; break;
+		case 'K': o.burst = atoi(optarg); break;
 		case 'H': o.hist = optarg; break;
 		case 'o': o.out = optarg; break;
 		case 'Z': o.series = optarg; break;
+		case 'Q': o.series_ms = optarg; break;
+		case 'G': o.loghash = optarg; break;
+		case 'F': o.fail_fast = 1; break;
 		case 'v': o.verbose = 1; break;
 		case 'w': o.monitor_s = atoi(optarg); break;
 		case 'C': o.pin_cpu = atoi(optarg); break;
 		case 'e': o.enable = 1; break;
+		case 'W': o.workers = atoi(optarg); break;
+		case 'L': o.lead_in_ms = atof(optarg); break;
+		case 'T': o.out_min_ns = strtoull(optarg, NULL, 0); break;
 		default: usage(argv[0]);
 		}
 	}
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	if (o.workers < 0)
+		o.workers = (!o.out || o.out_min_ns) && !o.monitor_s ? 2 : 0;
+	if (o.workers && ((o.out && !o.out_min_ns) || o.monitor_s)) {
+		fprintf(stderr, "--workers: not with --out (unless --out-min-ns) or --monitor\n");
+		return 2;
+	}
+	if (o.workers > MAX_WORKERS) {
+		fprintf(stderr, "--workers: at most %d\n", MAX_WORKERS);
+		return 2;
+	}
 
 	/* The verdict ring is 256 records = 2 ms at 8 us a round, so a consumer
 	 * thread that is off the CPU for 2 ms loses records, and every lost
@@ -1086,6 +1681,19 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		memset(series, 0xff, series_rounds * series_stride);
+	}
+	if (o.loghash && !(loghash_f = fopen(o.loghash, "w"))) {
+		perror(o.loghash);
+		return 1;
+	}
+	if (o.series_ms) {
+		sms_stride = 1 + dev.info.node_count;
+		sms_bins = (uint64_t)((o.seconds ? o.seconds : 60) + 2) * 1000;
+		sms = calloc(sms_bins * sms_stride, sizeof *sms);
+		if (!sms) {
+			perror("series-ms");
+			return 1;
+		}
 	}
 	if (o.out) {
 		out = fopen(o.out, "w");
@@ -1138,7 +1746,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	dev.zc_room_from_records = getenv("SSR_ROOM_MMIO") ? 0 : 1;     /* SSR_ROOM_MMIO=1: the old register read */
 	if (o.zc) {
 		ret = ssr_dev_map(&dev);        /* resets the zero-copy cursor too */
 		if (ret) {
@@ -1181,10 +1788,22 @@ int main(int argc, char **argv)
 		struct ssr_status st;
 		if (ssr_dev_status(&dev, &st))
 			return 1;
-		consumer_base = st.prop_consumer;
+		ring_base = o.zc ? dev.zc_producer : st.prop_producer;
+		tx_last = dev.regs ? dev.regs[SSR_REG_TX_PAY_FRAMES / 4] : 0;
 	}
 	pick_cores(&consumer_cpu, &producer_cpu);
-	printf("cores: consumer %d, producer %d (NIC on NUMA node %d)\n", consumer_cpu, producer_cpu, nic_numa_node(o.dev));
+	nworkers = o.workers;
+	workers_init();
+	for (int i = 0; i < nworkers; i++)
+		workers[i].cpu = pick_worker_core(i);
+	printf("cores: consumer %d, producer %d", consumer_cpu, producer_cpu);
+	for (int i = 0; i < nworkers; i++)
+		printf(", worker %d", workers[i].cpu);
+	printf(" (NIC on NUMA node %d)\n", nic_numa_node(o.dev));
+	if (!strcmp(o.mode, "copybatch") && fcntl(dev.fd, F_SETFL, fcntl(dev.fd, F_GETFL) | O_NONBLOCK) < 0) {
+		perror("O_NONBLOCK");
+		return 1;
+	}
 	if (!strcmp(o.mode, "copybusy")) {
 		/* the poller's core: the NIC node's next core below the bench's two
 		 * (same parity: on these hosts a node's cores are every other number) */
@@ -1207,7 +1826,15 @@ int main(int argc, char **argv)
 		sched_getaffinity(0, sizeof rest, &rest);
 		CPU_CLR(consumer_cpu, &rest);
 		CPU_CLR(producer_cpu, &rest);
+		for (int i = 0; i < nworkers; i++)
+			if (workers[i].cpu >= 0)
+				CPU_CLR(workers[i].cpu, &rest);
 		sched_setaffinity(0, sizeof rest, &rest);
+		/* the CSV writer was created before this mask, with every core: it woke every ms on the
+		 * consumer's or producer's core and the pinned thread lost ms-long slices to it - verdict
+		 * ring lapped every ~100 ms in both CSV runs of 2026-10-15 */
+		if (o.out)
+			pthread_setaffinity_np(csv_thread, sizeof rest, &rest);
 	}
 	/* Every page in memory now and for good: the histograms (a new bin is a
 	 * new page), the CSV ring, own[], the threads' stacks to come. A first
@@ -1219,6 +1846,8 @@ int main(int argc, char **argv)
 	if (mlockall(MCL_CURRENT | MCL_FUTURE))
 		perror("mlockall");
 	pthread_create(&clk_tid, NULL, ssr_clock_thread, (void *)&stop_flag);       /* off the two pinned cores, like the rest */
+	for (int i = 0; i < nworkers; i++)
+		pthread_create(&workers[i].tid, NULL, peer_worker, &workers[i]);
 	pthread_create(&consumer, NULL, o.zc ? zc_consumer : copy_consumer, NULL);
 	while (!__atomic_load_n(&consumer_ready, __ATOMIC_ACQUIRE))
 		;
@@ -1233,8 +1862,11 @@ int main(int argc, char **argv)
 	 * alone at 100 %: 9.7 and 13.3 ms at 0.023 s with a 2 ms lead, none in
 	 * two runs with 200 ms). What runs slow in the first tens of ms is not
 	 * identified (not the cluster: one node alone shows it); 200 ms keeps it
-	 * out of the measurement. 2026-10-06. */
-	t0 = now_ns() + 200000000ULL;
+	 * out of the measurement. 2026-10-06. Now --lead-in-ms, default 300
+	 * (2026-10-14, the same as wvr-bench's: there the cause was found - the
+	 * cores start at the powersave governor's 800 MHz and need the spinning
+	 * to reach their clock; no request is made in it, nothing is excluded). */
+	t0 = now_ns() + (uint64_t)(o.lead_in_ms * 1e6);
 	report_t0 = t0;
 	pthread_create(&rep_thread, NULL, reporter, NULL);
 	pin_this_thread(producer_cpu);                  /* last: nothing else is created after this */
@@ -1244,23 +1876,22 @@ int main(int argc, char **argv)
 		 * sleeping: usleep(1) is 50 us on these kernels and quantised the
 		 * request phase within the round. */
 		uint64_t t_end = o.seconds ? t0 + (uint64_t)o.seconds * 1000000000ULL : UINT64_MAX;
-		uint64_t due = t0, rng = 0x9E3779B97F4A7C15ULL ^ t0, created, now;
+		uint64_t rng = 0x9E3779B97F4A7C15ULL ^ t0, created, now;
+		uint64_t due = next_due(t0, t0, 0, &rng);
+		const int batching = !strcmp(o.mode, "copybatch");
 
-		for (uint64_t i = 0; (!o.count || i < o.count) && !stop_flag; i++) {
+		if (batching && !(batch_buf = calloc(TX_BATCH, REQ_BYTES))) {
+			perror("batch");
+			return 1;
+		}
+		for (uint64_t i = 0; (!o.count || i < o.count) && !stop_flag; i++, due = next_due(due, t0, i, &rng)) {
 			/* A strictly periodic source locks its phase to the 8 us round
 			 * (every request of a 2857 ns schedule lands at one of 14 phases,
 			 * forever) and the latency it measures is that of those phases,
 			 * not of the system: 44 us at 40 % and 12 us at 50 % on
 			 * 2026-10-04. Poisson arrivals (exponential gaps, the interval
 			 * as the mean) spread the phase; the mean rate is the same. */
-			if (o.poisson) {
-				double u;
-				rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;          /* xorshift64 */
-				u = (double)(rng >> 11) / 9007199254740992.0;                 /* (0, 1) */
-				due += (uint64_t)(-log(1.0 - u) * (double)o.interval_ns);
-			} else
-				due = t0 + i * o.interval_ns;
-
+			/* (due: next_due(), in the loop's increment) */
 			/* The reporter wants the propose() window: swap it here,
 			 * between two requests (prod_swap_req). */
 			if (__atomic_load_n(&prod_swap_req, __ATOMIC_RELAXED)) {
@@ -1294,18 +1925,43 @@ int main(int argc, char **argv)
 				uint64_t lag = now - due;
 				static int was_late;
 				if ((int64_t)lag > 20000) {
-					sched_late++;
-					sched_stalls += !was_late;
+					pst.sched_late++;
+					pst.sched_stalls += !was_late;
 				}
 				was_late = (int64_t)lag > 20000;
-				if ((int64_t)lag > (int64_t)sched_lag_max) {
-					sched_lag_max = lag;
-					sched_lag_max_at = due - t0;
+				if ((int64_t)lag > (int64_t)pst.sched_lag_max) {
+					pst.sched_lag_max = lag;
+					pst.sched_lag_max_at = due - t0;
 				}
 			}
-			ret = propose_one((uint32_t)proposed, piece, created, now);   /* not i: a rejected slot takes no number */
+			if (batching) {
+				/* the next request too, if its time has already come */
+				uint64_t r2 = rng, peek = next_due(due, t0, i + 1, &r2);
+
+				batch_add(created, now);
+				if (batch_n < TX_BATCH && (!o.count || i + 1 < o.count) && peek < t_end && peek <= now_ns())
+					continue;
+				ret = batch_flush();
+				if (ret) {
+					fprintf(stderr, "propose %" PRIu64 ": %s\n", i, strerror(-ret));
+					break;
+				}
+				continue;
+			}
+			if (o.fail_fast && __atomic_load_n(&own_out, __ATOMIC_ACQUIRE)) {
+				if (!prod_parked) {           /* what is posted must be visible to the flush */
+					if (o.zc)
+						ssr_zc_doorbell(&dev);
+					__atomic_store_n(&prod_parked, 1, __ATOMIC_RELEASE);
+				}
+				aborted++;
+				continue;
+			}
+			if (prod_parked)
+				__atomic_store_n(&prod_parked, 0, __ATOMIC_RELEASE);
+			ret = propose_one(pst.proposed, piece, created, now);   /* not i: a rejected slot takes no number */
 			if (ret == -EAGAIN) {
-				rejected++;
+				pst.rejected++;
 				continue;
 			}
 			if (ret) {
@@ -1316,12 +1972,14 @@ int main(int argc, char **argv)
 	}
 	if (o.zc)
 		ssr_zc_doorbell(&dev);
+	if (batch_n)
+		batch_flush();
 	t1 = now_ns();
 
 	/* let the last ones commit (after ^C too): a round plus the control
 	 * period, generously */
 	deadline = now_ns() + 200000000ULL;
-	while (committed < proposed && now_ns() < deadline)
+	while (ost.committed < pst.proposed && now_ns() < deadline)
 		usleep(100);
 	stop_flag = 1;
 	pthread_join(rep_thread, NULL);
@@ -1329,17 +1987,22 @@ int main(int argc, char **argv)
 	if (!o.zc)
 		pthread_cancel(consumer);           /* read() may be blocked */
 	pthread_join(consumer, NULL);
+	workers_stop = 1;                       /* after the consumer: they drain what it handed them */
+	for (int i = 0; i < nworkers; i++)
+		pthread_join(workers[i].tid, NULL);
 
 	printf("\noffered %" PRIu64 " requests of %d B in %.3f s (%.1f/s): %" PRIu64 " proposed, %" PRIu64 " rejected (ring full); committed %" PRIu64 ", records %" PRIu64 "\n",
-	       proposed + rejected, REQ_BYTES, (t1 - t0) / 1e9, (proposed + rejected) * 1e9 / (double)(t1 - t0 ? t1 - t0 : 1),
-	       proposed, rejected, committed, records_seen);
+	       pst.proposed + pst.rejected, REQ_BYTES, (t1 - t0) / 1e9, (pst.proposed + pst.rejected) * 1e9 / (double)(t1 - t0 ? t1 - t0 : 1),
+	       pst.proposed, pst.rejected, ost.committed, ost.records_seen);
 	printf("clock: rate %+.3f ppm, fit residual %.0f ns rms at the end\n", (ssr_clock_cur.rate - 1.0) * 1e6, ssr_clock_rms_ns);
 	printf("records lost to the ring lapping the poller %" PRIu64 ", torn reads re-polled %" PRIu64 ", CSV lines dropped %" PRIu64 ", records seen >50 us after their decision %" PRIu64 "\n",
-	       dev.zc_lapped, dev.zc_torn, csv_dropped, seen_late);
-	if (dev.zc_lapped)
-		printf("WARNING: records were lost; %" PRIu64 " own requests committed while the count was resynchronising "
-		       "have no latency (the stalled ones: the own tail is understated)%s; the peers' segments are unaffected.\n",
-		       own_unmatched, own_synced ? "" : ", and the count was NOT resynchronised by the end");
+	       dev.zc_lapped, dev.zc_torn, csv_dropped, ost.seen_late);
+	ost.unseen = ost.gap + ost.unknown;
+	printf("own requests (local delivery): %" PRIu64 " pieces read back in place, %" PRIu64 " BAD; %" PRIu64
+	       " in no record seen (gap), %" PRIu64 " still open, settled late: %" PRIu64 " committed (latency mean %.1f max %.1f us), %"
+	       PRIu64 " failed, %" PRIu64 " unknown\n",
+	       ost.checked, ost.bad, ost.gap, ost.open, ost.late, ost.late ? ost.late_sum_us / ost.late : 0.0, ost.late_max_us,
+	       ost.failed, ost.unknown);
 	if (out) {
 		pthread_join(csv_thread, NULL);
 		fclose(out);
@@ -1352,15 +2015,24 @@ int main(int argc, char **argv)
 				hist_merge(&cum[k], &win[b][k]);
 		for (b = 0; b < 2; b++)
 			hist_merge(&cum[H_PROPOSE], prod_win[b]);
+		for (int i = 0; i < nworkers; i++)
+			for (b = 0; b < 2; b++)
+				for (k = H_APP_NIC; k <= H_TOTAL; k++)
+					hist_merge(&cum[k], &workers[i].win[b][k]);
 	}
 	hist_report(hist_name[H_COMMIT], &cum[H_COMMIT]);
 	hist_report(hist_name[H_COMMIT_H], &cum[H_COMMIT_H]);
 	hist_report(hist_name[H_PROPOSE], &cum[H_PROPOSE]);
 	printf("rejected (ring full, open loop) %" PRIu64 "; producer behind schedule by > 20 us: %" PRIu64 " sends in %" PRIu64
 	       " stalls, worst %.1f us at %.3f s\n",
-	       rejected, sched_late, sched_stalls, sched_lag_max / 1e3, sched_lag_max_at / 1e9);
-	printf("peers' requests seen %" PRIu64 " (%" PRIu64 " without hardware stamps, %" PRIu64 " with stamps out of order):\n",
-	       peer_reqs, peer_unstamped, peer_disordered);
+	       pst.rejected, pst.sched_late, pst.sched_stalls, pst.sched_lag_max / 1e3, pst.sched_lag_max_at / 1e9);
+	if (o.fail_fast)
+		printf("failed at once (--fail-fast): %" PRIu64 " flushed at our halts / leaves, %" PRIu64 " arriving while out\n",
+		       aborted_flush, aborted);
+	struct peer_stats ps = peer_sum(&peer_dropped);
+	printf("peers' requests seen %" PRIu64 " (%" PRIu64 " without hardware stamps, %" PRIu64 " with stamps out of order); "
+	       "%d workers, records not handed to one (queue full) %" PRIu64 ", skipped by one too far behind %" PRIu64 ":\n",
+	       ps.reqs, ps.unstamped, ps.disordered, nworkers, peer_dropped, ps.stale);
 	{
 		int k;
 		for (k = H_APP_NIC; k <= H_GAP; k++)
@@ -1378,8 +2050,27 @@ int main(int argc, char **argv)
 			perror(o.series);
 		if (f)
 			fclose(f);
-		printf("SERIES file=%s first_round=%" PRIu64 " rounds=%" PRIu64 " stride=%u round_ns=%u\n", o.series,
-		       series_first, used, series_stride, dev.info.round_ns);
+		printf("SERIES file=%s first_round=%" PRIu64 " rounds=%" PRIu64 " stride=%u round_ns=%u round_offset=%" PRIu64 "\n", o.series,
+		       series_first, used, series_stride, dev.info.round_ns, (uint64_t)dev.info.round_offset);
+	}
+	if (sms) {
+		FILE *f = fopen(o.series_ms, "w");
+		uint64_t used = 0, i;
+
+		for (i = 0; i < sms_bins; i++)
+			if (sms[i * sms_stride])
+				used = i + 1;
+		if (!f || fwrite(sms, sizeof *sms * sms_stride, used, f) != used)
+			perror(o.series_ms);
+		if (f)
+			fclose(f);
+		printf("SERIESMS file=%s first_round=%" PRIu64 " bins=%" PRIu64 " stride=%u round_ns=%u bin_ns=1000000 round_offset=%" PRIu64 "\n",
+		       o.series_ms, sms_first, used, sms_stride, dev.info.round_ns, (uint64_t)dev.info.round_offset);
+	}
+	if (loghash_f) {
+		loghash_flush();
+		fclose(loghash_f);
+		printf("LOGHASH file=%s block_rounds=4096\n", o.loghash);
 	}
 	/* --hist: the commit latency's whole histogram, "lo_ns count" a non-empty
 	 * 10 ns bin (the format of wvr-bench, scar-bench and Mu's main-ol --hist) */
@@ -1389,7 +2080,7 @@ int main(int argc, char **argv)
 			const struct hist *h = &cum[H_COMMIT];
 			fprintf(hf, "# latency histogram, ns: bin_lo count (bins of %d ns)\n", HIST_BIN_NS);
 			for (size_t b = 0; b < HIST_BINS; b++)
-				if (h->bins[b]) fprintf(hf, "%zu %u\n", b * HIST_BIN_NS, h->bins[b]);
+				if (h->bins[b]) fprintf(hf, "%zu %" PRIu64 "\n", b * HIST_BIN_NS, h->bins[b]);
 			fprintf(hf, "# over %" PRIu64 " max %" PRId64 " n %" PRIu64 " below %" PRIu64 "\n",
 				h->above, h->max, h->n, h->below);
 			fclose(hf);
@@ -1398,26 +2089,34 @@ int main(int argc, char **argv)
 	}
 	/* one line for scripts: everything a sweep plots */
 	printf("SUMMARY node=%u mode=%s arrivals=%s interval_ns=%" PRIu64 " seconds=%.3f proposed=%" PRIu64 " rejected=%" PRIu64
-	       " committed=%" PRIu64 " offered_rps=%.1f committed_rps=%.1f records=%" PRIu64   " lost=%" PRIu64 " own_unmatched=%" PRIu64 " own_synced=%d torn=%" PRIu64 " seen_late=%" PRIu64 " sched_late=%" PRIu64 " sched_stalls=%" PRIu64 " sched_lag_max_us=%.1f sched_lag_max_at_s=%.3f"
+	       " committed=%" PRIu64 " offered_rps=%.1f committed_rps=%.1f records=%" PRIu64   " lost=%" PRIu64 " own_unmatched=%" PRIu64 " own_unseen=%" PRIu64 " own_synced=%d torn=%" PRIu64 " seen_late=%" PRIu64 " sched_late=%" PRIu64 " sched_stalls=%" PRIu64 " sched_lag_max_us=%.1f sched_lag_max_at_s=%.3f"
 	       " peers=%" PRIu64 " lat_min=%.2f lat_p50=%.2f lat_p90=%.2f lat_p99=%.2f lat_p999=%.2f lat_max=%.2f lat_mean=%.2f"
 	       " lath_p50=%.2f lath_p99=%.2f lath_max=%.2f"
-	       " hop_p50=%.2f hop_p99=%.2f app_nic_p50=%.2f app_nic_p99=%.2f nic_wire_p50=%.2f nic_wire_p99=%.2f"
+	       " hop_p50=%.2f hop_p99=%.2f hop_p999=%.2f hop_max=%.2f app_nic_p50=%.2f app_nic_p99=%.2f nic_wire_p50=%.2f nic_wire_p99=%.2f"
 	       " rx_dec_p50=%.2f rx_dec_p99=%.2f dec_app_p50=%.2f dec_app_p99=%.2f total_p50=%.2f total_p99=%.2f propose_p50=%.2f propose_p99=%.2f"
-	       " ev_halt=%" PRIu64 " ev_leave=%" PRIu64 " ev_join=%" PRIu64 " gaps=%" PRIu64 " gap_rounds=%" PRIu64 " gap_max=%" PRIu64 "\n",
-	       dev.info.node_id, o.mode, o.poisson ? "poisson" : "periodic", o.interval_ns, (t1 - t0) / 1e9, proposed + rejected, rejected, committed,
-	       (proposed + rejected) * 1e9 / (double)(t1 - t0 ? t1 - t0 : 1), committed * 1e9 / (double)(t1 - t0 ? t1 - t0 : 1),
-	       records_seen, dev.zc_lapped, own_unmatched, own_synced, dev.zc_torn, seen_late, sched_late, sched_stalls, sched_lag_max / 1e3, sched_lag_max_at / 1e9, peer_reqs,
+	       " ev_halt=%" PRIu64 " ev_leave=%" PRIu64 " ev_join=%" PRIu64 " gaps=%" PRIu64 " gap_rounds=%" PRIu64 " gap_max=%" PRIu64
+	       " workers=%d peer_dropped=%" PRIu64 " peer_stale=%" PRIu64 " aborted=%" PRIu64 " aborted_flush=%" PRIu64
+	       " own_checked=%" PRIu64 " own_bad=%" PRIu64 " own_gap=%" PRIu64 " own_open=%" PRIu64 " own_late=%" PRIu64
+	       " own_late_mean_us=%.1f own_late_max_us=%.1f own_failed=%" PRIu64 " own_unknown=%" PRIu64 " own_gap_lib=%" PRIu64 "\n",
+	       dev.info.node_id, o.mode, o.poisson ? "poisson" : "periodic", o.interval_ns, (t1 - t0) / 1e9, pst.proposed + pst.rejected + aborted, pst.rejected,
+	       ost.committed, (pst.proposed + pst.rejected + aborted) * 1e9 / (double)(t1 - t0 ? t1 - t0 : 1),
+	       ost.committed * 1e9 / (double)(t1 - t0 ? t1 - t0 : 1),
+	       ost.records_seen, dev.zc_lapped, (uint64_t)0, ost.unseen, 1, dev.zc_torn, ost.seen_late, pst.sched_late, pst.sched_stalls, pst.sched_lag_max / 1e3, pst.sched_lag_max_at / 1e9, ps.reqs,
 	       cum[H_COMMIT].n ? cum[H_COMMIT].min / 1e3 : 0.0, hist_pct(&cum[H_COMMIT], 500), hist_pct(&cum[H_COMMIT], 900),
 	       hist_pct(&cum[H_COMMIT], 990), hist_pct(&cum[H_COMMIT], 999), cum[H_COMMIT].n ? cum[H_COMMIT].max / 1e3 : 0.0,
 	       cum[H_COMMIT].n ? (double)cum[H_COMMIT].sum / cum[H_COMMIT].n / 1e3 : 0.0,
 	       hist_pct(&cum[H_COMMIT_H], 500), hist_pct(&cum[H_COMMIT_H], 990), cum[H_COMMIT_H].n ? cum[H_COMMIT_H].max / 1e3 : 0.0,
-	       hist_pct(&cum[H_HOP], 500), hist_pct(&cum[H_HOP], 990), hist_pct(&cum[H_APP_NIC], 500), hist_pct(&cum[H_APP_NIC], 990),
+	       hist_pct(&cum[H_HOP], 500), hist_pct(&cum[H_HOP], 990), hist_pct(&cum[H_HOP], 999),
+	       cum[H_HOP].n ? cum[H_HOP].max / 1e3 : 0.0, hist_pct(&cum[H_APP_NIC], 500), hist_pct(&cum[H_APP_NIC], 990),
 	       hist_pct(&cum[H_NIC_WIRE], 500), hist_pct(&cum[H_NIC_WIRE], 990), hist_pct(&cum[H_RX_DECIDE], 500), hist_pct(&cum[H_RX_DECIDE], 990),
 	       hist_pct(&cum[H_DECIDE_APP], 500), hist_pct(&cum[H_DECIDE_APP], 990), hist_pct(&cum[H_TOTAL], 500), hist_pct(&cum[H_TOTAL], 990),
-	       hist_pct(&cum[H_PROPOSE], 500), hist_pct(&cum[H_PROPOSE], 990), ev_halt, ev_leave, ev_join, gaps, gap_rounds, gap_max);
+	       hist_pct(&cum[H_PROPOSE], 500), hist_pct(&cum[H_PROPOSE], 990), ev_halt, ev_leave, ev_join, gaps, gap_rounds, gap_max,
+	       nworkers, peer_dropped, ps.stale, aborted, aborted_flush,
+	       ost.checked, ost.bad, ost.gap, ost.open, ost.late, ost.late ? ost.late_sum_us / ost.late : 0.0, ost.late_max_us,
+	       ost.failed, ost.unknown, dev.zc_own_gap);
 
 	if (saved_poll_us >= 0)
 		set_poll_us(saved_poll_us);
 	ssr_dev_close(&dev);
-	return committed == proposed ? 0 : 3;
+	return ost.committed == pst.proposed ? 0 : 3;
 }

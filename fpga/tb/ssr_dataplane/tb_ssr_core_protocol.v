@@ -419,7 +419,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_time_fault_count(tfc_w),
         // not in this bench: the proposal ring, delivery, the datapath counters
         .i_prop_idle('0), .i_prop_error('0), .i_prop_pending('0), .i_prop_error_code('0),
-        .i_prop_consumer('0), .i_prop_fetch('0), .i_prop_inflight('0), .i_prop_reads('0),
+        .i_prop_consumer('0), .i_prop_fetch('0), .i_prop_inflight('0), .i_prop_next('0), .i_prop_reads('0),
         .i_prop_read_errors('0), .i_unit_idle('0), .i_tag_high_water('0), .i_verdict_seq('0),
         .i_tx_ctrl_frames('0), .i_tx_pay_frames('0), .i_tx_empty('0), .i_tx_overrun('0),
         .i_tx_missed('0), .i_tx_host_frames('0), .i_tx_cpl_count('0), .i_tx_cpl_ts('0), .i_rx_frames('0),
