@@ -130,11 +130,9 @@ static int ssr_poller_fn(void *arg)
  *              an mmap() of the proposal ring marks it stale and the next
  *              write() reads the register once (two proposers on one card are
  *              forbidden anyway: their counters fight, see host_driver.md).
- *   consumer   the room check uses the value last read and reads the register
- *              only when that value says the ring is full.
- *   status     read with the consumer, i.e. only when the ring looks full: a
- *              NIC that stopped on an error stops consuming, the ring fills
- *              within 2^prop_depth_log2 writes, and the error surfaces there. */
+ *   room       from own_free, which read() advances as it hands decided
+ *              rounds over (local delivery, docs/local_delivery.md): no
+ *              register at all. PROP_STATUS is read only while the ring is full. */
 /* write(): one piece of 1..SSR_PROPOSAL_PIECE_BYTES, or a BATCH of k whole
  * pieces (n = k x SSR_PROPOSAL_PIECE_BYTES, k > 1): k ring entries for one
  * system call, one lock and one doorbell. At 2 us rounds a node commits up to
@@ -161,50 +159,36 @@ static ssize_t ssr_write_locked(struct mqnic_app_ssr *ssr, struct file *file, co
 	if (ret)
 		return ret;
 
-	deadline = jiffies + HZ;
 	if (ssr->tx_mode == SSR_TX_MODE_REG_READS) {
 		/* The write() of 2026-09 to 2026-10-06, kept as the naive kernel
-		 * path for the comparison: the register is the truth about the
-		 * producer, and the consumer and the status are read on every call. */
+		 * path for the comparison: three registers read on every call. The
+		 * consumer no longer decides the room (local delivery: an entry is
+		 * ours until its round is decided, own_free); it is read for the
+		 * cost the comparison measures. */
 		ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
-		for (;;) {
-			ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
-			status = ssr_readl(ssr, SSR_REG_PROP_STATUS);
-			if (status & SSR_PROP_STATUS_ERROR) {
-				ret = -EIO;
-				goto out;
-			}
-			if ((u32)(ssr->producer - ssr->consumer_seen) < depth)
-				break;
-			if (file->f_flags & O_NONBLOCK) {
-				ret = -EAGAIN;
-				goto out;
-			}
-			if (time_after(jiffies, deadline)) {
-				ret = -ETIMEDOUT;
-				goto out;
-			}
-			usleep_range(2, 10);
-		}
-		goto room;
-	}
-
-	if (READ_ONCE(ssr->producer_stale)) {
-		ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
-		ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
-		WRITE_ONCE(ssr->producer_stale, false);
-	}
-
-	/* room: producer - consumer < depth, counted mod 2^32 */
-	while ((u32)(ssr->producer - ssr->consumer_seen) >= depth) {
-		ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+		(void)ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
 		status = ssr_readl(ssr, SSR_REG_PROP_STATUS);
 		if (status & SSR_PROP_STATUS_ERROR) {
 			ret = -EIO;
 			goto out;
 		}
-		if ((u32)(ssr->producer - ssr->consumer_seen) < depth)
-			break;
+	} else if (READ_ONCE(ssr->producer_stale)) {
+		ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
+		WRITE_ONCE(ssr->producer_stale, false);
+	}
+
+	/* Room: producer - own_free < depth, mod 2^32. own_free moves when read()
+	 * hands a decided round over, so a writer whose reader stops waits here:
+	 * the entries are the log's until then. A NIC stopped on a read error
+	 * stops sending, nothing more is decided, the ring fills and the error
+	 * surfaces here. */
+	deadline = jiffies + HZ;
+	while ((u32)(ssr->producer - READ_ONCE(ssr->own_free)) >= depth) {
+		status = ssr_readl(ssr, SSR_REG_PROP_STATUS);
+		if (status & SSR_PROP_STATUS_ERROR) {
+			ret = -EIO;
+			goto out;
+		}
 		if (file->f_flags & O_NONBLOCK) {
 			ret = -EAGAIN;
 			goto out;
@@ -216,20 +200,13 @@ static ssize_t ssr_write_locked(struct mqnic_app_ssr *ssr, struct file *file, co
 		usleep_range(2, 10);
 	}
 
-room:
-	/* The lazy path knows the consumer only as of the last time the ring
-	 * looked full: for a batch, look again before cutting it short. */
-	room = depth - (u32)(ssr->producer - ssr->consumer_seen);
-	if (room < want) {
-		ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
-		room = depth - (u32)(ssr->producer - ssr->consumer_seen);
-	}
+	room = depth - (u32)(ssr->producer - READ_ONCE(ssr->own_free));
 	if (want > room)
 		want = room;
 	for (i = 0; i < want; i++) {
 		size_t len = n > SSR_PROPOSAL_PIECE_BYTES ? SSR_PROPOSAL_PIECE_BYTES : n;
 
-		entry = (u8 *)ssr->prop_ring + (size_t)((ssr->producer + i) & (depth - 1)) * ssr->info.page_bytes;
+		entry = ssr_prop_entry(ssr, ssr->producer + i);
 		memset(entry, 0, SSR_PROPOSAL_PAYLOAD_OFF);      /* the header row belongs to the FPGA */
 		if (copy_from_user(entry + SSR_PROPOSAL_PAYLOAD_OFF, buf + (size_t)i * SSR_PROPOSAL_PIECE_BYTES, len))
 			break;
@@ -250,10 +227,13 @@ out:
 	return ret;
 }
 
+/* After a flush the NIC's indices jumped to the producer: nothing below it is
+ * on its way any more, so everything is free (the rounds that sent entries
+ * before it are still decided and handed over by read() as usual). */
 void ssr_datapath_follow_producer(struct mqnic_app_ssr *ssr)
 {
 	ssr->producer = ssr_readl(ssr, SSR_REG_PROP_PRODUCER);
-	ssr->consumer_seen = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
+	WRITE_ONCE(ssr->own_free, ssr->producer);
 	WRITE_ONCE(ssr->producer_stale, false);
 }
 
@@ -263,11 +243,18 @@ void ssr_datapath_follow_producer(struct mqnic_app_ssr *ssr)
  * the record names already holds a LATER round of the same node and fragment:
  * the payload ring (2^pay_depth_log2 rounds as CONFIGURE set it: ~2 ms at N = 3 with 48 MiB) went
  * round while the reader was away, and those bytes are gone. -EIO if a page
- * carries anything else, which no lap explains. */
-static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_delivery *d)
+ * carries anything else, which no lap explains.
+ *
+ * Our own bytes (LOCAL DELIVERY, docs/local_delivery.md) are proposal-ring
+ * entries, *own_from .. + *own_n - 1, a whole piece each: a commit's
+ * own_first .. + frag_count[self] - 1; a HALT's or LEAVE's pending rounds,
+ * less any read() has handed over already (a time fault after a deadline:
+ * that round was committed). */
+static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_delivery *d, u32 *own_from, u32 *own_n)
 {
 	const u8 *rec = ssr_record_ptr(ssr, seq);
-	u32 k, f, off = 0;
+	u8 kind = rec[SSR_VERDICT_OFF_KIND];
+	u32 k, f, off = 0, i, at;
 
 	memcpy(d->record, rec, SSR_VERDICT_RECORD_BYTES);
 	d->round_id = get_unaligned_be64(rec + SSR_VERDICT_OFF_ROUND_ID);
@@ -277,26 +264,56 @@ static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_del
 	d->present_set = rec[SSR_VERDICT_OFF_PRESENT_SET];
 	d->node_count = rec[SSR_VERDICT_OFF_NODE_COUNT];
 	d->self_index = rec[SSR_VERDICT_OFF_SELF_INDEX];
-	if (d->node_count > SSR_VERDICT_MAX_NODES)
+	if (d->node_count > SSR_VERDICT_MAX_NODES || d->self_index >= SSR_VERDICT_MAX_NODES)
 		return -EIO;
-	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++)
+	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++) {
 		d->frag_count[k] = get_unaligned_be16(rec + SSR_VERDICT_OFF_FRAG_COUNTS + 2 * k);
-	d->prop_consumer = get_unaligned_be32(rec + SSR_VERDICT_OFF_PROP_CONSUMER);
+		d->node_off[k] = 0;
+		d->node_len[k] = 0;
+	}
+	d->own_first = get_unaligned_be32(rec + SSR_VERDICT_OFF_OWN_FIRST);
+	memset(d->own_sent, 0, sizeof(d->own_sent));
+	*own_from = d->own_first;
+	*own_n = 0;
+	d->total_len = 0;
 
-	/* A halt, leave or join (count_ack.md 12) has no pages: the record is
-	 * the whole delivery (a halt's frag_count is its row, not pages). */
-	if (rec[SSR_VERDICT_OFF_KIND] != SSR_VERDICT_KIND_COMMIT) {
-		for (k = 0; k < SSR_VERDICT_MAX_NODES; k++) {
-			d->node_off[k] = 0;
-			d->node_len[k] = 0;
+	/* A halt or leave: the pieces of the rounds it left unjudged, in round
+	 * order, so the application has them whatever their outcome turns out
+	 * to be; a join has nothing. Neither has pages (a halt's frag_count is
+	 * its row). */
+	if (kind != SSR_VERDICT_KIND_COMMIT) {
+		if (kind == SSR_VERDICT_KIND_HALT || kind == SSR_VERDICT_KIND_LEAVE) {
+			at = d->own_first;
+			for (i = 0; i < 4; i++) {
+				u8 sent = rec[SSR_VERDICT_OFF_EVENT_SENT + i];
+
+				/* a round read() has handed over already was committed */
+				if ((s32)(at + sent - READ_ONCE(ssr->own_free)) > 0)
+					d->own_sent[i] = sent;
+				else if (*own_n == 0)
+					*own_from = at + sent;
+				if (d->own_sent[i])
+					*own_n += sent;
+				at += sent;
+			}
+			d->node_len[d->self_index] = *own_n * SSR_PROPOSAL_PIECE_BYTES;
+			d->total_len = d->node_len[d->self_index];
 		}
 		return 0;
 	}
 
+	d->own_sent[0] = (u8)d->frag_count[d->self_index];
 	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++) {
 		d->node_off[k] = off;
-		d->node_len[k] = 0;
-		if (k >= d->node_count || k == d->self_index || !(d->present_set & (1u << k)))
+		if (k >= d->node_count)
+			continue;
+		if (k == d->self_index) {
+			*own_n = d->frag_count[k];
+			d->node_len[k] = *own_n * SSR_PROPOSAL_PIECE_BYTES;
+			off += d->node_len[k];
+			continue;
+		}
+		if (!(d->present_set & (1u << k)))
 			continue;
 		for (f = 0; f < d->frag_count[k]; f++) {
 			const u8 *page = ssr_page_ptr(ssr, d->round_id, k, f);
@@ -323,6 +340,38 @@ static int ssr_build_delivery(struct mqnic_app_ssr *ssr, u64 seq, struct ssr_del
 	return 0;
 }
 
+/* The outcome read() hands over next, as a delivery of kind
+ * SSR_VERDICT_KIND_OUTCOME (ssr_uapi.h): no bytes (they came with the event). */
+static void ssr_build_outcome(struct mqnic_app_ssr *ssr, const struct ssr_outcome *o, struct ssr_delivery *d)
+{
+	u8 *rec = d->record;
+	u32 k;
+
+	memset(d, 0, sizeof(*d));
+	put_unaligned_be64(o->round_id, rec + SSR_VERDICT_OFF_ROUND_ID);
+	put_unaligned_be64(o->seq, rec + SSR_VERDICT_OFF_SEQ);
+	put_unaligned_be32((u32)o->run_id, rec + SSR_VERDICT_OFF_RUN_ID);
+	rec[SSR_VERDICT_OFF_NODE_COUNT] = ssr->info.node_count;
+	rec[SSR_VERDICT_OFF_SELF_INDEX] = ssr->info.node_id;
+	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++)
+		put_unaligned_be16(o->frag_count[k], rec + SSR_VERDICT_OFF_FRAG_COUNTS + 2 * k);
+	put_unaligned_be16(o->committed, rec + SSR_VERDICT_OFF_FRAG_COUNTS + 2 * ssr->info.node_id);
+	put_unaligned_be32(o->own_first, rec + SSR_VERDICT_OFF_OWN_FIRST);
+	rec[SSR_VERDICT_OFF_EVENT_SENT] = (u8)o->sent;
+	rec[SSR_VERDICT_OFF_KIND] = SSR_VERDICT_KIND_OUTCOME;
+	rec[SSR_VERDICT_OFF_REASON] = o->outcome;
+	d->round_id = o->round_id;
+	d->seq = o->seq;
+	d->run_id = (u32)o->run_id;
+	d->node_count = ssr->info.node_count;
+	d->self_index = ssr->info.node_id;
+	for (k = 0; k < SSR_VERDICT_MAX_NODES; k++)
+		d->frag_count[k] = o->frag_count[k];
+	d->frag_count[ssr->info.node_id] = o->committed;
+	d->own_first = o->own_first;
+	d->own_sent[0] = (u8)o->sent;
+}
+
 static ssize_t ssr_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
 {
 	struct mqnic_app_ssr *ssr = file->private_data;
@@ -334,11 +383,46 @@ static ssize_t ssr_write(struct file *file, const char __user *buf, size_t n, lo
 	return ret;
 }
 
+/* The next outcome read() hands over has been posted; a lapped cursor (64
+ * outcomes posted while nobody read: they are rare) skips to the oldest left. */
+static const struct ssr_outcome *ssr_outcome_next(struct mqnic_app_ssr *ssr)
+{
+	const struct ssr_outcome *o = &ssr->out_ring[ssr->out_read % SSR_OUTCOME_SLOTS];
+	u64 have = READ_ONCE(o->seq);
+
+	if (have == ~0ULL || (s64)(have - ssr->out_read) < 0)
+		return NULL;
+	if (have != ssr->out_read)
+		ssr->out_read = have;
+	smp_rmb();      /* the seq field, then the rest */
+	return o;
+}
+
+/* Copy our own pieces, entries from .. from + n - 1 of the proposal ring. */
+static int ssr_copy_own(struct mqnic_app_ssr *ssr, char __user *p, u32 from, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		if (copy_to_user(p + (size_t)i * SSR_PROPOSAL_PIECE_BYTES,
+				 ssr_prop_entry(ssr, from + i) + SSR_PROPOSAL_PAYLOAD_OFF, SSR_PROPOSAL_PIECE_BYTES))
+			return -EFAULT;
+	return 0;
+}
+
+static void ssr_own_free_to(struct mqnic_app_ssr *ssr, u32 end)
+{
+	if ((s32)(end - READ_ONCE(ssr->own_free)) > 0)
+		WRITE_ONCE(ssr->own_free, end);
+}
+
 static ssize_t ssr_read_locked(struct mqnic_app_ssr *ssr, struct file *file, char __user *buf, size_t cap)
 {
 	struct ssr_delivery *d;
+	const struct ssr_outcome *o;
 	u64 seq;
 	u32 k, f, n = 0, max = ssr->rx_batch > 1 ? ssr->rx_batch : 1;
+	u32 own_from, own_n, i, end;
 	size_t done = 0;
 	char __user *p;
 	ssize_t ret;
@@ -351,7 +435,7 @@ static ssize_t ssr_read_locked(struct mqnic_app_ssr *ssr, struct file *file, cha
 		return ret;
 
 again:
-	if (!ssr_record_ready(ssr)) {
+	if (!ssr_record_ready(ssr) && !ssr_outcome_next(ssr)) {
 		/* Lapped: the slot already holds a newer record than the one we
 		 * wait for, so ours was overwritten - records age out after
 		 * 2^ver_depth_log2 records. Skip to the present rather than wait
@@ -368,7 +452,8 @@ again:
 			goto out;
 		}
 		ssr_poller_kick(ssr);
-		ret = wait_event_interruptible(ssr->wq, ssr_record_due(ssr) || READ_ONCE(ssr->dead));
+		ret = wait_event_interruptible(ssr->wq, ssr_record_due(ssr) || ssr_outcome_due(ssr) ||
+						    READ_ONCE(ssr->dead));
 		if (ret)
 			goto out;
 		if (READ_ONCE(ssr->dead)) {
@@ -386,12 +471,36 @@ again:
 	 * decided after it follow in the same call, as many as fit: at 2 us
 	 * rounds a read() a round paid the system call's fixed part (file
 	 * lookup, the life rwsem, usercopy checks: ~30 % of the reader's core)
-	 * 500k times a second (2026-10-13). */
+	 * 500k times a second (2026-10-13). An outcome goes before the next
+	 * record: it is about a round already behind us. */
 	for (;;) {
 		size_t size;
 
+		o = ssr_outcome_next(ssr);
+		if (o) {
+			ssr_build_outcome(ssr, o, d);
+			size = SSR_DLV_SIZE(d);
+			if (done + sizeof(*d) > cap) {
+				if (done)
+					break;
+				ret = -EMSGSIZE;
+				goto out_free;
+			}
+			if (copy_to_user(buf + done, d, sizeof(*d))) {
+				ret = -EFAULT;
+				goto out_free;
+			}
+			ssr->out_read++;
+			done += size;
+			if (++n >= max || (!ssr_record_ready(ssr) && !ssr_outcome_next(ssr)))
+				break;
+			continue;
+		}
+		if (!ssr_record_ready(ssr))
+			break;
+
 		seq = ssr->next_seq;
-		ret = ssr_build_delivery(ssr, seq, d);
+		ret = ssr_build_delivery(ssr, seq, d, &own_from, &own_n);
 		if (ret == -ESTALE) {
 			if (done)
 				break;          /* hand over what we have; the next call skips ahead */
@@ -426,6 +535,14 @@ again:
 		for (k = 0; k < d->node_count; k++) {
 			if (!d->node_len[k])
 				continue;
+			if (k == d->self_index) {
+				if (ssr_copy_own(ssr, p, own_from, own_n)) {
+					ret = -EFAULT;
+					goto out_free;
+				}
+				p += d->node_len[k];
+				continue;
+			}
 			for (f = 0; f < d->frag_count[k]; f++) {
 				const u8 *page = ssr_page_ptr(ssr, d->round_id, k, f);
 				u32 len = get_unaligned_be16(page + 28);
@@ -437,9 +554,17 @@ again:
 				p += len;
 			}
 		}
+		/* handed over: the entries are the writer's again */
+		if (d->record[SSR_VERDICT_OFF_KIND] == SSR_VERDICT_KIND_COMMIT) {
+			ssr_own_free_to(ssr, d->own_first + d->frag_count[d->self_index]);
+		} else if (d->record[SSR_VERDICT_OFF_KIND] != SSR_VERDICT_KIND_JOIN) {
+			for (i = 0, end = d->own_first; i < 4; i++)
+				end += d->record[SSR_VERDICT_OFF_EVENT_SENT + i];
+			ssr_own_free_to(ssr, end);
+		}
 		WRITE_ONCE(ssr->next_seq, seq + 1);
 		done += size;
-		if (++n >= max || !ssr_record_ready(ssr))
+		if (++n >= max || (!ssr_record_ready(ssr) && !ssr_outcome_next(ssr)))
 			break;
 	}
 	ret = done;
@@ -469,7 +594,7 @@ static __poll_t ssr_poll(struct file *file, poll_table *wait)
 	ssr_poller_kick(ssr);
 	if (READ_ONCE(ssr->dead))
 		return EPOLLERR | EPOLLHUP;
-	return ssr_record_due(ssr) ? (EPOLLIN | EPOLLRDNORM) : 0;    /* lapped: read() skips ahead */
+	return ssr_record_due(ssr) || ssr_outcome_due(ssr) ? (EPOLLIN | EPOLLRDNORM) : 0;    /* lapped: read() skips ahead */
 }
 
 void ssr_datapath_reset_cursor(struct mqnic_app_ssr *ssr)
@@ -478,6 +603,7 @@ void ssr_datapath_reset_cursor(struct mqnic_app_ssr *ssr)
 	mutex_lock(&ssr->lock);
 	WRITE_ONCE(ssr->next_seq, ssr_readq_pair(ssr, SSR_REG_SEQ_LO));
 	ssr->woken_seq = ssr->next_seq - 1;
+	ssr->out_read = ssr->out_next;
 	mutex_unlock(&ssr->lock);
 	mutex_unlock(&ssr->read_lock);
 }
@@ -508,6 +634,8 @@ static int ssr_mmap_locked(struct mqnic_app_ssr *ssr, struct vm_area_struct *vma
 		return ssr_mmap_pages(vma, ssr->pay_page, ssr->info.pay_ring_bytes);
 	case SSR_MMAP_VER_RING:
 		return ssr_mmap_pages(vma, ssr->ver_page, ssr->info.ver_ring_bytes);
+	case SSR_MMAP_OUTCOME:
+		return ssr_mmap_pages(vma, ssr->out_page, PAGE_SIZE);
 	case SSR_MMAP_REGS: {
 		/* the SSR register page inside the application BAR, uncached */
 		phys_addr_t phys = ssr->mdev->app_hw_regs_phys +

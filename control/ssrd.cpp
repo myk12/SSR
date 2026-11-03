@@ -469,11 +469,15 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
             c.pay_depth_log2++;
         if (c.pay_depth_log2 < 4)
             fail("the payload ring holds fewer than 16 rounds at this geometry: load the module with a larger pay_ring_mib");
-        const uint32_t want = 2 * (uint32_t)frags + info.prop_slots;
+        /* Local delivery (docs/local_delivery.md): an entry is the host's
+         * until its round is decided, D+1 rounds after it was sent at the
+         * latest, so those rounds' fragments are in use on top of the NIC's
+         * slots and the two rounds of queue the ring held before. */
+        const uint32_t want = ((uint32_t)c.pipe_depth + 1 + 2) * (uint32_t)frags + info.prop_slots;
         c.prop_depth_log2 = 6;
         while ((1u << c.prop_depth_log2) < want && c.prop_depth_log2 < info.prop_depth_log2_max) c.prop_depth_log2++;
         if ((1u << c.prop_depth_log2) < want)
-            fail("the proposal ring cannot hold two rounds' fragments plus the NIC's slots");
+            fail("the proposal ring cannot hold D+1 rounds in use, two rounds of queue and the NIC's slots");
         /* An experiment may set the depth itself (the rule's adequacy is what is measured). */
         if (cfg.s.at("cluster").count("prop_ring_log2")) {
             c.prop_depth_log2 = (uint32_t)cfg.num("cluster", "prop_ring_log2");
@@ -800,6 +804,7 @@ public:
                 }
             }).detach();
         std::thread([this] { coordinate(); }).detach();
+        std::thread([this] { settle(); }).detach();
     }
 
     grpc::Status Prepare(grpc::ServerContext *, const ssr::RunConfig *cfg, ssr::Status *out) override
@@ -949,6 +954,10 @@ public:
                 return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                     "run 0x" + hex(req->run_id()) + " is not the run promised last (0x" + hex(promised_) + ")");
             if (req->fresh()) {
+                /* The rounds still open from the old log can be settled by no
+                 * one any more (every node forgets its commits now): the
+                 * application hears they are unknown. */
+                settle_all(SSR_OUTCOME_UNKNOWN, "a new log");
                 /* A new log (docs/run_timebase.md 7): nothing of the old one is
                  * compared with the new one's rounds again. The old round
                  * numbers stayed here before (a running maximum): after a change
@@ -1034,6 +1043,8 @@ public:
             ssr::RoundData *rd = out->add_rounds();
             rd->set_round(r);
             rd->set_record(raw, SSR_VERDICT_RECORD_BYTES);
+            if (req->records_only())
+                continue;
             for (uint32_t k = 0; k < rec.node_count; k++) {
                 std::string bytes;
                 if (k != rec.self_index && (rec.present_set >> k & 1))
@@ -1213,6 +1224,7 @@ private:
                 wake();
             }
             if (r.kind == SSR_VERDICT_KIND_COMMIT) {
+                own_seen_end_ = r.own_first + r.own_sent[0];
                 last_commit_round_ = std::max(last_commit_round_, r.round_id);
                 last_commit_run_ = r.run_id;
                 commit_seq_[r.round_id] = r.seq;
@@ -1236,6 +1248,8 @@ private:
                 continue;
             }
             last_event_ = r;
+            if (r.kind == SSR_VERDICT_KIND_HALT || r.kind == SSR_VERDICT_KIND_LEAVE)
+                keep_open_rounds(r);
             /* (highest_run_ is not raised from records: they carry the run id's
              * low 32 bits only; Prepare keeps it) */
             if (r.kind == SSR_VERDICT_KIND_HALT) {
@@ -1265,6 +1279,150 @@ private:
             fflush(stdout);
         }
         return got;
+    }
+
+    /* ---- local delivery: the rounds a HALT or LEAVE left open ----
+     *
+     * Our own entries are delivered from the proposal ring (docs/local_delivery.md):
+     * a commit record names them, a HALT or LEAVE names the rounds it left
+     * unjudged here and what each sent (U .. U+3). Their outcome is ours to
+     * find and post to the driver's outcome ring, where the application reads
+     * it: a recovery decision about the round (Start's, once final), else a
+     * peer's commit record (FetchRounds), else - a new log, or nobody has it
+     * after OPEN_TIMEOUT - unknown. Under obs_mu_ (the observer adds them). */
+    struct OpenRound {
+        uint32_t run32;
+        uint64_t round;
+        uint32_t own_first;
+        uint32_t sent;
+        std::chrono::steady_clock::time_point since;
+    };
+    static constexpr int OPEN_TIMEOUT_MS = 3000;
+
+    void keep_open_rounds(const ssr_record &r)
+    {
+        const bool back = r.kind == SSR_VERDICT_KIND_LEAVE || r.reason == HALT_TIME_FAULT;
+        const uint64_t u = r.round_id - (back ? dev_->info.pipe_depth : 0);
+        uint32_t at = r.own_first;
+        for (uint32_t i = 0; i < 4; at += r.own_sent[i], i++) {
+            if (!r.own_sent[i] || (int32_t)(at + r.own_sent[i] - own_seen_end_) <= 0)
+                continue;       /* nothing sent, or committed here already */
+            open_.push_back({r.run_id, u + i, at, r.own_sent[i], std::chrono::steady_clock::now()});
+            printf("open: round %llu run 0x%x, entries %u..%u sent, not judged here\n", (unsigned long long)(u + i),
+                   r.run_id, at, at + r.own_sent[i] - 1);
+        }
+        own_seen_end_ = at;
+    }
+
+    void post_outcome(const OpenRound &o, uint8_t outcome, uint32_t committed, const uint16_t *counts, const char *why)
+    {
+        ssr_outcome out{};
+        out.run_id = o.run32;
+        out.round_id = o.round;
+        out.own_first = o.own_first;
+        out.sent = (uint16_t)o.sent;
+        out.committed = (uint16_t)std::min(committed, o.sent);
+        out.outcome = outcome;
+        if (counts)
+            for (int k = 0; k < 8; k++)
+                out.frag_count[k] = counts[k];
+        const int ret = ssr_dev_post_outcome(dev_, &out);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - o.since).count();
+        printf("settled: round %llu run 0x%x: %s %u of %u (%s, after %.1f ms)%s\n", (unsigned long long)o.round, o.run32,
+               outcome == SSR_OUTCOME_COMMITTED ? "committed" : outcome == SSR_OUTCOME_CUT ? "cut" : "unknown",
+               out.committed, o.sent, why, ms, ret ? ": POST FAILED" : "");
+        fflush(stdout);
+    }
+
+    /* under obs_mu_ */
+    void settle_all(uint8_t outcome, const char *why)
+    {
+        for (const OpenRound &o : open_)
+            post_outcome(o, outcome, 0, nullptr, why);
+        open_.clear();
+    }
+
+    void settle()
+    {
+        const uint32_t self = dev_->info.node_id;
+        for (;;) {
+            std::vector<OpenRound> open;
+            {
+                std::scoped_lock lock(obs_mu_);
+                /* a decision about the round, once final (a round of its run committed) */
+                for (auto it = open_.begin(); it != open_.end();) {
+                    bool done = false;
+                    if (accepted_applied_)
+                        for (const ssr::Decision &d : accepted_) {
+                            /* (a decision names its round only: round ids are one time base across
+                             * the runs of a log, docs/run_timebase.md; run_id is unset) */
+                            if (d.run_id() && (uint32_t)d.run_id() != it->run32)
+                                continue;
+                            if (d.outcome() == ssr::Decision::CUT && it->round >= d.round()) {
+                                post_outcome(*it, SSR_OUTCOME_CUT, 0, nullptr, "a decision: the log ends before it");
+                                done = true;
+                                break;
+                            }
+                            if (d.outcome() == ssr::Decision::ADOPT && d.round() == it->round) {
+                                uint16_t c[8] = {};
+                                for (int k = 0; k < d.counts_size() && k < 8; k++)
+                                    c[k] = (uint16_t)d.counts(k);
+                                post_outcome(*it, SSR_OUTCOME_COMMITTED, c[self], c, "a recovery decision");
+                                done = true;
+                                break;
+                            }
+                        }
+                    if (!done && std::chrono::steady_clock::now() - it->since > std::chrono::milliseconds(OPEN_TIMEOUT_MS)) {
+                        post_outcome(*it, SSR_OUTCOME_UNKNOWN, 0, nullptr, "nobody had it");
+                        done = true;
+                    }
+                    it = done ? open_.erase(it) : it + 1;
+                }
+                open = open_;
+            }
+            if (open.empty()) {
+                usleep(2000);
+                continue;
+            }
+            /* a peer's commit record: the round was committed while we were out */
+            uint64_t lo = open[0].round, hi = open[0].round;
+            for (const OpenRound &o : open) {
+                lo = std::min(lo, o.round);
+                hi = std::max(hi, o.round);
+            }
+            ssr::FetchRequest req;
+            req.set_from_round(lo);
+            req.set_to_round(hi);
+            req.set_records_only(true);
+            std::vector<uint32_t> ids;
+            for (uint32_t i = 0; i < peers_.size(); i++)
+                if (i != self)
+                    ids.push_back(i);
+            std::vector<ssr::Rounds> rep(peers_.size());
+            fanout(ids, 50, [&](uint32_t i, grpc::ClientContext *c, grpc::CompletionQueue *cq) {
+                return peers_[i].stub->AsyncFetchRounds(c, req, cq);
+            }, rep);
+            {
+                std::scoped_lock lock(obs_mu_);
+                for (uint32_t i : ids)
+                    for (const ssr::RoundData &rd : rep[i].rounds()) {
+                        if (rd.record().size() != SSR_VERDICT_RECORD_BYTES)
+                            continue;
+                        ssr_record rec;
+                        ssr_record_decode((const uint8_t *)rd.record().data(), &rec);
+                        if (rec.kind != SSR_VERDICT_KIND_COMMIT)
+                            continue;
+                        for (auto it = open_.begin(); it != open_.end(); ++it)
+                            if (it->run32 == rec.run_id && it->round == rec.round_id) {
+                                post_outcome(*it, SSR_OUTCOME_COMMITTED, rec.frag_count[self], rec.frag_count,
+                                             ("node " + std::to_string(i) + "'s commit").c_str());
+                                open_.erase(it);
+                                break;
+                            }
+                    }
+            }
+            usleep(2000);
+        }
     }
 
     /* ---- the coordinator ---- */
@@ -1757,6 +1915,8 @@ private:
     ssr_record last_event_{};
     uint64_t highest_run_ = 0;
     std::map<uint64_t, uint64_t> commit_seq_;     /* round -> seq, for FetchRounds */
+    std::vector<OpenRound> open_;                 /* local delivery: rounds a HALT / LEAVE left open */
+    uint32_t own_seen_end_ = 0;                   /* own_first + sent of the last commit or event seen */
     /* The restart decision's state (phase 1 and 2), under obs_mu_ and on
      * disk at state_path_: written before any reply that depends on it. */
     std::string state_path_;

@@ -901,9 +901,9 @@ class SSRBench:
         (they take a seq like any record)."""
         for _ in range(within):
             d = await self.dev.delivery.recv()
-            self.log.info("verdict seq %d: kind %d round %d run 0x%x commit 0x%02x present 0x%02x frags %s consumer %d",
+            self.log.info("verdict seq %d: kind %d round %d run 0x%x commit 0x%02x present 0x%02x frags %s own_first %d",
                           d.record.seq, d.record.kind, d.record.round_id, d.record.run_id, d.record.commit_set,
-                          d.record.present_set, d.record.frag_counts[:3], d.record.proposal_consumer)
+                          d.record.present_set, d.record.frag_counts[:3], d.record.own_first)
             if d.record.kind != kind:
                 self.skipped.append(d.record)
                 continue
@@ -1019,16 +1019,20 @@ async def run_test_ssr_dataplane(dut):
     frags = await b.collect_fragments(3)
     for i, (_, _, payload) in enumerate(frags):
         assert payload == pieces[i], f"fragment {i} carried the wrong bytes"
-    # The records of the rounds they went out in count them, and carry the
-    # proposal ring's consumer: the host's flow control without an MMIO read.
+    # The records of the rounds they went out in count them, and say which
+    # ring entries they were (local delivery: own_first, in ring order).
     ours = 0
     for _ in range(8):
         delivered = await b.next_record()
-        ours += delivered.record.frag_counts[SSR_NODE_ID]
+        rec = delivered.record
+        if rec.frag_counts[SSR_NODE_ID]:
+            assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
+        ours += rec.frag_counts[SSR_NODE_ID]
         if ours >= 3:
             break
     assert ours == 3, f"the records committed {ours} of our fragments, expected 3"
-    assert delivered.record.proposal_consumer == dev.proposal.producer
+    assert delivered.record.own_first + delivered.record.frag_counts[SSR_NODE_ID] == dev.proposal.producer
+    assert await dev.proposal.read_next() == dev.proposal.producer
     await b.quiet()
     dt = b.delta(await b.tx_counters(), tx0)
     tb.log.info("tx counters: %s", dt)
@@ -1094,12 +1098,15 @@ async def run_test_ssr_backlog(dut):
     ours = 0
     for _ in range(12):
         delivered = await b.next_record()
-        ours += delivered.record.frag_counts[SSR_NODE_ID]
-        assert delivered.record.commit_set == 0b111 and delivered.record.present_set == 0b111
+        rec = delivered.record
+        if rec.frag_counts[SSR_NODE_ID]:
+            assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
+        ours += rec.frag_counts[SSR_NODE_ID]
+        assert rec.commit_set == 0b111 and rec.present_set == 0b111
         if ours >= total:
             break
     assert ours == total, f"the records committed {ours} of our fragments, expected {total}"
-    assert delivered.record.proposal_consumer == total
+    assert delivered.record.own_first + delivered.record.frag_counts[SSR_NODE_ID] == total
     assert await dev.proposal.read_consumer() == total
     assert await dev.proposal.read_status() & ssr.ProposalStatus.IDLE
     await b.quiet()
@@ -1214,6 +1221,11 @@ async def run_test_ssr_halt_recover(dut):
     assert last.reason == hrec.reason and last.round_id == hrec.round_id
     assert last.present_set == hrec.witness and last.commit_set == hrec.sound_set and last.used_set == hrec.sound_set_before
     assert tuple(last.frag_counts) == tuple(hrec.self_ack), f"HALT record row {last.frag_counts}, HALT_SELF_ACK {hrec.self_ack}"
+    # Local delivery: nothing of ours was proposed, so the rounds the halt
+    # leaves unjudged sent nothing, own_first is where the ring stands, and
+    # sent(U) equals our own count in the row.
+    assert last.event_sent == (0, 0, 0, 0) and last.event_sent[0] == last.frag_counts[SSR_NODE_ID]
+    assert last.own_first == dev.proposal.producer == await dev.proposal.read_next()
 
     # Silent: no SSR frame leaves the port for three rounds. Deaf: the peers'
     # frames (they speak again) land on the window rungs, not in the protocol.
@@ -1245,6 +1257,7 @@ async def run_test_ssr_halt_recover(dut):
     join = await b.next_record(kind=ssr_verdict.KIND_JOIN, within=4)
     assert join.record.seq == last_seq + 1, f"JOIN seq {join.record.seq} after the HALT's {last_seq}"
     assert join.record.run_id == SSR_RUN_ID + 1 and join.record.commit_set == 0b111 and join.record.round_id >= now_round + 8
+    assert join.record.own_first == dev.proposal.producer, "a JOIN says where the run's own entries start"
     assert not await dev.consensus.read_halt()
     assert await dev.consensus.read_sound_set() == 0b111
     await b.rounds(3)
@@ -1513,7 +1526,10 @@ async def run_test_ssr_pipeline(dut):
     ours = 0
     for _ in range(10):
         delivered = await b.next_record()
-        ours += delivered.record.frag_counts[SSR_NODE_ID]
+        rec = delivered.record
+        if rec.frag_counts[SSR_NODE_ID]:          # local delivery: which entries, in ring order
+            assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
+        ours += rec.frag_counts[SSR_NODE_ID]
         if ours >= 3:
             break
     assert ours == 3, f"the records committed {ours} of our fragments, expected 3"
@@ -1596,7 +1612,10 @@ async def run_test_ssr_ctrl_offset(dut):
     ours = 0
     for _ in range(10):
         delivered = await b.next_record()
-        ours += delivered.record.frag_counts[SSR_NODE_ID]
+        rec = delivered.record
+        if rec.frag_counts[SSR_NODE_ID]:          # local delivery: which entries, in ring order
+            assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
+        ours += rec.frag_counts[SSR_NODE_ID]
         if ours >= 3:
             break
     assert ours == 3, f"the records committed {ours} of our fragments, expected 3"

@@ -37,10 +37,12 @@
 #define DRV_NAME "mqnic_app_ssr"
 #define SSR_MAX_DEVICES 16
 
-/* The proposal ring is allocated at its largest once (256 x 1 KiB) and
- * CONFIGURE sets how much of it is in use: two rounds' fragments plus the
- * NIC's 32 slots (ssrd), i.e. up to 112 fragments a round (docs/rev104.md 2.3). */
-#define SSR_PROP_DEPTH_LOG2_MAX 8
+/* The proposal ring is allocated at its largest once (1024 x 1 KiB) and
+ * CONFIGURE sets how much of it is in use (ssrd): the NIC's 32 slots, the D+1
+ * rounds an entry waits for its decision in (local delivery: it is the host's
+ * until then, docs/local_delivery.md) and two rounds of queue. 128 fragments a
+ * round at D = 3 is 800 (docs/rev104.md 2.3 had 256: two rounds plus the slots). */
+#define SSR_PROP_DEPTH_LOG2_MAX 10
 /* MiB of contiguous memory for the payload ring, allocated at probe and cut
  * by every CONFIGURE (ssr_main.c's module parameter). */
 extern unsigned int ssr_pay_ring_mib;
@@ -91,6 +93,11 @@ struct mqnic_app_ssr {
 	void *ver_ring;
 	dma_addr_t ver_dma;
 	struct page *ver_page;
+	/* the outcome ring (ssr_uapi.h): one page, host memory only, written by
+	 * SSR_IOC_POST_OUTCOME under lock */
+	struct page *out_page;
+	struct ssr_outcome *out_ring;
+	u64 out_next;               /* the seq the next posted outcome gets */
 	bool rings_mapped;          /* the DMA mappings exist (dropped at remove) */
 
 	/* the character device and the kernel-mediated path (ssr_datapath.c) */
@@ -104,14 +111,17 @@ struct mqnic_app_ssr {
 	 * at 70 % of 8000/16 instead of 80 % (2026-10-07). */
 	struct mutex prop_lock ____cacheline_aligned_in_smp;     /* write(): one producer */
 	u32 producer;               /* our copy of PROP_PRODUCER */
-	u32 consumer_seen;          /* PROP_CONSUMER when we last read it: the room check uses
-	                             * this and reads the register only when it says full */
 	bool producer_stale;        /* the proposal ring was mmap()ed: a zero-copy process may
 	                             * have rung the doorbell, re-read PROP_PRODUCER once */
 	u32 tx_mode;                /* SSR_TX_MODE_*: SSR_IOC_SET_TX_MODE, LAZY after probe */
 	u32 rx_batch;               /* most rounds one read() returns: SSR_IOC_SET_RX_BATCH; 0 (= 1) after probe */
+	/* Local delivery: every entry below own_free is the writer's again - its
+	 * round was decided and read() handed it over (or copied it into an
+	 * event's delivery). Advanced by read(), read by write(): a line of its own. */
+	u32 own_free ____cacheline_aligned_in_smp;
 	struct mutex read_lock ____cacheline_aligned_in_smp;     /* read(): one cursor */
 	u64 next_seq;               /* the record read() waits for */
+	u64 out_read;               /* the outcome read() hands over next */
 	u64 woken_seq;              /* the last seq the poller woke readers for */
 	wait_queue_head_t wq;
 	/* The poller runs only while someone waits on wq (read(), poll()/epoll)
@@ -156,6 +166,10 @@ static inline u8 *ssr_page_ptr(struct mqnic_app_ssr *ssr, u64 round_id, u32 node
 	return (u8 *)ssr->pay_ring + region + ((u64)frag << SSR_PAGE_SHIFT);
 }
 
+static inline u8 *ssr_prop_entry(struct mqnic_app_ssr *ssr, u32 idx)
+{
+	return (u8 *)ssr->prop_ring + (size_t)(idx & ((1u << ssr->info.prop_depth_log2) - 1)) * ssr->info.page_bytes;
+}
 static inline u64 ssr_record_seq(const u8 *rec)
 {
 	return get_unaligned_be64(rec + SSR_VERDICT_OFF_SEQ);
@@ -175,6 +189,8 @@ int ssr_core_stop(struct mqnic_app_ssr *ssr);          /* enable off, wait for t
 void ssr_rings_hw_teardown(struct mqnic_app_ssr *ssr);
 bool ssr_record_ready(struct mqnic_app_ssr *ssr);
 bool ssr_record_due(struct mqnic_app_ssr *ssr);    /* ready, or lapped */
+bool ssr_outcome_due(struct mqnic_app_ssr *ssr);   /* read()'s next outcome is there (or lapped) */
+int ssr_outcome_post(struct mqnic_app_ssr *ssr, const struct ssr_outcome *o);
 
 /* ---- ssr_datapath.c ---- */
 int ssr_datapath_module_init(void);

@@ -46,13 +46,18 @@
 //                               this round reads 0 even if some of its pages
 //                               landed: they were outside every comparison.
 //                               (docs/count_ack.md sections 3 and 11)
-//       40     4  proposal_consumer  the proposal ring's consumer index when
-//                               this record was written (ssr_proposal_dma_reader):
-//                               entries below it are in the FPGA and may be
-//                               overwritten. The host's flow control for the
-//                               proposal ring, delivered with the record it is
-//                               polling anyway, so the fast path reads no MMIO.
-//                               A free-running 32-bit count; compare modulo 2^32.
+//       40     4  own_first     LOCAL DELIVERY (docs/local_delivery.md): the
+//                               proposal-ring index (a free-running 32-bit count
+//                               of entries, compare modulo 2^32) of this node's
+//                               first fragment of round_id. Its fragments of the
+//                               round are entries own_first .. own_first +
+//                               frag_count[self_index] - 1, in log order: the
+//                               host delivers them from its proposal ring (the
+//                               NIC never writes them back), and may reuse an
+//                               entry only once its round is decided, so its
+//                               flow control is own_first + frag_count[self]
+//                               (ssr_own_log). On a JOIN: the next entry the
+//                               run will send. On a HALT / LEAVE: see the kind.
 //   ---------------- the latency probe (CFG_PROBE; 4-byte stamps as in
 //                    ssr_packet.vh: bit 31 written, bits 29..0 ns) ---------
 //       44     4  decide_ts     ssr_core committed this round
@@ -89,6 +94,14 @@
 //                                          = its first round E, run_id the new
 //                                          run, commit_set the membership
 //                               An event has no pages and waits for no fence.
+//                               HALT and LEAVE leave rounds this node sent in
+//                               but never judged: U .. U+3 (an evaluation's
+//                               halt U = round_id; a time fault round_id - D;
+//                               a leave round_id - D), own_first = own_first(U),
+//                               and bytes 48..51 (the stamps' place) = how many
+//                               fragments each of U, U+1, U+2, U+3 sent, 0 past
+//                               the last round that sent. The control plane
+//                               settles them (ssr_own_log, docs/local_delivery.md).
 //       61     1  reason        see kind; 0 on a commit
 //       62     1  used_set      the sound set the decision compared under
 //                               (commit and halt): node k's pages count only
@@ -136,7 +149,8 @@ localparam integer SSRV_OFF_PRESENT_SET = 21;
 localparam integer SSRV_OFF_NODE_COUNT  = 22;
 localparam integer SSRV_OFF_SELF_INDEX  = 23;
 localparam integer SSRV_OFF_FRAG_COUNTS = 24;   // 2 bytes per node, node k at +2k
-localparam integer SSRV_OFF_PROP_CONSUMER = 40;
+localparam integer SSRV_OFF_OWN_FIRST    = 40;
+localparam integer SSRV_OFF_EVENT_SENT   = 48;   // HALT / LEAVE: sent(U) .. sent(U+3), a byte each
 localparam integer SSRV_OFF_DECIDE_TS    = 44;   // the probe stamps, 4 bytes each
 localparam integer SSRV_OFF_LANDED_TS    = 48;
 localparam integer SSRV_OFF_LAST_FRAG_TS = 52;
@@ -171,4 +185,4 @@ localparam integer SSRV_W_PRESENT_SET = 8;
 localparam integer SSRV_W_NODE_COUNT  = 8;
 localparam integer SSRV_W_SELF_INDEX  = 8;
 localparam integer SSRV_W_FRAG_COUNT  = 16;
-localparam integer SSRV_W_PROP_CONSUMER = 32;
+localparam integer SSRV_W_OWN_FIRST     = 32;

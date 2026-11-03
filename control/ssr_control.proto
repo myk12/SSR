@@ -182,6 +182,7 @@ message Decision {
 message FetchRequest {
     uint64 from_round = 1;
     uint64 to_round = 2;             // inclusive
+    bool records_only = 3;           // no pages: a node settling its own open rounds (local delivery) wants the counts
 }
 message RoundData {
     uint64 round = 1;

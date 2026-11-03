@@ -4,7 +4,9 @@
 
 #define SSR_APP_ID 0x53535201
 #define SSR_RB_TYPE 0x53535201
-#define SSR_RB_VERSION 0x00000800   /* CFG_ROUND_OFFSET (docs/run_timebase.md 6);
+#define SSR_RB_VERSION 0x00000900   /* local delivery: own_first in the record, the events' sent
+                                     * counts, PROP_NEXT (docs/local_delivery.md);
+                                     * 0x800: CFG_ROUND_OFFSET (docs/run_timebase.md 6);
                                      * 0x700: the control frame at any offset, CFG_PAY_PRE_END_NS (rtl/ssr_csr.v,
                                      * docs/pipeline.md "The control-frame offset x");
                                      * 0x600: 1 KiB pages, CFG_PIPE_DEPTH;
@@ -128,10 +130,13 @@
  * write, the doorbell. Indices are free-running u32 counts of entries; entry i
  * lives at base + ((i mod depth) << 10) (SSR_PROPOSAL_ENTRY_BYTES).
  *
- * Flow control: an entry below PROP_CONSUMER is whole on the NIC and may be
- * overwritten; post only while producer - consumer < depth. PROP_CONSUMER is also
- * in every verdict record (SSR_VERDICT_OFF_PROP_CONSUMER), so the fast path
- * needs no MMIO read.
+ * Flow control (LOCAL DELIVERY, docs/local_delivery.md): an entry is the
+ * host's until its round is decided, because the host delivers its own
+ * committed entries from here (the NIC never writes them back). Every commit
+ * record names its round's entries: SSR_VERDICT_OFF_OWN_FIRST .. + frag_count[self]
+ * - 1; everything below own_first + frag_count[self] is free once the round
+ * has been handed to the application. PROP_CONSUMER (entries whole on the
+ * NIC) and PROP_NEXT (the next entry to start on the wire) are diagnostics.
  *
  * AN ENTRY HAS THE SAME SHAPE AS A FRAME (rtl/ssr_packet.vh): bytes 0..63 are
  * left empty - ssr_tx_engine writes the frame header there - and the payload
@@ -159,6 +164,7 @@
 #define SSR_REG_PROP_CONSUMER   0x21c
 #define SSR_REG_PROP_FETCH      0x220   /* reads issued (debug) */
 #define SSR_REG_PROP_INFLIGHT   0x224
+#define SSR_REG_PROP_NEXT       0x228   /* the ring index of the next entry to start on the wire */
 
 #define SSR_PROP_CTRL_ENABLE            (1u << 0)   /* a level */
 #define SSR_PROP_CTRL_FLUSH             (1u << 1)   /* one-shot */
@@ -306,7 +312,9 @@
 #define SSR_VERDICT_OFF_SELF_INDEX  23    /* u8 */
 #define SSR_VERDICT_OFF_FRAG_COUNTS 24    /* u16[8]: the committed prefix - read pages 0..n-1 of node k
                                            where present_set[k] */
-#define SSR_VERDICT_OFF_PROP_CONSUMER 40  /* u32: the proposal ring's CONSUMER when written */
+#define SSR_VERDICT_OFF_OWN_FIRST   40    /* u32: our first proposal-ring entry of the round; its entries are
+                                           * own_first .. + frag_count[self] - 1 (a JOIN: the next entry to go;
+                                           * a HALT / LEAVE: own_first(U), see EVENT_SENT) */
 #define SSR_VERDICT_OFF_DECIDE_TS    44   /* the probe stamps, 4 bytes each as above: the core committed */
 #define SSR_VERDICT_OFF_LANDED_TS    48   /* the round's last payload page landed here */
 #define SSR_VERDICT_OFF_LAST_FRAG_TS 52   /* its latest peer fragment was counted (prop's margin) */
@@ -314,6 +322,11 @@
 #define SSR_VERDICT_OFF_KIND        60    /* u8: SSR_VERDICT_KIND_* (rtl/ssr_verdict.vh) */
 #define SSR_VERDICT_OFF_REASON      61    /* u8: halt reason / SSR_LEAVE_* */
 #define SSR_VERDICT_OFF_USED_SET    62    /* u8: the sound set the decision compared under */
+/* A HALT or LEAVE leaves rounds we sent in but never judged: U .. U+3, U = round (an
+ * evaluation's halt), round - D (a time fault, a leave). Bytes 48..51 (where a commit has
+ * its stamps) are how many entries each sent, from own_first on; 0 past the last. Their
+ * outcome comes from the control plane (the outcome ring, ssr_uapi.h). */
+#define SSR_VERDICT_OFF_EVENT_SENT  48
 #define SSR_VERDICT_KIND_COMMIT     0
 #define SSR_VERDICT_KIND_HALT       1     /* round = the failed one; commit_set = set produced; present_set =
                                            * witnesses; frag_counts = our row; reason = HALT_REASON */

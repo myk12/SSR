@@ -853,7 +853,9 @@ wire                            proposal_settled;
 wire                            proposal_rewind;
 wire                            proposal_flush;
 wire                            proposal_hold;
-wire [31:0]                     proposal_consumer;   // -> the verdict record
+wire [31:0]                     proposal_consumer;   // -> ssr_own_log, PROP_CONSUMER
+wire [7:0]                      proposal_slot_count; // committed slots not yet gone -> ssr_own_log
+wire                            proposal_head_started;
 wire                            prop_idle, prop_error, prop_pending;
 wire [3:0]                      prop_error_code;
 wire [31:0]                     prop_fetch, prop_inflight, prop_reads, prop_read_errors;
@@ -1135,7 +1137,40 @@ proposal_buffer_inst (
     .o_buf_tx_tod(buf_tx_tod),
     .o_buf_tx_db(buf_tx_db),
     .o_buf_tx_issue(buf_tx_issue),
-    .o_buf_slot_count()                  // nothing plans a round any more
+    .o_buf_slot_count(proposal_slot_count),
+    .o_head_started(proposal_head_started)
+);
+
+// -------------------------------------------------
+//     local delivery: which ring entries each round sent
+// -------------------------------------------------
+// ssr_own_log (docs/local_delivery.md): own_first per round for the commit
+// records, and the sent counts of the rounds a halt or leave leaves unjudged.
+wire [31:0] own_commit_first;
+wire [31:0] own_event_first, own_event_counts, own_next;
+wire [1:0]  verdict_head_kind;
+wire [7:0]  verdict_head_reason;
+wire [63:0] verdict_head_round_id;
+wire        verdict_hold;
+
+ssr_own_log own_log_inst (
+    .clk(clk),
+    .rst(rst),
+    .i_consumer(proposal_consumer),
+    .i_committed(proposal_slot_count),
+    .i_head_started(proposal_head_started),
+    .i_round_start(round_start_pulse),
+    .i_round_id(current_round_id),
+    .i_cfg_pipe_depth(pipe_depth),
+    .i_hold(verdict_hold),
+    .i_commit_round_id(core_commit_round_id),
+    .o_commit_first(own_commit_first),
+    .i_event_kind(verdict_head_kind),
+    .i_event_reason(verdict_head_reason),
+    .i_event_round_id(verdict_head_round_id),
+    .o_event_first(own_event_first),
+    .o_event_counts(own_event_counts),
+    .o_next(own_next)
 );
 
 // ==============================================================
@@ -1472,7 +1507,13 @@ ssr_verdict_dma_writer #(
     .i_event_used_set(core_event_used_set),
     .i_event_row(core_event_row),
     .i_run_id(core_tx_run_id),
-    .i_prop_consumer(proposal_consumer),
+    .i_commit_own_first(own_commit_first),
+    .i_event_own_first(own_event_first),
+    .i_event_own_counts(own_event_counts),
+    .o_head_kind(verdict_head_kind),
+    .o_head_reason(verdict_head_reason),
+    .o_head_round_id(verdict_head_round_id),
+    .o_hold(verdict_hold),
 
     .i_unit_idle(pay_unit_idle),
 
@@ -1747,6 +1788,7 @@ ssr_csr #(
     .i_prop_consumer(proposal_consumer),
     .i_prop_fetch(prop_fetch),
     .i_prop_inflight(prop_inflight),
+    .i_prop_next(own_next),
     .i_prop_reads(prop_reads),
     .i_prop_read_errors(prop_read_errors),
 

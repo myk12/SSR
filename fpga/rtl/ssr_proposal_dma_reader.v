@@ -27,11 +27,10 @@
  *
  *       dma_addr = ring_base + ((fetch mod 2^DEPTH_LOG2) << 10)
  *
- *   consumer is what the host needs for flow control - an entry below it may
- *   be overwritten - and it goes back to the host two ways: this block's
- *   PROP_CONSUMER register, and the proposal_consumer field of every verdict
- *   record (ssr_verdict.vh), which the host is polling anyway. So the host
- *   never has to read an MMIO register on the fast path.
+ *   consumer is whole on the NIC (PROP_CONSUMER). It is NOT the host's flow
+ *   control any more: with local delivery an entry stays in use until its
+ *   round is decided, which the verdict record's own_first says
+ *   (ssr_own_log, docs/local_delivery.md).
  *
  * SEVERAL READS IN FLIGHT, COMPLETING IN ANY ORDER
  *   A read from host memory takes about a microsecond; a 4 us round wants up

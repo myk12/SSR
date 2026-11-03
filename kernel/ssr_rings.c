@@ -32,6 +32,18 @@ static void ssr_prime_verdict_ring(struct mqnic_app_ssr *ssr)
 		put_unaligned_be64(~0ULL, (u8 *)ssr->ver_ring + i * SSR_VERDICT_RECORD_BYTES + SSR_VERDICT_OFF_SEQ);
 }
 
+/* The outcome ring (ssr_uapi.h, local delivery): one page in host memory
+ * only, every seq primed with ~0 like the verdict ring's. */
+static void ssr_prime_outcome_ring(struct mqnic_app_ssr *ssr)
+{
+	u32 i;
+
+	memset(ssr->out_ring, 0, PAGE_SIZE);
+	for (i = 0; i < SSR_OUTCOME_SLOTS; i++)
+		ssr->out_ring[i].seq = ~0ULL;
+	ssr->out_next = 0;
+}
+
 /* ---- the payload ring: pay_ring_mib (48 MiB), physically contiguous ----
  *
  * The buddy allocator stops at 4 MiB (MAX_ORDER), so dma_alloc_coherent() can
@@ -167,7 +179,8 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 	ssr->prop_page = ssr_ring_pages(ssr, inf->prop_ring_bytes, &small);
 	ssr->pay_page = ssr_ring_pages(ssr, inf->pay_ring_bytes, &ssr->pay_contig);
 	ssr->ver_page = ssr_ring_pages(ssr, inf->ver_ring_bytes, &small);
-	if (!ssr->prop_page || !ssr->pay_page || !ssr->ver_page) {
+	ssr->out_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!ssr->prop_page || !ssr->pay_page || !ssr->ver_page || !ssr->out_page) {
 		if (!ssr->pay_page)
 			dev_err(ssr->dev, "no %llu contiguous pages for the payload ring\n",
 				PAGE_ALIGN(inf->pay_ring_bytes) >> PAGE_SHIFT);
@@ -187,7 +200,9 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 	ssr->prop_ring = page_address(ssr->prop_page);
 	ssr->pay_ring = page_address(ssr->pay_page);
 	ssr->ver_ring = page_address(ssr->ver_page);
+	ssr->out_ring = page_address(ssr->out_page);
 	ssr_prime_verdict_ring(ssr);
+	ssr_prime_outcome_ring(ssr);
 
 	dev_info(ssr->dev, "rings: proposal %llu KiB @ %pad, payload %llu KiB @ %pad, verdict %llu KiB @ %pad\n",
 		 inf->prop_ring_bytes >> 10, &ssr->prop_dma,
@@ -231,8 +246,11 @@ void ssr_rings_free_pages(struct mqnic_app_ssr *ssr)
 	ssr_ring_pages_free(ssr->prop_page, inf->prop_ring_bytes, false);
 	ssr_ring_pages_free(ssr->pay_page, inf->pay_ring_bytes, ssr->pay_contig);
 	ssr_ring_pages_free(ssr->ver_page, inf->ver_ring_bytes, false);
-	ssr->prop_page = ssr->pay_page = ssr->ver_page = NULL;
+	if (ssr->out_page)
+		__free_page(ssr->out_page);
+	ssr->prop_page = ssr->pay_page = ssr->ver_page = ssr->out_page = NULL;
 	ssr->prop_ring = ssr->pay_ring = ssr->ver_ring = NULL;
+	ssr->out_ring = NULL;
 }
 
 void ssr_rings_free(struct mqnic_app_ssr *ssr)
@@ -261,13 +279,14 @@ void ssr_rings_hw_setup(struct mqnic_app_ssr *ssr)
 	ssr_writel(ssr, SSR_REG_PROP_DEPTH_LOG2, ssr->info.prop_depth_log2);
 	/* Start from wherever the NIC is: after a reset both indices are 0. */
 	ssr->producer = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
-	ssr->consumer_seen = ssr->producer;
+	ssr->own_free = ssr->producer;      /* nothing of ours is on its way */
 	ssr->producer_stale = false;
 	ssr_writel(ssr, SSR_REG_PROP_PRODUCER, ssr->producer);
 	ssr_writel(ssr, SSR_REG_PROP_CONTROL, SSR_PROP_CTRL_ENABLE);
 
 	ssr->next_seq = ssr_readq_pair(ssr, SSR_REG_SEQ_LO);
 	ssr->woken_seq = ssr->next_seq - 1;
+	ssr->out_read = ssr->out_next;
 	ssr_writel(ssr, SSR_REG_DLV_CONTROL, SSR_DLV_CTRL_PAYLOAD | SSR_DLV_CTRL_VERDICT);
 	mutex_unlock(&ssr->lock);
 }
@@ -308,4 +327,33 @@ bool ssr_record_due(struct mqnic_app_ssr *ssr)
 	u64 have = ssr_record_seq(ssr_record_ptr(ssr, seq));
 
 	return have != ~0ULL && (s64)(have - seq) >= 0;
+}
+
+/* read()'s next outcome has been posted, or lapped (it skips ahead): for the
+ * wait and poll(), so it changes nothing. */
+bool ssr_outcome_due(struct mqnic_app_ssr *ssr)
+{
+	u64 want = READ_ONCE(ssr->out_read);
+	u64 have = READ_ONCE(ssr->out_ring[want % SSR_OUTCOME_SLOTS].seq);
+
+	return have != ~0ULL && (s64)(have - want) >= 0;
+}
+
+/* The control plane settled a round (SSR_IOC_POST_OUTCOME): the next slot,
+ * its body first and the seq last, then the readers. Caller holds ssr->lock. */
+int ssr_outcome_post(struct mqnic_app_ssr *ssr, const struct ssr_outcome *o)
+{
+	struct ssr_outcome *slot = &ssr->out_ring[ssr->out_next % SSR_OUTCOME_SLOTS];
+
+	if (o->outcome < SSR_OUTCOME_COMMITTED || o->outcome > SSR_OUTCOME_UNKNOWN || o->committed > o->sent)
+		return -EINVAL;
+	WRITE_ONCE(slot->seq, ~0ULL);       /* a reader polling this slot sees no half entry */
+	smp_wmb();
+	*slot = *o;
+	slot->seq = ~0ULL;
+	smp_wmb();
+	WRITE_ONCE(slot->seq, ssr->out_next);
+	ssr->out_next++;
+	wake_up_interruptible(&ssr->wq);
+	return 0;
 }

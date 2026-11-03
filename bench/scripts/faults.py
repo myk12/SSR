@@ -54,7 +54,7 @@ from runs import RESULTS  # noqa: E402
 BENCH = ROOT / "bench" / "bin" / "ssr-bench"
 SSRD = ROOT / "build" / "control" / "ssrd"
 SSRCTL = ROOT / "build" / "control" / "ssrctl"
-CFG = ROOT / "control" / "ssr.cfg"
+CFG = Path(os.environ.get("SSR_CFG", ROOT / "bench" / "cfg" / "ssr.cfg"))   # SSR_CFG: another round configuration, as sweep.sh
 UAPI = ROOT / "kernel" / "ssr_uapi.h"
 LOGDIR = "/var/tmp/$USER/ssr"
 DEV = os.environ.get("SSR_DEV", "/dev/ssr0")
