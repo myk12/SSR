@@ -96,12 +96,16 @@ unsigned wvr_cpl_poll(struct wvr_dev *d)
 	uint32_t magic = *(const volatile uint32_t *)c;
 	uint16_t count = *(const volatile uint16_t *)(c + 4);
 
-	/* the descriptor is written after its messages have landed, in one write */
-	if (magic != WVR_CPL_MAGIC || count == 0 || seq != d->msg_seq + count)
+	/* the descriptor is written after its messages have landed, in one write. Its seq is the
+	 * MCDMA's 32-bit message counter (wvr_mcdma: {32'd0, seq_reg + n}): compare the low 32 bits
+	 * and count on in 64. Comparing all 64 (until 2026-10-15) stopped the consumer for good at
+	 * 2^32 messages - ten minutes at 95 % load (7.2 M messages/s): the host log filled, the
+	 * leader's NIC stopped appending, and every later request was rejected */
+	if (magic != WVR_CPL_MAGIC || count == 0 || (uint32_t)seq != (uint32_t)(d->msg_seq + count))
 		return 0;
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
 	d->cpl_seq++;
-	d->msg_seq = seq;
+	d->msg_seq += count;
 	return count;
 }
 

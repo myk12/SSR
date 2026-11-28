@@ -109,31 +109,32 @@ end
 assign o_next         = next_reg;
 assign o_commit_first = first_reg[i_commit_round_id[1:0]];
 
-wire [63:0] d64 = {62'd0, i_cfg_pipe_depth};
-reg  [63:0] u, l, r;
-reg  [31:0] cnt;
+// The rounds an event leaves open are U .. U+n (the table above): U = the
+// event's round, or that less D for a time fault and a leave; n = D for a halt
+// (both kinds), D-1 for a leave; none for a join. Only their slots (round mod 4)
+// and each count's low byte are needed, so the arithmetic is 2 and 8 bits wide.
+// Until rev110p it took u, l and u+k as 64-bit round ids with 64-bit compares:
+// the same for every round id >= D, which every run's are (ids are the PHC's
+// time in rounds).
+wire       ev_leave = (i_event_kind == KIND_LEAVE);
+wire       ev_none  = (i_event_kind != KIND_HALT) && !ev_leave;
+wire       ev_back  = ev_leave || (!ev_none && i_event_reason == HALT_TIME_FAULT);   // U = round - D
+wire [1:0] u2       = i_event_round_id[1:0] - (ev_back ? i_cfg_pipe_depth : 2'd0);
+wire [2:0] n        = {1'b0, i_cfg_pipe_depth} - (ev_leave ? 3'd1 : 3'd0);
+reg  [7:0]  cnt;
 reg  [31:0] ev_first, ev_counts;
-reg  [1:0]  rs, rn;      // slots of r and r+1, two bits so r+1 wraps (in an index expression it would not)
+reg  [1:0]  rs, rn;      // slots of U+k and U+k+1, two bits so they wrap (in an index expression they would not)
 integer k;
 always @* begin
-    case (i_event_kind)
-        KIND_HALT: begin
-            if (i_event_reason == HALT_TIME_FAULT) begin u = i_event_round_id - d64; l = i_event_round_id;       end
-            else                                   begin u = i_event_round_id;       l = i_event_round_id + d64; end
-        end
-        KIND_LEAVE: begin u = i_event_round_id - d64; l = i_event_round_id - 64'd1; end
-        default:    begin u = i_event_round_id;       l = i_event_round_id - 64'd1; end   // no rounds
-    endcase
-    ev_first  = (i_event_kind == KIND_JOIN) ? next_reg : first_reg[u[1:0]];
+    ev_first  = (i_event_kind == KIND_JOIN) ? next_reg : first_reg[u2];
     ev_counts = 32'd0;
     for (k = 0; k < 4; k = k + 1) begin
-        r  = u + k;
-        rs = r[1:0];
+        rs = u2 + k;
         rn = rs + 2'd1;
-        if (i_event_kind == KIND_JOIN || r > l)  cnt = 32'd0;
-        else if (r == l)                         cnt = next_reg - first_reg[rs];
-        else                                     cnt = first_reg[rn] - first_reg[rs];
-        ev_counts[(3-k)*8 +: 8] = cnt[7:0];
+        if (ev_none || k > n)  cnt = 8'd0;
+        else if (k == n)       cnt = next_reg[7:0] - first_reg[rs][7:0];
+        else                   cnt = first_reg[rn][7:0] - first_reg[rs][7:0];
+        ev_counts[(3-k)*8 +: 8] = cnt;
     end
 end
 

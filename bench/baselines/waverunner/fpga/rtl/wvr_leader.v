@@ -37,6 +37,16 @@
  *
  * matchIndex[] starts at 0, as in the paper's Figure 14. COMMIT, REJECT and
  * HALT messages wait in a queue for the generator, between requests.
+ *
+ * TWO SOURCES OF REQUESTS (rev 4): the leader's host (wvr_req_buffer over the
+ * proposal ring) and the followers (REQUEST frames, filed by wvr_rx_engine in
+ * a second wvr_req_buffer); the generator takes them in turn when both have
+ * one waiting, one request a time as before.
+ *
+ * A FOLLOWER'S GENERATOR (rev 4) forwards its host's requests: one REQUEST
+ * frame each (header + operation) to the leader (i_leader_id), through
+ * wvr_retx_ring like an APPEND; nothing goes to the follower's own log (the
+ * request enters it as an ENTRY when the leader's APPEND arrives).
  */
 
 module wvr_leader #
@@ -59,6 +69,7 @@ module wvr_leader #
     input  wire [15:0]              i_op_bytes,
     input  wire [47:0]              i_src_mac,
     input  wire [8*48-1:0]          i_peer_mac,
+    input  wire [7:0]               i_leader_id,           // a follower forwards to it
 
     output reg                      o_clear = 1'b0,        // on enabling: empty the buffers
 
@@ -73,6 +84,16 @@ module wvr_leader #
     input  wire                     i_rd_last,
     output wire                     o_rd_ready,
     output wire                     o_release,
+
+    // ---- the network request buffer (a second wvr_req_buffer; leader only)
+    input  wire                     i_nreq_avail,
+    input  wire [SLOT_PTR_W-1:0]    i_nreq_slot,
+    output wire                     o_nrd_start,
+    input  wire [511:0]             i_nrd_data,
+    input  wire                     i_nrd_valid,
+    input  wire                     i_nrd_last,
+    output wire                     o_nrd_ready,
+    output wire                     o_nrelease,
 
     // ---- wvr_mcdma: the log
     input  wire                     i_log_room,
@@ -106,7 +127,8 @@ module wvr_leader #
     output reg  [47:0]              o_commit = 48'd0,
     output wire [8*48-1:0]          o_match,
 
-    output reg  [31:0]              o_cnt_requests = 32'd0,
+    output reg  [31:0]              o_cnt_requests = 32'd0,      // appended (leader) / forwarded (follower)
+    output reg  [31:0]              o_cnt_net_requests = 32'd0,  // of them from the network buffer
     output reg  [31:0]              o_cnt_commits = 32'd0,
     output reg  [31:0]              o_cnt_rejects = 32'd0,
     output reg  [31:0]              o_cnt_retx = 32'd0,
@@ -143,6 +165,14 @@ reg [47:0] push_val_q = 48'd0;
 reg        head_ok_q = 1'b0;
 reg [7:0]  head_type_q = 8'd0, head_src_q = 8'd0;
 reg [47:0] head_val_q = 48'd0;
+// The headers the generator loads in G_IDLE are formed a cycle ahead, each in a
+// register of its own (rev 4, timing: with the follower's REQUEST header as a
+// third choice, the checksum adders in front of hdr_reg missed by 64 ps). The
+// queue head's header follows head_*_q by a cycle, and so does head_ok2_q,
+// which the generator uses; an ENTRY's commitIndex may be a cycle old (it
+// only grows), its lastLogIndex never is (G_IDLE comes >= 2 cycles after it moved).
+reg        head_ok2_q = 1'b0;
+reg [1023:0] hdr_msg_reg = 1024'd0, hdr_entry_reg = 1024'd0;
 
 // ---------------------------------------------------------------- matchIndex and the acknowledgements
 reg [47:0] match_reg [0:7];
@@ -170,6 +200,18 @@ reg [47:0] prev_idx_reg = 48'd0;
 reg [31:0] prev_term_reg = 32'd0;
 reg [SLOT_PTR_W-1:0] slot_reg = {SLOT_PTR_W{1'b0}};
 reg [2:0]  f_reg = 3'd0;
+reg        src_reg = 1'b0;          // the request in hand: 0 host buffer, 1 network buffer
+reg        rr_reg  = 1'b0;          // both waiting: 1 = the network's turn
+reg        fwd_reg = 1'b0;          // a follower's REQUEST in hand
+reg [1023:0] hdr_req_reg = 1024'd0; // a follower's REQUEST header (configuration only)
+
+wire pick_net = i_is_leader && i_nreq_avail && (!i_req_avail || rr_reg);
+wire any_req  = i_req_avail || (i_is_leader && i_nreq_avail);
+
+// the request in hand's buffer
+wire [511:0] rd_data  = src_reg ? i_nrd_data  : i_rd_data;
+wire         rd_valid = src_reg ? i_nrd_valid : i_rd_valid;
+wire         rd_last  = src_reg ? i_nrd_last  : i_rd_last;
 
 wire [15:0] op_m1 = i_op_bytes - 16'd1;
 wire [5:0]  op_beats = op_m1[11:6] + 6'd1;
@@ -194,26 +236,33 @@ function [1023:0] hdr_to(input [2:0] f);
 endfunction
 
 assign o_log_valid  = (g_reg == G_MSG0) || (g_reg == G_MSG1) || (g_reg == G_LOG0) || (g_reg == G_LOG1)
-                   || (g_reg == G_LOGP && i_rd_valid);
+                   || (g_reg == G_LOGP && rd_valid);
 assign o_log_data   = (g_reg == G_MSG0 || g_reg == G_LOG0) ? hdr_reg[511:0]
-                    : (g_reg == G_MSG1 || g_reg == G_LOG1) ? hdr_reg[1023:512] : i_rd_data;
+                    : (g_reg == G_MSG1 || g_reg == G_LOG1) ? hdr_reg[1023:512] : rd_data;
 assign o_log_commit = (g_reg == G_MSG_END) || (g_reg == G_LOG_END);
 
-assign o_ring_valid = (g_reg == G_F0) || (g_reg == G_F1) || (g_reg == G_FP && i_rd_valid);
-assign o_ring_data  = (g_reg == G_F0) ? hdr_reg[511:0] : (g_reg == G_F1) ? hdr_reg[1023:512] : i_rd_data;
-assign o_ring_last  = (g_reg == G_FP) && i_rd_last;
+assign o_ring_valid = (g_reg == G_F0) || (g_reg == G_F1) || (g_reg == G_FP && rd_valid);
+assign o_ring_data  = (g_reg == G_F0) ? hdr_reg[511:0] : (g_reg == G_F1) ? hdr_reg[1023:512] : rd_data;
+assign o_ring_last  = (g_reg == G_FP) && rd_last;
 assign o_ring_index = prev_idx_reg + 48'd1;
 
-assign o_rd_start = (g_reg == G_LOG1) || (g_reg == G_F1 && i_ring_ready);
-assign o_rd_slot  = slot_reg;
-assign o_rd_beats = op_beats;
-assign o_rd_ready = (g_reg == G_LOGP) || (g_reg == G_FP && i_ring_ready);
-assign o_release  = (g_reg == G_DONE);
+wire rd_start = (g_reg == G_LOG1) || (g_reg == G_F1 && i_ring_ready);
+wire rd_ready = (g_reg == G_LOGP) || (g_reg == G_FP && i_ring_ready);
+assign o_rd_start  = rd_start && !src_reg;
+assign o_nrd_start = rd_start && src_reg;
+assign o_rd_slot   = slot_reg;
+assign o_rd_beats  = op_beats;
+assign o_rd_ready  = rd_ready && !src_reg;
+assign o_nrd_ready = rd_ready && src_reg;
+assign o_release   = (g_reg == G_DONE) && !src_reg;
+assign o_nrelease  = (g_reg == G_DONE) && src_reg;
 
 integer m;
 always @(posedge clk) begin
     en_q        <= i_enable;
     o_clear     <= 1'b0;
+    hdr_req_reg <= wvr_header(i_peer_mac[48*i_leader_id[2:0] +: 48], i_src_mac, WVR_T_REQUEST, i_node_id,
+                              i_leader_id, i_op_bytes, i_term, 48'd0, 32'd0, 48'd0, 8'd0);
     o_ring_retx <= 1'b0;
 
     // ---- the acknowledgements
@@ -268,7 +317,15 @@ always @(posedge clk) begin
             mq_wr <= mq_wr + 1'b1;
         end
     end
-    head_ok_q   <= !mq_empty && !(g_reg == G_IDLE && head_ok_q);
+    // (the generator leaves G_IDLE for >= 4 cycles after taking the head: by its
+    // return both stages show the queue after mq_rd moved)
+    head_ok_q   <= !mq_empty;
+    head_ok2_q  <= head_ok_q;
+    hdr_msg_reg <= wvr_header(i_src_mac, i_src_mac, head_type_q,
+                              (head_type_q == WVR_T_REJECT) ? head_src_q : i_node_id,
+                              i_node_id, 16'd0, i_term, o_last_index, o_last_term, head_val_q,
+                              (head_type_q == WVR_T_HALT) ? head_val_q[7:0] : 8'd0);
+    hdr_entry_reg <= hdr_entry;
     head_type_q <= mq_type[mq_rd[QLOG-1:0]];
     head_src_q  <= mq_src[mq_rd[QLOG-1:0]];
     head_val_q  <= mq_val[mq_rd[QLOG-1:0]];
@@ -277,20 +334,23 @@ always @(posedge clk) begin
     case (g_reg)
         G_IDLE: begin
             // the header is formed every cycle here; the conditions only choose the next state
-            hdr_reg <= head_ok_q ? wvr_header(i_src_mac, i_src_mac, head_type_q,
-                                              (head_type_q == WVR_T_REJECT) ? head_src_q : i_node_id,
-                                              i_node_id, 16'd0, i_term, o_last_index, o_last_term, head_val_q,
-                                              (head_type_q == WVR_T_HALT) ? head_val_q[7:0] : 8'd0)
-                                 : hdr_entry;
+            hdr_reg <= !i_is_leader ? hdr_req_reg : head_ok2_q ? hdr_msg_reg : hdr_entry_reg;
             prev_idx_reg  <= o_last_index;
             prev_term_reg <= o_last_term;
-            slot_reg      <= i_req_slot;
+            slot_reg      <= pick_net ? i_nreq_slot : i_req_slot;
+            src_reg       <= pick_net;
+            fwd_reg       <= !i_is_leader;
             if (i_enable && i_is_leader && !start && i_log_room) begin
-                if (head_ok_q) begin
+                if (head_ok2_q) begin
                     mq_rd <= mq_rd + 1'b1;
                     g_reg <= G_MSG0;
-                end else if (!o_halted && i_req_avail)
-                    g_reg <= G_LOG0;
+                end else if (!o_halted && any_req) begin
+                    rr_reg <= !pick_net;
+                    g_reg  <= G_LOG0;
+                end
+            end else if (i_enable && !i_is_leader && !start && i_req_avail) begin
+                f_reg <= i_leader_id[2:0];
+                g_reg <= G_F0;
             end
         end
         G_MSG0:    g_reg <= G_MSG1;
@@ -298,11 +358,12 @@ always @(posedge clk) begin
         G_MSG_END: g_reg <= G_IDLE;
         G_LOG0:    g_reg <= G_LOG1;
         G_LOG1:    g_reg <= G_LOGP;
-        G_LOGP:    if (i_rd_valid && i_rd_last) g_reg <= G_LOG_END;
+        G_LOGP:    if (rd_valid && rd_last) g_reg <= G_LOG_END;
         G_LOG_END: begin
             o_last_index   <= o_last_index + 48'd1;
             o_last_term    <= i_term;
             o_cnt_requests <= o_cnt_requests + 32'd1;
+            if (src_reg) o_cnt_net_requests <= o_cnt_net_requests + 32'd1;
             if (f0 == 4'd8) g_reg <= G_DONE;
             else begin
                 f_reg   <= f0[2:0];
@@ -312,8 +373,9 @@ always @(posedge clk) begin
         end
         G_F0: if (i_ring_ready) g_reg <= G_F1;
         G_F1: if (i_ring_ready) g_reg <= G_FP;
-        G_FP: if (i_rd_valid && i_rd_last && i_ring_ready) begin
-            if (f_next == 4'd8) g_reg <= G_DONE;
+        G_FP: if (rd_valid && rd_last && i_ring_ready) begin
+            if (fwd_reg) o_cnt_requests <= o_cnt_requests + 32'd1;
+            if (fwd_reg || f_next == 4'd8) g_reg <= G_DONE;
             else begin
                 f_reg   <= f_next[2:0];
                 hdr_reg <= hdr_to(f_next[2:0]);
@@ -332,9 +394,12 @@ always @(posedge clk) begin
         mq_rd <= 0;
         push_q <= 1'b0;
         head_ok_q <= 1'b0;
+        head_ok2_q <= 1'b0;
         o_halted <= 1'b0;
         o_fault  <= 8'd0;
         o_cnt_requests <= 32'd0;
+        o_cnt_net_requests <= 32'd0;
+        rr_reg <= 1'b0;
         o_cnt_commits  <= 32'd0;
         o_cnt_rejects  <= 32'd0;
         o_cnt_retx     <= 32'd0;

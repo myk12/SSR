@@ -104,7 +104,7 @@ def port_saturation_bound(n, run):
 # consumer only when the ring looks full (SSR_TX_MODE_LAZY); copybusy also
 # lets the poller spin (poll_us = 0) on a core of its own.
 PATH_NAME = {"zc": "zero-copy", "copy": "kernel", "copyfast": "kernel + lazy TX",
-             "copybusy": "kernel + lazy TX + busy RX"}
+             "copybusy": "kernel + lazy TX + busy RX", "copybatch": "kernel + lazy TX + busy RX + batching"}
 
 
 def run_mode(run):
@@ -122,7 +122,7 @@ SATURATED_LAG_US = 1000.0   # a producer this far behind its open-loop schedule 
 SATURATED_LATE = 0.01       # nor is a consumer that sees more than 1 % of the records > 50 us after their decision
 
 
-def sweep_points(run):
+def sweep_points(run, host=None):
     """One dict per load point: the log's fragment rate as a replica delivers it
     (own committed + peers' requests delivered, per second; the nodes' mean),
     and the nodes' mean latency statistics of their own requests (us).
@@ -140,7 +140,10 @@ def sweep_points(run):
     system's. The same holds for the consumer: a node that saw more than 1 % of
     the records over 50 us after their decision (seen_late; e.g. -14's read() at
     90 % of 8000/16 on the lazy kernel path, 97 % late, 2026-10-07) was not
-    keeping up, and its latency is its backlog."""
+    keeping up, and its latency is its backlog.
+
+    host: the latency statistics of that node alone (the throughput, the saturation and the rejections stay the
+    cluster's): the comparison of 2026-10-24 takes SSR's latency on -11 only, where Waverunner's leader measures."""
     import csv
     from collections import defaultdict
     rows = list(csv.DictReader(open(os.path.join(run, "sweep.tsv")), delimiter="\t"))
@@ -158,7 +161,7 @@ def sweep_points(run):
     for l in sorted(by):
         rs = by[l]
         f = mean([rate(r) for r in rs])
-        ok = [r for r in rs if kept(r)]
+        ok = [r for r in rs if kept(r) and (host is None or r["host"] == host)]
         lat = {s: (mean([float(r["lat_" + s]) for r in ok]) if ok else float("nan"))
                for s in ("min", "mean", "p50", "p99", "p999", "max")}
         # the worst node's tail: what a client of the slowest replica sees, and
@@ -172,3 +175,44 @@ def sweep_points(run):
                         saturated=any(behind(r) for r in rs),
                         **lat))
     return pts, sorted({r["host"] for r in rows})
+
+
+TL_COLS = ["offered", "rejected", "skipped", "own_committed", "log_applied", "own_lat_max_us", "own_lat_mean_us"]
+
+
+def wvr_tl(path, res_ms=None):
+    """wvr-raft's timeline (PREFIX.tl) as a DataFrame: t_ms (the bin's start, ms from the schedule's start) and TL_COLS.
+    The bin is the file's "# bin_ns" line (--tl-us, 100 us since 2026-11-03; files without it have 1-ms bins).
+    RES_MS: re-binned to that width (a multiple of the file's): counts summed, the max of the maxima, the mean
+    weighted by own_committed (tl_rebin). Every bin up to the last is in the file, so the bins stay contiguous."""
+    import pandas as pd
+    with open(path) as f:
+        head = f.readline().split()
+    bin_ms = int(head[2]) / 1e6 if head[:2] == ["#", "bin_ns"] else 1.0
+    tl = pd.read_csv(path, sep=" ", comment="#", header=None, names=["bin"] + TL_COLS)
+    if res_ms is not None and res_ms > bin_ms * 1.0001:
+        k = int(round(res_ms / bin_ms))
+        tl = tl_rebin(tl, (tl["bin"] // k).to_numpy()).rename_axis("bin").reset_index()
+        bin_ms *= k
+    tl.insert(0, "t_ms", tl.pop("bin") * bin_ms)
+    tl.attrs["bin_ms"] = bin_ms
+    return tl
+
+
+def tl_bin_ms(path):
+    """the bin of a wvr-raft timeline (ms), from its first line alone"""
+    with open(path) as f:
+        head = f.readline().split()
+    return int(head[2]) / 1e6 if head[:2] == ["#", "bin_ns"] else 1.0
+
+
+def tl_rebin(tl, keys):
+    """TL's rows summed by KEYS (an array, one key a row; the result is indexed by key): counts summed, the max of the
+    maxima, the mean weighted by own_committed"""
+    import numpy as np
+    t = tl[TL_COLS].assign(latsum=tl["own_lat_mean_us"] * tl["own_committed"])
+    agg = t.groupby(keys).agg(offered=("offered", "sum"), rejected=("rejected", "sum"), skipped=("skipped", "sum"),
+                              own_committed=("own_committed", "sum"), log_applied=("log_applied", "sum"),
+                              own_lat_max_us=("own_lat_max_us", "max"), latsum=("latsum", "sum"))
+    agg["own_lat_mean_us"] = np.where(agg["own_committed"] > 0, agg["latsum"] / agg["own_committed"].clip(lower=1), 0.0)
+    return agg.drop(columns="latsum")

@@ -16,7 +16,7 @@
  *
  *   0x000  identity and build geometry
  *     0x000 TYPE            RO 0x53535201 ("SSR" + 1), the Corundum rb type
- *     0x004 VERSION         RO 0x00000900 (this map; 0x400 since rev104, docs/rev104.md;
+ *     0x004 VERSION         RO 0x00000A00 (this map; 0x400 since rev104, docs/rev104.md;
  *                              0x500: the sound set in the control frame, the stop at a
  *                              round boundary, HALT_SELF_ACK - docs/count_ack.md 11;
  *                              0x600: 1 KiB pages, CFG_PIPE_DEPTH - docs/pipeline.md;
@@ -24,7 +24,14 @@
  *                              docs/pipeline.md "The control-frame offset x";
  *                              0x800: CFG_ROUND_OFFSET - docs/run_timebase.md;
  *                              0x900: local delivery, the record's own_first and the
- *                              events' sent counts, PROP_NEXT - docs/local_delivery.md)
+ *                              events' sent counts, PROP_NEXT - docs/local_delivery.md;
+ *                              0xA00: the simplification, docs/simplify.md batch 3 -
+ *                              the CFG widths, LIMITS2[31:24], the probes in ns only,
+ *                              TX_CPL_* gone, the verdict ring aligned to its size;
+ *                              and the sound set in the ack vector, byte 15 of the
+ *                              control frame reserved - docs/count_ack.md 13: no
+ *                              register moved, but 0x900 and 0xA00 nodes disagree
+ *                              on the wire)
  *     0x008 NEXT_PTR        RO 0: no further register blocks
  *     0x00C SCRATCH         RW nothing reads it; a bus sanity check
  *     0x010 NODE            RO CFG_NODE as configured (the driver's identity read)
@@ -48,7 +55,9 @@
  *     0x02C LIMITS2         RO [7:0] the largest region shift, [15:8] the deepest
  *                              payload ring (log2 rounds) CFG_PAY_GEOMETRY may name,
  *                              [23:16] the deepest pipeline CFG_PIPE_DEPTH may name
- *                              (1: a bitstream built without the pipeline)
+ *                              (3; 1 until 0xA00 in a build without the pipeline),
+ *                              [31:24] the most nodes CFG_NODE's count may name
+ *                              (0xA00; 8 before, the format's)
  *
  *   0x040  the cluster and the round, written by the control plane (ssrd)
  *          before the first activation. The FPGA derives nothing: every
@@ -60,21 +69,25 @@
  *          reads them every cycle once armed. They
  *          reset to the AU200 build's values for a bitstream of node 0 of 3
  *          at 4000 ns, so a bench that programs nothing runs those.
- *     0x040 CFG_NODE        RW [7:0] this node's id, [15:8] node count (<= 8)
+ *     0x040 CFG_NODE        RW [7:0] this node's id, [15:8] node count (<= LIMITS2[31:24])
  *     0x044 CFG_QUORUM      RW [3:0] witnesses needed to commit (ssrd: N/2+1)
  *     0x048 CFG_SRC_MAC_LO  RW our source MAC, bytes 2..5 (big-endian in the word)
  *     0x04C CFG_SRC_MAC_HI  RW [15:0] bytes 0..1
- *     0x050 CFG_ROUND_NS    RW the round length
- *     0x054 CFG_ROUNDS_PER_SEC RW 1e9 / CFG_ROUND_NS (ssrd guarantees it divides)
- *     0x058 CFG_TX_START_NS RW our control frame leaves here: x, any offset in the round.
+ *          CFG WIDTHS (0xA00): every round instant is [14:0] (< 32768 ns), the
+ *          rounds a second [18:0], the two cycle counts [7:0]; the bits above
+ *          read 0 and a write ignores them. So a round is 1908..32767 ns (ssrd's
+ *          derive_round refuses others). Until 0x900 32 and 16 bits.
+ *     0x050 CFG_ROUND_NS    RW [14:0] the round length
+ *     0x054 CFG_ROUNDS_PER_SEC RW [18:0] 1e9 / CFG_ROUND_NS (ssrd guarantees it divides)
+ *     0x058 CFG_TX_START_NS RW [14:0] our control frame leaves here: x, any offset in the round.
  *                              Round cur - D's counts freeze at x - settle (ssr_core's
  *                              o_ack_open), so its ack is final when the frame leaves
- *     0x05C CFG_CTRL_DEADLINE_NS RW peers' control frames must arrive before this;
+ *     0x05C CFG_CTRL_DEADLINE_NS RW [14:0] peers' control frames must arrive before this;
  *                              round R is decided here in round R+D (CFG_PIPE_DEPTH)
- *     0x060 CFG_PAY_CUTOFF_NS RW no fragment may start at or after this
- *     0x064 CFG_PACE_PERIOD RW [15:0] cycles from one fragment's start to the next one's
+ *     0x060 CFG_PAY_CUTOFF_NS RW [14:0] no fragment may start at or after this
+ *     0x064 CFG_PACE_PERIOD RW [7:0] cycles from one fragment's start to the next one's
  *                              (the rate cap; a gap after the last beat until rev104)
- *     0x068 CFG_PAY_GAP     RW [15:0] cycles between our control frame and our
+ *     0x068 CFG_PAY_GAP     RW [7:0] cycles between our control frame and our
  *                              first fragment (the skew gap)
  *     0x06C CFG_FRAGS_PER_ROUND RW [7:0] most fragments a node sends in a round;
  *                              at most 2^(region shift - 10), the pages a region holds
@@ -93,7 +106,7 @@
  *                              R+D's control deadline. 1 (the reset value) is the round
  *                              without a pipeline. A write is clamped to
  *                              1..LIMITS2[23:16]; read it back.
- *     0x07C CFG_PAY_PRE_END_NS RW a round's fragments may also start in [16, this) after
+ *     0x07C CFG_PAY_PRE_END_NS RW [14:0] a round's fragments may also start in [16, this) after
  *                              its boundary, BEFORE its control frame (x mid-round). 0
  *                              (the reset value): only after the control frame, as before
  *     0x080 CFG_ROUND_OFFSET_LO RW \ O, added to every round id: round_id = PHC ns /
@@ -126,8 +139,9 @@
  *                              value). Writable any time.
  *     0x130 CORE_KICK       W  any write restarts the watchdog
  *     0x140 HALT_REASON     RO 0 none, 1 no agreed row (no quorum of witnesses),
- *                              2 reserved, 3 no sound set, 4 self excluded,
- *                              5 sound set grew, 6 time fault
+ *                              6 time fault; 2..5 are retired (never reported: 3 no
+ *                              sound set, 4 self excluded, 5 sound set grew could not
+ *                              happen once 1 had not, ssr_core; gone in 0xA00)
  *     0x144 HALT_ROUND_LO   RO the round whose evaluation failed
  *     0x148 HALT_ROUND_HI   RO
  *     0x14C HALT_WITNESS    RO who agreed with us in that evaluation, ourselves included
@@ -136,8 +150,10 @@
  *                              (the one the evaluation compared under)
  *     0x158 HALT_SELF_ACK_LO RO our ack vector at the halt, nodes 0..3 (node k at
  *                              [8k +: 8]): about HALT_ROUND for reasons 1-5, about
- *                              HALT_ROUND - D for a time fault. With [15:8]
- *                              above, the row the control plane's recovery reads
+ *                              HALT_ROUND - D for a time fault. Plain counts,
+ *                              0 for every node outside [15:8] above (the wire
+ *                              carries count + 1 / 0, count_ack.md 13).
+ *                              With [15:8], the row the control plane's recovery reads
  *     0x15C HALT_SELF_ACK_HI RO nodes 4..7
  *
  *   0x200  the proposal ring (ssr_proposal_dma_reader)
@@ -170,8 +186,7 @@
  *     0x40C COMMIT_COUNT_HI  0x410 HALT_COUNT       0x414 TIME_FAULT_COUNT
  *     0x440 TX_CTRL_FRAMES   0x444 TX_PAY_FRAMES    0x448 TX_EMPTY
  *     0x44C TX_OVERRUN       0x450 TX_MISSED        0x454 TX_HOST_FRAMES
- *     0x458 TX_CPL_COUNT     0x45C TX_CPL_TS_0      0x460 TX_CPL_TS_1
- *     0x464 TX_CPL_TS_2
+ *     (0x458..0x464 TX_CPL_COUNT, TX_CPL_TS_0..2 until 0x900; gone in 0xA00, ssr_tx_mux)
  *     0x480 RX_FRAMES        0x484 RX_ACCEPT        0x488 RX_CTRL
  *     0x48C RX_MALFORMED     0x490 RX_CTRL_LATE     0x494 RX_WINDOW_DROP
  *     0x498 RX_MEMBER_DROP   0x49C RX_SOUND_DROP    0x4A0 RX_RUN_DROP
@@ -184,29 +199,31 @@
  *                            0x51C PRES_LATE        0x520 PRES_ERR
  *     0x524 PRES_ERR_MISS    0x528 VERDICT_RECORDS  0x52C VERDICT_ERR
  *     0x530 VERDICT_OVERFLOW 0x534 VERDICT_STALE
+ *     PAY_ERR, PRES_ERR, PRES_ERR_MISS and VERDICT_ERR read 0 since rev111:
+ *     Corundum's write engine never reports an error (docs/simplify.md, batch 2).
  *
- *   0x540  latency probes (ssr_probe), all RO. Every value is a ToD of the PHC,
- *          {sec[15:0], ns[31:0]}, LO word = ns, HI word = sec, comparable
- *          across cards. Control frames only.
+ *   0x540  latency probes (ssr_probe), all RO. Every value is the ns field of a
+ *          ToD of the PHC (0..1e9-1), comparable across cards modulo the round.
+ *          Control frames only. (Until 0xA00 also the seconds, [15:0], in a
+ *          HI word at +4 each; those addresses are gone.)
  *     0x540 TX_CTRL_TOD_LO   our last control frame left ssr_tx_engine
- *     0x544 TX_CTRL_TOD_HI
  *     0x548 TX_MAC_TOD_LO    the MAC finished sending our last SSR frame
- *     0x54C TX_MAC_TOD_HI
  *     0x550 + 16k  RX_MAC_TOD_LO_k     the MAC finished receiving peer k's last
- *     0x554 + 16k  RX_MAC_TOD_HI_k     accepted control frame
- *     0x558 + 16k  RX_LADDER_TOD_LO_k  it reached ssr_rx_engine's ladder
- *     0x55C + 16k  RX_LADDER_TOD_HI_k  (k = 0..7)
+ *                                      accepted control frame
+ *     0x558 + 16k  RX_LADDER_TOD_LO_k  it reached ssr_rx_engine's ladder (k = 0..7)
  *
  * FAULT BITS
  *   Each bit is "this event has happened at least once since reset". None of
- *   them can happen in a correct design; a set bit is a bug to find, and the
- *   module named keeps the exact count for simulation.
+ *   them can happen in a correct design; a set bit is a bug to find. The
+ *   module named keeps one sticky flag (until rev110p a count). Bits 1, 2 and
+ *   6 read 0 since rev111: a fragment is a page, and Corundum returns only our
+ *   tags (docs/simplify.md).
  *     0 RX_FOREIGN          ssr_rx_engine got a frame that is not 0x88B5 (ssr_rx_demux let it through)
  *     1 TX_LEN_MISMATCH     ssr_tx_engine: the buffer's length and its last beat disagreed
  *     2 TX_OVERSIZE         ssr_tx_engine: a slot longer than a fragment
- *     3 STAGE_OVERSIZE      ssr_payload_stage: a tag longer than a page
- *     4 STAGE_OVERLAP       ssr_payload_stage: a start of frame while one was open
- *     5 STAGE_LEN_MISMATCH  ssr_payload_stage: the beats disagreed with the tag
+ *     3 STAGE_OVERSIZE      ssr_fragment_stage: a tag longer than a page
+ *     4 STAGE_OVERLAP       ssr_fragment_stage: a start of frame while one was open
+ *     5 STAGE_LEN_MISMATCH  ssr_fragment_stage: the beats disagreed with the tag
  *     6 PAY_STRAY           ssr_dma_tag_pool: a completion for no live tag
  *     7 (reserved, 0)
  *
@@ -252,8 +269,8 @@ module ssr_csr #
     parameter integer P_REGION_SHIFT       = 16,
     parameter integer P_HOST_DEPTH_LOG2    = 6,
     parameter integer P_PAGE_BYTES         = 1024,
-    // The deepest pipeline this bitstream supports (LIMITS2[23:16]); 1 = none.
-    parameter integer P_PIPE_MAX_DEPTH     = 1
+    // The most nodes this bitstream serves (LIMITS2[31:24]).
+    parameter integer P_NODE_MAX           = 8
 )
 (
     input  wire                         clk,
@@ -362,8 +379,6 @@ module ssr_csr #
     input  wire [31:0]                  i_tx_overrun,
     input  wire [31:0]                  i_tx_missed,
     input  wire [31:0]                  i_tx_host_frames,
-    input  wire [31:0]                  i_tx_cpl_count,
-    input  wire [95:0]                  i_tx_cpl_ts,
 
     input  wire [31:0]                  i_rx_frames,
     input  wire [31:0]                  i_rx_accept,
@@ -394,18 +409,21 @@ module ssr_csr #
     input  wire [31:0]                  i_verdict_stale,
 
     // ---- latency probes (ssr_probe) --------------------------------------
-    input  wire [47:0]                  i_tx_ctrl_tod,
-    input  wire [47:0]                  i_tx_mac_tod,
-    input  wire [8*48-1:0]              i_rx_mac_tod,
-    input  wire [8*48-1:0]              i_rx_ladder_tod
+    input  wire [31:0]                  i_tx_ctrl_ns,
+    input  wire [31:0]                  i_tx_mac_ns,
+    input  wire [8*32-1:0]              i_rx_mac_ns,
+    input  wire [8*32-1:0]              i_rx_ladder_ns
 );
 
 localparam [31:0] RB_TYPE    = 32'h53535201;
 localparam integer MAX_FRAGS  = 1 << (P_REGION_SHIFT_MAX - P_PAGE_SHIFT);
-// The tracker holds four rounds: R's counts stay readable until R+D's decision
-// only for D <= 3 (ssr_presence_tracker, docs/pipeline.md).
-localparam integer PIPE_MAX   = (P_PIPE_MAX_DEPTH < 1) ? 1 : (P_PIPE_MAX_DEPTH > 3) ? 3 : P_PIPE_MAX_DEPTH;
-localparam [31:0] RB_VERSION = 32'h00000900;   // 0x900: local delivery (docs/local_delivery.md)
+// The deepest pipeline (LIMITS2[23:16]): the tracker holds four rounds, so R's
+// counts stay readable until R+D's decision only for D <= 3
+// (ssr_presence_tracker, docs/pipeline.md). Always built since rev111 (until
+// then 1 without the build option PIPE=1).
+localparam integer PIPE_MAX   = 3;
+localparam [31:0] RB_VERSION = 32'h00000A00;   // 0xA00: the simplification (docs/simplify.md batch 3)
+                                                // (0x900: local delivery, docs/local_delivery.md)
                                                 // (0x700: the control frame at any offset, CFG_PAY_PRE_END_NS, rev107)
                                                 // (0x600: 1 KiB pages, CFG_PIPE_DEPTH, rev106)
                                                 // (0x500: sound set in the control frame, boundary stop)
@@ -414,6 +432,11 @@ localparam [31:0] RB_VERSION = 32'h00000900;   // 0x900: local delivery (docs/lo
 initial begin
     if (REG_DATA_WIDTH != 32 || REG_STRB_WIDTH != 4 || REG_ADDR_WIDTH < 12) begin
         $error("ssr_csr: the register bus must be 32 bits wide with at least 12 address bits (instance %m)");
+        $finish;
+    end
+    if (P_ROUND_NS >= 32768 || P_ROUNDS_PER_SEC >= (1 << 19) || P_TX_START_NS >= 32768 || P_CTRL_DEADLINE_NS >= 32768 ||
+        P_PAY_CUTOFF_NS >= 32768 || P_PACE_PERIOD_CYCLES >= 256 || P_PAY_GAP_CYCLES >= 256) begin
+        $error("ssr_csr: a reset value of the 0x040 block is past its width (CFG WIDTHS) (instance %m)");
         $finish;
     end
 end
@@ -475,18 +498,21 @@ always @(posedge clk) begin
             12'h044: if (cfg_open) o_cfg_quorum          <= d[3:0];
             12'h048: if (cfg_open) o_cfg_src_mac[31:0]   <= d;
             12'h04C: if (cfg_open) o_cfg_src_mac[47:32]  <= d[15:0];
-            12'h050: if (cfg_open) o_cfg_round_ns        <= d;
-            12'h054: if (cfg_open) o_cfg_rounds_per_sec  <= d;
-            12'h058: if (cfg_open) o_cfg_tx_start_ns     <= d;
-            12'h05C: if (cfg_open) o_cfg_ctrl_deadline_ns <= d;
-            12'h060: if (cfg_open) o_cfg_pay_cutoff_ns   <= d;
-            12'h064: if (cfg_open) o_cfg_pace_period     <= d[15:0];
-            12'h068: if (cfg_open) o_cfg_pay_gap         <= d[15:0];
+            // Each as wide as its range (CFG WIDTHS above): the bits above
+            // are written 0, so they are constants and synthesis keeps no
+            // flip-flop for them.
+            12'h050: if (cfg_open) o_cfg_round_ns        <= {17'd0, d[14:0]};
+            12'h054: if (cfg_open) o_cfg_rounds_per_sec  <= {13'd0, d[18:0]};
+            12'h058: if (cfg_open) o_cfg_tx_start_ns     <= {17'd0, d[14:0]};
+            12'h05C: if (cfg_open) o_cfg_ctrl_deadline_ns <= {17'd0, d[14:0]};
+            12'h060: if (cfg_open) o_cfg_pay_cutoff_ns   <= {17'd0, d[14:0]};
+            12'h064: if (cfg_open) o_cfg_pace_period     <= {8'd0, d[7:0]};
+            12'h068: if (cfg_open) o_cfg_pay_gap         <= {8'd0, d[7:0]};
             12'h06C: if (cfg_open) o_cfg_frags_per_round <= d[7:0];
             12'h070: if (cfg_open) o_cfg_probe           <= d[0];
             12'h078: if (cfg_open) o_cfg_pipe_depth      <= (d[1:0] == 2'd0) ? 2'd1
                                                         : (d[1:0] > PIPE_MAX[1:0]) ? PIPE_MAX[1:0] : d[1:0];
-            12'h07C: if (cfg_open) o_cfg_pay_pre_end_ns  <= d;
+            12'h07C: if (cfg_open) o_cfg_pay_pre_end_ns  <= {17'd0, d[14:0]};
             12'h080: if (cfg_open) o_cfg_round_offset[31:0]  <= d;
             12'h084: if (cfg_open) o_cfg_round_offset[63:32] <= d;
             12'h074: if (cfg_open && !o_pay_enable) begin
@@ -549,7 +575,7 @@ always @(posedge clk) begin
             12'h024: reg_rd_data <= {P_LINE_RATE_GBPS[7:0], P_CLK_MHZ[7:0],
                                      P_EVAL_SETTLE_CYCLES[7:0], P_SETTLE_NS[7:0]};
             12'h028: reg_rd_data <= {MAX_FRAGS[7:0], P_PROP_SLOT_COUNT[7:0], P_PAY_SLOT_COUNT[15:0]};
-            12'h02C: reg_rd_data <= {8'd0, PIPE_MAX[7:0], P_HOST_DEPTH_LOG2_MAX[7:0], P_REGION_SHIFT_MAX[7:0]};
+            12'h02C: reg_rd_data <= {P_NODE_MAX[7:0], PIPE_MAX[7:0], P_HOST_DEPTH_LOG2_MAX[7:0], P_REGION_SHIFT_MAX[7:0]};
 
             12'h040: reg_rd_data <= {16'd0, o_cfg_node_count, o_cfg_node_id};
             12'h044: reg_rd_data <= {28'd0, o_cfg_quorum};
@@ -626,10 +652,6 @@ always @(posedge clk) begin
             12'h44C: reg_rd_data <= i_tx_overrun;
             12'h450: reg_rd_data <= i_tx_missed;
             12'h454: reg_rd_data <= i_tx_host_frames;
-            12'h458: reg_rd_data <= i_tx_cpl_count;
-            12'h45C: reg_rd_data <= i_tx_cpl_ts[31:0];
-            12'h460: reg_rd_data <= i_tx_cpl_ts[63:32];
-            12'h464: reg_rd_data <= i_tx_cpl_ts[95:64];
 
             12'h480: reg_rd_data <= i_rx_frames;
             12'h484: reg_rd_data <= i_rx_accept;
@@ -662,20 +684,15 @@ always @(posedge clk) begin
             12'h530: reg_rd_data <= i_verdict_overflow;
             12'h534: reg_rd_data <= i_verdict_stale;
 
-            12'h540: reg_rd_data <= i_tx_ctrl_tod[31:0];
-            12'h544: reg_rd_data <= {16'd0, i_tx_ctrl_tod[47:32]};
-            12'h548: reg_rd_data <= i_tx_mac_tod[31:0];
-            12'h54C: reg_rd_data <= {16'd0, i_tx_mac_tod[47:32]};
+            12'h540: reg_rd_data <= i_tx_ctrl_ns;
+            12'h548: reg_rd_data <= i_tx_mac_ns;
 
             default: begin
-                // the per-peer probe block: 0x550 + 16k, k = 0..7
-                if (rd_off >= 12'h550 && rd_off < 12'h5D0) begin
-                    case (rd_off[3:2])
-                        2'd0: reg_rd_data <= i_rx_mac_tod[48*probe_k +: 32];
-                        2'd1: reg_rd_data <= {16'd0, i_rx_mac_tod[48*probe_k + 32 +: 16]};
-                        2'd2: reg_rd_data <= i_rx_ladder_tod[48*probe_k +: 32];
-                        default: reg_rd_data <= {16'd0, i_rx_ladder_tod[48*probe_k + 32 +: 16]};
-                    endcase
+                // the per-peer probe block: 0x550 + 16k, k = 0..7, the LO words
+                // only (+0, +8: rd_off[2] is 0)
+                if (rd_off >= 12'h550 && rd_off < 12'h5D0 && !rd_off[2]) begin
+                    reg_rd_data <= rd_off[3] ? i_rx_ladder_ns[32*probe_k +: 32]
+                                             : i_rx_mac_ns[32*probe_k +: 32];
                 end else begin
                     reg_rd_ack  <= 1'b0;
                     reg_rd_data <= 32'd0;

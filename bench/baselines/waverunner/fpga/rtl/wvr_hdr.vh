@@ -22,7 +22,7 @@ function [1023:0] wvr_header(
     reg [31:0]   sum;
     integer      i;
 begin
-    flen   = 16'd128 + ((typ == WVR_T_APPEND) ? oplen : 16'd0);
+    flen   = 16'd128 + ((typ == WVR_T_APPEND || typ == WVR_T_REQUEST) ? oplen : 16'd0);
     iplen  = flen - 16'd14;
     udplen = flen - 16'd34;
     sum    = 32'h4500 + iplen + 32'h4000 + 32'h4011 + 32'h0A00 + {24'd0, src + 8'd1} + 32'h0A00 + {24'd0, dst + 8'd1};
@@ -58,7 +58,7 @@ begin
     h[8*WVR_OFF_TYPE   +: 8]  = typ;
     h[8*WVR_OFF_SRC    +: 8]  = src;
     h[8*WVR_OFF_DST    +: 8]  = dst;
-    h[8*WVR_OFF_OPLEN  +: 16] = (typ == WVR_T_APPEND) ? oplen : 16'd0;
+    h[8*WVR_OFF_OPLEN  +: 16] = (typ == WVR_T_APPEND || typ == WVR_T_REQUEST) ? oplen : 16'd0;
     h[8*WVR_OFF_FAULT  +: 8]  = fault;
     h[8*WVR_OFF_TERM   +: 32] = term;
     h[8*WVR_OFF_INDEX  +: 48] = index;

@@ -40,7 +40,8 @@ module_param(prop_depth_log2, uint, 0444);
 MODULE_PARM_DESC(prop_depth_log2, "proposal ring: 2^n entries of 2 KiB");
 static unsigned int log_depth_log2 = 10;      /* 1024 messages, up to 2.1 MiB */
 module_param(log_depth_log2, uint, 0444);
-MODULE_PARM_DESC(log_depth_log2, "the user-space log: 2^n message slots of up to 2176 B (at most 10)");
+MODULE_PARM_DESC(log_depth_log2, "the user-space log: 2^n message slots of up to 2176 B (at most 10), or 11: 2048 "
+		 "slots of up to 2048 B (an operation of up to 1856 B) in 4 MiB, the most one allocation gives");
 static unsigned int cpl_depth_log2 = 12;      /* 4096 descriptors, 256 KiB */
 module_param(cpl_depth_log2, uint, 0444);
 MODULE_PARM_DESC(cpl_depth_log2, "the log's completion descriptors: 2^n of 64 B");
@@ -250,7 +251,7 @@ static int wvr_probe(struct auxiliary_device *adev, const struct auxiliary_devic
 		dev_err(dev, "required BAR regions not present\n");
 		return -EIO;
 	}
-	if (prop_depth_log2 > 8 || log_depth_log2 > 10 || cpl_depth_log2 > 14) {
+	if (prop_depth_log2 > 8 || log_depth_log2 > 11 || cpl_depth_log2 > 14) {
 		dev_err(dev, "ring depths out of range\n");
 		return -EINVAL;
 	}
@@ -291,7 +292,13 @@ static int wvr_probe(struct auxiliary_device *adev, const struct auxiliary_devic
 
 	ret = wvr_ring_alloc(w, &w->prop, (size_t)WVR_PROP_SLOT_BYTES << prop_depth_log2);
 	if (!ret)
-		ret = wvr_ring_alloc(w, &w->log, (size_t)WVR_LOG_SLOT_MAX << log_depth_log2);
+		/* depth 11 (2026-10-14): 2048 slots of at most 2048 B = 4 MiB, the largest order alloc_pages
+		 * gives; wvr-bench configure refuses an operation whose slot is larger. A deeper log keeps a
+		 * consumer that fell behind by a few hundred messages out of the lines the NIC is writing:
+		 * with 1024 slots one hiccup put it a whole ring behind, the NIC then wrote right behind its
+		 * reads, and it never caught up (the 55-70 % slow mode of 2026-10-14) */
+		ret = wvr_ring_alloc(w, &w->log, log_depth_log2 == 11 ? (size_t)2048 << 11
+								       : (size_t)WVR_LOG_SLOT_MAX << log_depth_log2);
 	if (!ret)
 		ret = wvr_ring_alloc(w, &w->cpl, (size_t)WVR_CPL_BYTES << cpl_depth_log2);
 	if (ret) {

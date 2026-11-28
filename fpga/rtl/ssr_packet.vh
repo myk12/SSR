@@ -14,13 +14,10 @@
 //                 identified by this alone; there is no magic or version field.
 //   ---------------- consensus header ----------------
 //       14     1  node_id      sender's replica id
-//       15     1  sound_set    CONTROL FRAME ONLY, zero on a fragment: the
-//                              sender's sound set in force when it sent the
-//                              frame (after its evaluation of the round before
-//                              the one the ack is about). A receiver trusts the
-//                              frame only if this equals its own sound set, and
-//                              compares the ack only over that set's members
-//                              (docs/count_ack.md section 11).
+//       15     1  reserved     zero. Carried the sender's sound set on a
+//                              control frame from rev 0x500 until rev111; the
+//                              set is now in the ack itself (docs/count_ack.md
+//                              section 13), and nothing reads this byte.
 //       16     4  run_id       fences configurations; a mismatch is dropped (the
 //                              low 32 bits of the control plane's run id: equality
 //                              only, docs/run_timebase.md)
@@ -34,10 +31,16 @@
 //       36     8  ack[0..7]    CONTROL FRAME ONLY, zero on a fragment. One byte
 //                              per node, about round round_id - D (D =
 //                              CFG_PIPE_DEPTH, 1 without a pipeline):
-//                                ack[k], k != sender: how many of k's fragments
-//                                  the sender holds, as a contiguous prefix
-//                                ack[sender]: how many fragments it sent
-//                              See docs/count_ack.md.
+//                                ack[k] = 0 ("bottom") for every k outside the
+//                                  sender's sound set in force (after its
+//                                  evaluation of the round before), whatever
+//                                  it holds of k;
+//                                ack[k] = 1 + count for a member, never 0:
+//                                  k != sender: how many of k's fragments the
+//                                  sender holds, as a contiguous prefix;
+//                                  k == sender: how many fragments it sent.
+//                              So the set travels in the vector (docs/count_ack.md
+//                              section 13). See docs/count_ack.md.
 //   ---------------- reserved ----------------
 //       44    20  zero. Padding that pushes the payload to a beat boundary.
 //   ---------------- payload ----------------
@@ -90,7 +93,7 @@ localparam integer SSR_OFF_DST_MAC   = 0;
 localparam integer SSR_OFF_SRC_MAC   = 6;
 localparam integer SSR_OFF_ETHERTYPE = 12;
 localparam integer SSR_OFF_NODE_ID   = 14;
-localparam integer SSR_OFF_SOUND_SET = 15;   // control frame: the sender's sound set
+localparam integer SSR_OFF_SOUND_SET = 15;   // reserved, zero (the sender's sound set until rev111)
 localparam integer SSR_OFF_RUN_ID    = 16;
 localparam integer SSR_OFF_ROUND_ID  = 20;
 localparam integer SSR_OFF_LENGTH     = 28;   // THIS frame's payload bytes, <= SSR_FRAG_BYTES

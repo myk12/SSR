@@ -5,7 +5,7 @@
 /*
  * ssr_rx_engine - turns SSR frames on the wire into two things: a "this peer is
  * trusted for this round" pulse for the core, and a tagged payload stream for
- * ssr_payload_stage.
+ * ssr_fragment_stage.
  *
  * Why it is shaped this way, and what it replaced: docs/rx_datapath.md.
  * What the round looks like around it: docs/round_structure.md.
@@ -16,7 +16,7 @@
  *              │  │                       so the parser is free immediately)
  *              │  │
  *              │  ├── kind == PAYLOAD ─► payload tag, then
- *              │  │                      [ S_PAYLOAD ]──beats──► ssr_payload_stage
+ *              │  │                      [ S_PAYLOAD ]──beats──► ssr_fragment_stage
  *              │  │                                 │
  *              │  └── rejected ──► one counter per reason
  *              ▼                             ▼
@@ -39,9 +39,10 @@
  *
  *   ONLY A CONTROL FRAME REACHES THE CORE, AND ONLY AS ONE BIT. A control
  *   frame that clears every rung says "node k is trusted for this round": its
- *   run and round are ours, it is still in our sound set, it carries the same
- *   sound set as ours, and over that set its ack vector is IDENTICAL to ours
- *   (i_rx_self_ack, from ssr_presence_tracker). That last rung is the witness
+ *   run and round are ours, it is still in our sound set, and its ack vector
+ *   is IDENTICAL to the one we sent (i_rx_self_ack: ssr_presence_tracker's
+ *   counts + 1 for our sound set's members, 0 outside it, ssr_dataplane's
+ *   sent_ack). That last rung is the witness
  *   test - two nodes whose vectors agree hold exactly the same fragments of
  *   every member - so the core only has to count the pulses against a quorum.
  *   A node whose control frame is lost, or disagrees, is simply not a witness
@@ -80,7 +81,7 @@
  *
  *   o_pl_sof is a ONE-CYCLE pulse landing on the SAME cycle as the frame's
  *   first payload beat, with o_pl_hdr_data and the rest of the tag beside it.
- *   ssr_payload_stage must latch the tag and accept a beat in the same cycle.
+ *   ssr_fragment_stage must latch the tag and accept a beat in the same cycle.
  *   There is no header-only payload frame: a node with nothing to propose
  *   sends no payload frame at all, so sof always has a beat under it.
  *
@@ -88,19 +89,19 @@
  *   Nothing else terminates a payload. THEY NEVER COINCIDE WITH A BEAT: both
  *   are raised on the beat that ends the frame and land the cycle after, by
  *   which time this engine is back in S_HDR (or S_DROP) and o_pl_valid is
- *   structurally low. ssr_payload_stage relies on that - it writes the staged
+ *   structurally low. ssr_fragment_stage relies on that - it writes the staged
  *   header on commit, into the one cycle it knows the bus is quiet.
  *
  *   Payload beats are forwarded BEFORE the frame is known to end where its
- *   length promised, so a drop abandons bytes ssr_payload_stage has already
- *   written. ssr_payload_stage rewinds its own write pointer on o_pl_drop.
+ *   length promised, so a drop abandons bytes ssr_fragment_stage has already
+ *   written. ssr_fragment_stage rewinds its own write pointer on o_pl_drop.
  *
  *   Every rejection path still eats the frame to its tlast. Stopping mid-frame
  *   resynchronises the parser on a payload beat and corrupts every frame after.
  *
  *   Each beat is tagged with node_id, round_id and frag_idx taken from the
  *   FRAME, so placement is addressing and never arrival order. That is what
- *   lets ssr_payload_dma_writer compute a host address at the first beat: the
+ *   lets ssr_fragment_dma_writer compute a host address at the first beat: the
  *   fragment's page is (round, node, frag_idx), three slices and a shift.
  *
  *   o_pl_len is authoritative for how many bytes are meaningful. tkeep is not
@@ -115,11 +116,6 @@ module ssr_rx_engine #(
     // transmit side, the stage and the host page layout are all sized from
     // that one constant: header + payload = one page.
     parameter integer P_MAX_PAYLOAD_BYTES = 960,
-    // The deepest pipeline the build supports (docs/pipeline.md). At 1 the
-    // payload round test is the control frame's equality and the subtractor
-    // below is not built.
-    parameter integer P_PIPE_MAX_DEPTH = 1,
-
     parameter [15:0]  P_ETHERTYPE     = 16'h88B5,
 
     parameter integer AXIS_DATA_WIDTH = 512,
@@ -157,7 +153,7 @@ module ssr_rx_engine #(
     // held it. To ssr_probe.
     output reg                              o_probe_valid,
     output reg  [7:0]                       o_probe_node,
-    output reg  [47:0]                      o_probe_tod,
+    output reg  [31:0]                      o_probe_ns,
     output reg  [31:0]                      o_probe_pipe,
 
     // ---- from the port ---------------------------------------------------
@@ -197,8 +193,10 @@ module ssr_rx_engine #(
     output reg                              o_rx_valid,
     output reg  [7:0]                       o_rx_node_id,
 
-    // ---- payload -> ssr_payload_stage ----------------------------------------
+    // ---- payload -> ssr_fragment_stage ----------------------------------------
     // o_pl_sof marks the start of a fragment's payload and carries everything
+    // (the tag and o_pl_hdr_data are HELD until the next payload header: they
+    // load only there, and ssr_fragment_stage reads them at the commit)
     // needed to place it: which node, which round, which fragment, how many
     // bytes.
     //
@@ -210,7 +208,7 @@ module ssr_rx_engine #(
     output reg  [15:0]                      o_pl_len,        // THIS fragment's payload bytes
     output reg  [15:0]                      o_pl_frag_idx,   // which page of the node's region
     // The header beat itself, exactly as it was on the wire, valid with
-    // o_pl_sof. ssr_payload_stage stages it as beat 0 of the slot so every
+    // o_pl_sof. ssr_fragment_stage stages it as beat 0 of the slot so every
     // fragment carries it to the top of its own host page unchanged - the host's
     // self-describing record is the frame header, not something composed here.
     output reg  [AXIS_DATA_WIDTH-1:0]       o_pl_hdr_data,
@@ -232,7 +230,7 @@ module ssr_rx_engine #(
     output wire [31:0]                      o_frame_count,        // beats parsed as headers
     output wire [31:0]                      o_accept_count,       // passed the whole filter
     output wire [31:0]                      o_ctrl_count,         // of which control frames
-    output wire [31:0]                      o_foreign_count,      // not an SSR ethertype
+    output wire                             o_foreign_seen,       // a frame not of SSR's ethertype (FAULT bit 0)
     output wire [31:0]                      o_malformed_count,    // geometry disagrees with the header
     output wire [31:0]                      o_window_drop_count,  // payload while the protocol is not running
     output wire [31:0]                      o_ctrl_late_count,    // control frame past its deadline
@@ -264,7 +262,7 @@ initial begin
         $finish;
     end
     if (P_MAX_PAYLOAD_BYTES != SSR_FRAG_BYTES) begin
-        $error("ssr_rx_engine: P_MAX_PAYLOAD_BYTES (%0d) must equal SSR_FRAG_BYTES (%0d) - header + payload is one page, and the transmit side, ssr_payload_stage and the host layout are all sized from it (instance %m)",
+        $error("ssr_rx_engine: P_MAX_PAYLOAD_BYTES (%0d) must equal SSR_FRAG_BYTES (%0d) - header + payload is one page, and the transmit side, ssr_fragment_stage and the host layout are all sized from it (instance %m)",
                P_MAX_PAYLOAD_BYTES, SSR_FRAG_BYTES);
         $finish;
     end
@@ -322,7 +320,6 @@ wire [15:0] hdr_length     = rd16(s_axis_tdata, SSR_OFF_LENGTH);
 wire [7:0]  hdr_kind       = s_axis_tdata[SSR_OFF_KIND*8 +: 8];
 wire [15:0] hdr_frag_idx   = rd16(s_axis_tdata, SSR_OFF_FRAG_IDX);
 wire [63:0] hdr_ack        = s_axis_tdata[SSR_OFF_ACK*8 +: 64];   // node k at [8k +: 8]
-wire [7:0]  hdr_sound_set  = s_axis_tdata[SSR_OFF_SOUND_SET*8 +: 8];
 
 wire hdr_is_ssr   = (hdr_ethertype == P_ETHERTYPE);
 wire hdr_is_ctrl  = (hdr_kind == SSR_KIND_CTRL);
@@ -334,7 +331,7 @@ wire hdr_bad_user = s_axis_tuser[0];        // the MAC flagged the frame
 
 // ceil(length / BEAT_BYTES). The mirror of ssr_tx_engine's offered_beats.
 //
-// There is deliberately no keep mask here. ssr_payload_stage places bytes by the
+// There is deliberately no keep mask here. ssr_fragment_stage places bytes by the
 // length in the tag, so a per-beat mask had no consumer - computing one cost a
 // 65-bit variable shifter and 64 flops to carry the result nowhere.
 wire [15:0] hdr_beats = (hdr_length + BEAT_BYTES[15:0] - 16'd1) / BEAT_BYTES[15:0];
@@ -375,40 +372,27 @@ wire hdr_run_ok   = (hdr_run_id   == i_rx_run_id);
 // stay open until the boundary into R+D - or until x - settle into R+D with the
 // control frame at offset x (i_rx_ack_open) - and the cutoff makes every
 // fragment arrive before that. Older is late, newer is early: both dropped and
-// counted. The build without a pipeline takes the round in progress only (ssrd
-// keeps its control frame at the round's start).
-wire        hdr_round_eq = (hdr_round_id == i_rx_round_id);
+// counted. (Until rev111 a build without the pipeline took the round in
+// progress only.)
 wire [63:0] hdr_round_age = i_rx_round_id - hdr_round_id;
-wire        hdr_round_ok = (P_PIPE_MAX_DEPTH <= 1 || hdr_is_ctrl) ? hdr_round_eq
+wire        hdr_round_eq  = (hdr_round_age == 64'd0);   // the same compare, without a second 64-bit one
+wire        hdr_round_ok = hdr_is_ctrl ? hdr_round_eq
                          : ((hdr_round_age < {62'd0, i_cfg_pipe_depth})
                             || (i_rx_ack_open && (hdr_round_age == {62'd0, i_cfg_pipe_depth})));
 
-// The witness test, for control frames only: the sender believes the same
-// sound set as we do, and over that set's members it holds exactly the
-// fragments we hold and sent exactly as many as we got (docs/count_ack.md
-// section 11).
+// The witness test, for control frames only: the sender's ack vector is
+// IDENTICAL to the one we sent, all eight bytes (docs/count_ack.md section 13).
+// Both vectors are as sent (ssr_dataplane's sent_ack): 0 for a node outside the
+// sender's sound set, count + 1 for a member - never 0. So equal vectors mean
+// the same sound set AND the same counts of its members, and the set needs no
+// byte of its own: a sender that still believes a node we dropped is no
+// witness, whatever it holds of it.
 //
-// The bytes of a node outside the sound set are not compared: such a node
-// was dropped, and the counts of its fragments that arrived before the
-// evaluation dropped it may differ between the survivors (the sound rung
-// closes only at the evaluation). Every committer leaves them out of what it
-// commits as well (ssr_verdict_dma_writer), so they can never disagree.
-//
-// Masking alone would not be safe: two nodes whose sound sets differ would
-// each compare over its own set and could commit different counts for the
-// node in one and not the other. Requiring the sets themselves to be equal
-// is what makes the mask one and the same at every committer of a round -
-// two committers share a witness, and that witness sent one sound set
-// (verify/README.md has the argument and the exhaustive check of it).
-wire [63:0] ack_mask;
-genvar am;
-generate
-    for (am = 0; am < 8; am = am + 1) begin : g_ack_mask
-        assign ack_mask[am*8 +: 8] = {8{i_rx_sound_set[am]}};
-    end
-endgenerate
-wire hdr_ack_ok   = (hdr_sound_set == i_rx_sound_set)
-                 && (((hdr_ack ^ i_rx_self_ack) & ack_mask) == 64'd0);
+// Until rev111 the comparison was masked by our sound set and the sender's
+// sound set had to equal ours (byte 15, count_ack.md section 11): the same
+// verdict in every case (equal sets, equal counts), now from one comparison.
+// The paper's rule is the plain comparison, so that is what is built.
+wire hdr_ack_ok   = (hdr_ack == i_rx_self_ack);
 
 // The one asymmetry between the two kinds. Reached only once hdr_geom_ok has
 // confirmed the kind is one of the two, so the select is never on a wild value.
@@ -427,7 +411,7 @@ reg [15:0] beat_index_reg    = 16'd0;
 reg [31:0] frame_count_reg     = 32'd0;
 reg [31:0] accept_count_reg    = 32'd0;
 reg [31:0] ctrl_count_reg      = 32'd0;
-reg [31:0] foreign_count_reg   = 32'd0;
+reg        foreign_seen_reg    = 1'b0;
 reg [31:0] malformed_count_reg = 32'd0;
 reg [31:0] window_drop_reg     = 32'd0;
 reg [31:0] ctrl_late_reg       = 32'd0;
@@ -456,7 +440,7 @@ assign o_pl_last  = (state_reg == S_PAYLOAD) && is_last_pl;
 assign o_frame_count       = frame_count_reg;
 assign o_accept_count      = accept_count_reg;
 assign o_ctrl_count        = ctrl_count_reg;
-assign o_foreign_count     = foreign_count_reg;
+assign o_foreign_seen      = foreign_seen_reg;
 assign o_malformed_count   = malformed_count_reg;
 assign o_window_drop_count = window_drop_reg;
 assign o_ctrl_late_count   = ctrl_late_reg;
@@ -490,9 +474,11 @@ always @(posedge clk) begin
             frame_count_reg <= frame_count_reg + 32'd1;
 
             if (!hdr_is_ssr) begin
-                // Not ours. ssr_rx_demux takes only 0x88B5, so a non-zero
-                // counter here means the demux is not doing what it claims.
-                foreign_count_reg <= foreign_count_reg + 32'd1;
+                // Not ours. ssr_rx_demux takes only 0x88B5, so this means the
+                // demux is not doing what it claims. A flag, not a counter: its
+                // only reader is FAULT bit 0 (until rev110p a 32-bit count whose
+                // reader was "!= 0").
+                foreign_seen_reg <= 1'b1;
                 if (!s_axis_tlast) state_reg <= S_DROP;
             end else if (!hdr_geom_ok) begin
                 malformed_count_reg <= malformed_count_reg + 32'd1;
@@ -530,9 +516,10 @@ always @(posedge clk) begin
                 round_drop_reg <= round_drop_reg + 32'd1;
                 if (!s_axis_tlast) state_reg <= S_DROP;
             end else if (hdr_is_ctrl && !hdr_ack_ok) begin
-                // A live, current peer that believes a different sound set,
-                // holds different fragments of a member from us, or says it
-                // sent a different number than we got. Not a bad frame: a
+                // A live, current peer whose vector differs from ours: it
+                // holds different fragments from us (of a node either of us
+                // still believes), or says it sent a different number than we
+                // got. Not a bad frame: a
                 // protocol event, and the sender is simply not a witness this
                 // round. The frame is one beat (hdr_end_ok).
                 ack_disagree_reg <= ack_disagree_reg + 32'd1;
@@ -549,7 +536,7 @@ always @(posedge clk) begin
                     // To the probe: when, and the receive pipeline it crossed.
                     o_probe_valid <= 1'b1;
                     o_probe_node  <= hdr_node_id;
-                    o_probe_tod   <= i_ptp_tod;
+                    o_probe_ns    <= i_ptp_tod[31:0];
                     o_probe_pipe  <= i_rel_ns - rx_mac_ns;
 
                     // A control frame is one beat. tlast was on it (hdr_end_ok),
@@ -618,7 +605,7 @@ always @(posedge clk) begin
         o_rx_node_id        <= 8'd0;
         o_probe_valid       <= 1'b0;
         o_probe_node        <= 8'd0;
-        o_probe_tod         <= 48'd0;
+        o_probe_ns          <= 32'd0;
         o_probe_pipe        <= 32'd0;
         o_pl_sof            <= 1'b0;
         o_pl_node_id        <= 8'd0;
@@ -633,7 +620,7 @@ always @(posedge clk) begin
         frame_count_reg     <= 32'd0;
         accept_count_reg    <= 32'd0;
         ctrl_count_reg      <= 32'd0;
-        foreign_count_reg   <= 32'd0;
+        foreign_seen_reg    <= 1'b0;
         malformed_count_reg <= 32'd0;
         window_drop_reg     <= 32'd0;
         ctrl_late_reg       <= 32'd0;

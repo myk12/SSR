@@ -83,6 +83,7 @@ int ssr_read_identity(struct mqnic_app_ssr *ssr)
 	inf->region_shift_max = SSR_LIMITS2_REGION_SHIFT_MAX(lim2);
 	inf->pay_depth_log2_max = SSR_LIMITS2_PAY_DEPTH_MAX(lim2);
 	inf->pipe_depth_max = SSR_LIMITS2_PIPE_MAX(lim2);
+	inf->node_count_max = SSR_LIMITS2_NODE_MAX(lim2);
 	inf->pipe_depth = ssr_readl(ssr, SSR_REG_CFG_PIPE_DEPTH);
 	inf->round_offset = (u64)ssr_readl(ssr, SSR_REG_CFG_ROUND_OFFSET_HI) << 32 |
 			    ssr_readl(ssr, SSR_REG_CFG_ROUND_OFFSET_LO);

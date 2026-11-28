@@ -343,8 +343,7 @@ Ptp ptp_query(const std::string &uds)
  *                pre_end), pre_end = x - (prop - ctrl_prop) (no fragment of ours
  *                meets the round's control frames at a receiver's egress) and at
  *                least a frame before x (none still on our wire then). With x at
- *                the settle every formula is the one before. The build without a
- *                pipeline takes only the round in progress, so there x stays there.
+ *                the settle every formula is the one before.
  *
  * and the checks that used to be $error()s at elaboration. */
 ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, uint32_t node_count)
@@ -427,10 +426,16 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     const long long post = std::max(1LL, frags - n_pre);
     const long long last_start = c.tx_start_ns + 2 * 1000 / clk +
         (long long)ceil((c.pay_gap + 1 + (post - 1) * (double)c.pace_period) * 1000.0 / clk * (1.0 + SSC)) + TOD_WANDER_NS;
-    if (node_count < 2 || node_count > 8) fail("node count must be 2..8 (the ack vector is 8 bytes)");
+    if (node_count < 2 || node_count > info.node_count_max)
+        fail("node count must be 2.." + std::to_string(info.node_count_max) + " (the bitstream's LIMITS2[31:24]; the ack vector has 8 bytes)");
     if (node_id >= node_count) fail("node id past the node count");
     if (c.quorum < 1 || c.quorum > node_count) fail("quorum must be 1..N");
     if (1000000000LL % round) fail("round_ns must divide 1e9, or every second ends with a short round");
+    /* the registers' widths (ssr_csr CFG WIDTHS, RB 0xA00): every instant in the
+     * round [14:0], the rounds a second [18:0], the two cycle counts [7:0]; the
+     * instants are all below round_ns (checked below) */
+    if (round < 1908 || round > 32767) fail("round_ns must be 1908..32767 (CFG_ROUND_NS [14:0], CFG_ROUNDS_PER_SEC [18:0])");
+    if (c.pace_period > 255 || c.pay_gap > 255) fail("the pace period and the skew gap must be below 256 cycles (CFG_PACE_PERIOD, CFG_PAY_GAP [7:0])");
     if (c.ctrl_deadline_ns <= c.tx_start_ns + ctrl_prop) fail("no control frame could ever be in time: raise round_ns or cut prop_ns");
     if (ctrl_prop <= 2 * guard) fail("ctrl_prop_ns must exceed twice guard_ns: the fabric delay is what keeps a fast peer's control frame from arriving before our boundary");
     if (prop <= 2 * guard) fail("prop_ns must exceed twice guard_ns: the fabric delay is what keeps a fast peer's control frame from arriving before our boundary");
@@ -439,12 +444,8 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
     if (c.pay_cutoff_ns <= c.tx_start_ns) fail("the payload cutoff is before the control frame: round_ns is too short");
     if (x < settle || x >= round)
         fail("ctrl_offset_ns must be in [the settle (" + std::to_string(settle) + "), round_ns)");
-    if (x > settle && info.pipe_depth_max == 1)
-        fail("ctrl_offset_ns past the settle needs a pipelined bitstream (fpga make PIPE=1): this one takes "
-             "only the round in progress, so a fragment landing in the next round before x is dropped");
     if (depth < 1 || depth > (long long)info.pipe_depth_max)
-        fail("pipe_depth must be 1.." + std::to_string(info.pipe_depth_max) +
-             (info.pipe_depth_max == 1 ? " (this bitstream was built without the pipeline: fpga make PIPE=1)" : ""));
+        fail("pipe_depth must be 1.." + std::to_string(info.pipe_depth_max));
     if (frags < 1 || frags > (long long)info.region_pages)
         fail("frags_per_round must be 1.." + std::to_string(info.region_pages) + " (the largest region's pages)");
 
@@ -485,10 +486,12 @@ ssr_config derive_round(const Cfg &cfg, const ssr_info &info, uint32_t node_id, 
                 fail("prop_ring_log2 must be 1.." + std::to_string(info.prop_depth_log2_max));
         }
     }
-    /* a round's fragments are still arriving through D rounds, and x - settle into one more */
-    const long long rounds_open = depth + (x > settle ? 1 : 0);
-    if ((node_count - 1) * frags * rounds_open > (long long)info.stage_slots)
-        fail("(N-1) x frags_per_round x the rounds still arriving exceeds the " + std::to_string(info.stage_slots) + " staging slots");
+    /* No check of the receive stage against the round: under speculative delivery a frame holds its slot only
+     * until its DMA write completes, so the stage is sized by the port rate times the DMA turnaround plus the PCIe
+     * stalls it should ride out, whatever the round length, depth, N or frags. The rule that stood here,
+     * (N-1) x frags x rounds still arriving <= stage slots, sized it as if the NIC held whole rounds (2026-11-23,
+     * ~/ssr-results/e19_stage: ~25 slots at line rate, ~87 under a 7.9-us PCIe write stall, 256 built). A full
+     * stage drops the frame and counts it (STAGE_FULL): that node halts like after a lost frame, never unsafely. */
     if (frags > n_pre && last_start > c.pay_cutoff_ns)
         fail("a round's paced payload does not fit: the last of " + std::to_string(post) + " fragments after the control frame (" +
              std::to_string(n_pre) + " before it) would start at " +

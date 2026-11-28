@@ -24,24 +24,31 @@
  *   Corundum rx  = RX_LADDER_TOD_k - RX_MAC_TOD_k          read here
  * The two MAC timestamps come in the PHC's RELATIVE base, not ToD; here,
  * where the ToD and the relative clock are both in hand on the same cycle,
- * a MAC timestamp is turned into ToD as tod_now - (rel_now - stamp). The
- * ns field borrows from the seconds. A ToD is {sec[15:0], ns[31:0]}: 18
- * hours without ambiguity (the payload stamps since rev104 are 4 bytes, ns
- * only: ssr_packet.vh).
+ * a MAC timestamp is turned into ToD as tod_now - (rel_now - stamp).
+ *
+ * Every value is the ToD's ns field alone (0..1e9-1), like the payload stamps
+ * since rev104 (ssr_packet.vh): the host only ever takes differences of a few
+ * microseconds, modulo the round, and the round divides a second, so the
+ * seconds add nothing (ssrctl's mod_round). Until rev110p {sec[15:0], ns},
+ * with the seconds in each register's HI word (16 x 16 FF and a borrow).
  *
  * Off every path: written on the side when a frame is accepted or a
  * completion returns, read only by ssr_csr (0x540).
  */
 
-module ssr_probe (
+module ssr_probe #(
+    // the most nodes this build serves (ssr_dataplane P_NODE_MAX): nothing is
+    // kept for a peer past it, the registers read 0
+    parameter integer P_NODE_MAX = 8
+) (
     input  wire         clk,
     input  wire         rst,
 
-    input  wire [47:0]  i_tod,               // {sec[15:0], ns[31:0]}
+    input  wire [31:0]  i_tod_ns,            // the ToD's ns
     input  wire [31:0]  i_rel_ns,            // the relative clock's ns
 
     // ssr_tx_engine: our last control frame's departure
-    input  wire [47:0]  i_tx_ctrl_tod,
+    input  wire [31:0]  i_tx_ctrl_ns,
     // ssr_tx_mux: an SSR transmit completion (any SSR frame), with the MAC timestamp's ns
     input  wire         i_cpl_pulse,
     input  wire [31:0]  i_cpl_ns,
@@ -50,50 +57,49 @@ module ssr_probe (
     // i_rx_tod, i_rx_pipe ns after the MAC timestamped it
     input  wire         i_rx_valid,
     input  wire [7:0]   i_rx_node,
-    input  wire [47:0]  i_rx_tod,
+    input  wire [31:0]  i_rx_ns,
     input  wire [31:0]  i_rx_pipe,
 
-    output wire [47:0]  o_tx_ctrl_tod,
-    output reg  [47:0]  o_tx_mac_tod = 48'd0,
-    output wire [8*48-1:0] o_rx_mac_tod,      // peer k at [48k +: 48]
-    output wire [8*48-1:0] o_rx_ladder_tod
+    output wire [31:0]  o_tx_ctrl_ns,
+    output reg  [31:0]  o_tx_mac_ns = 32'd0,
+    output wire [8*32-1:0] o_rx_mac_ns,       // peer k at [32k +: 32]
+    output wire [8*32-1:0] o_rx_ladder_ns
 );
 
-// tod minus a few microseconds, the ns field borrowing from the seconds
-function [47:0] tod_minus(input [47:0] tod, input [31:0] ns);
-    reg [32:0] d;
+// a ToD's ns minus a few microseconds, wrapping at the second
+function [31:0] ns_minus(input [31:0] ns, input [31:0] d);
+    reg [32:0] r;
 begin
-    d = {1'b0, tod[31:0]} - {1'b0, ns};
-    tod_minus = d[32] ? {tod[47:32] - 16'd1, d[31:0] + 32'd1_000_000_000}
-                      : {tod[47:32], d[31:0]};
+    r = {1'b0, ns} - {1'b0, d};
+    ns_minus = r[32] ? r[31:0] + 32'd1_000_000_000 : r[31:0];
 end
 endfunction
 
-reg [47:0] rx_mac    [0:7];
-reg [47:0] rx_ladder [0:7];
+reg [31:0] rx_mac    [0:7];
+reg [31:0] rx_ladder [0:7];
 
 integer i;
 initial begin
     for (i = 0; i < 8; i = i + 1) begin
-        rx_mac[i]    = 48'd0;
-        rx_ladder[i] = 48'd0;
+        rx_mac[i]    = 32'd0;
+        rx_ladder[i] = 32'd0;
     end
 end
 
-assign o_tx_ctrl_tod = i_tx_ctrl_tod;
+assign o_tx_ctrl_ns = i_tx_ctrl_ns;
 
 always @(posedge clk) begin
     if (i_cpl_pulse)
-        o_tx_mac_tod <= tod_minus(i_tod, i_rel_ns - i_cpl_ns);
-    if (i_rx_valid) begin
-        rx_ladder[i_rx_node[2:0]] <= i_rx_tod;
-        rx_mac[i_rx_node[2:0]]    <= tod_minus(i_rx_tod, i_rx_pipe);
+        o_tx_mac_ns <= ns_minus(i_tod_ns, i_rel_ns - i_cpl_ns);
+    if (i_rx_valid && i_rx_node < P_NODE_MAX) begin
+        rx_ladder[i_rx_node[2:0]] <= i_rx_ns;
+        rx_mac[i_rx_node[2:0]]    <= ns_minus(i_rx_ns, i_rx_pipe);
     end
     if (rst) begin
-        o_tx_mac_tod <= 48'd0;
+        o_tx_mac_ns <= 32'd0;
         for (i = 0; i < 8; i = i + 1) begin
-            rx_mac[i]    <= 48'd0;
-            rx_ladder[i] <= 48'd0;
+            rx_mac[i]    <= 32'd0;
+            rx_ladder[i] <= 32'd0;
         end
     end
 end
@@ -101,8 +107,8 @@ end
 genvar g;
 generate
     for (g = 0; g < 8; g = g + 1) begin : g_out
-        assign o_rx_mac_tod[48*g +: 48]    = rx_mac[g];
-        assign o_rx_ladder_tod[48*g +: 48] = rx_ladder[g];
+        assign o_rx_mac_ns[32*g +: 32]    = (g < P_NODE_MAX) ? rx_mac[g]    : 32'd0;
+        assign o_rx_ladder_ns[32*g +: 32] = (g < P_NODE_MAX) ? rx_ladder[g] : 32'd0;
     end
 endgenerate
 

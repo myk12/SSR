@@ -8,7 +8,7 @@
 #define WVR_REGS_H
 
 #define WVR_RB_TYPE             0x57565201u     /* the app ID */
-#define WVR_RB_VERSION          0x00000300u     /* rev 3: as the paper */
+#define WVR_RB_VERSION          0x00000400u     /* rev 4: followers forward their hosts' requests */
 
 #define WVR_REG_TYPE            0x000
 #define WVR_REG_VERSION         0x004
@@ -25,7 +25,7 @@
 #define   WVR_ST_PROP_PENDING     (1u << 3)
 #define   WVR_ST_IDLE             (1u << 4)
 #define   WVR_ST_FAULT(s)         (((s) >> 8) & 0xff)  /* 1 term, 2 retransmission beyond the buffer */
-#define WVR_REG_NODE            0x018           /* id | count << 8 | quorum << 24 */
+#define WVR_REG_NODE            0x018           /* id | count << 8 | leader id << 16 | quorum << 24 */
 #define WVR_REG_OP_BYTES        0x01C
 #define WVR_REG_TERM            0x020
 #define WVR_REG_LAST_TERM       0x024
@@ -48,6 +48,7 @@
 #define WVR_REG_SRC_MAC_LO      0x084
 #define WVR_REG_STAGE_SLOTS     0x088
 #define WVR_REG_RETX_SLOTS      0x08C
+#define WVR_REG_RETX_BEATS      0x098           /* RO: the retransmission buffer in beats (a build option; 0 = rev 4 = 4096) */
 #define WVR_REG_BATCH           0x090
 #define WVR_REG_BATCH_TIMEOUT   0x094
 #define WVR_REG_PEER_MAC(k)     (0x0A0 + 8 * (k))   /* lo; hi at +4 */
@@ -57,8 +58,8 @@
 #define WVR_CNT_NAMES { "requests", "commits", "rejects_in", "retx_in", "msg_drops", "retx_started", \
 			"frames_sent", "tx_appends", "tx_replies", "reply_drops", "rx_appended", "rx_ignored", \
 			"retx_sent", "reject_sent", "rx_no_room", "rx_bad", "replies_in", "log_transfers", \
-			"log_errors", "prop_reads", "prop_read_errors", "log_staged" }
-#define WVR_CNT_COUNT           22
+			"log_errors", "prop_reads", "prop_read_errors", "log_staged", "nreq_in", "nreq_drop" }
+#define WVR_CNT_COUNT           24
 
 /* sizes */
 #define WVR_PROP_SLOT_BYTES     2048            /* a proposal entry: 64 ignored + the operation */
@@ -66,7 +67,7 @@
 #define WVR_MAX_OP              1984
 #define WVR_LOG_SLOT_MAX        (34 * 64)       /* the largest log message slot */
 #define WVR_STAGE_BEATS         2048
-#define WVR_RETX_BEATS          4096
+#define WVR_RETX_BEATS          4096            /* the paper's 256 KiB; a bigger build says so in WVR_REG_RETX_BEATS */
 #define WVR_CPL_BYTES           64
 
 /* a run's sizes, from its operation length */
@@ -80,6 +81,7 @@ static inline unsigned wvr_msg_beats(unsigned op) { unsigned f = wvr_frame_beats
 #define WVR_T_RETX              4
 #define WVR_T_COMMIT            5
 #define WVR_T_HALT              6
+#define WVR_T_REQUEST           7               /* follower -> leader, never in a log */
 #define WVR_OFF_TYPE            43
 #define WVR_OFF_SRC             44
 #define WVR_OFF_TERM            48

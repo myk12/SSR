@@ -13,13 +13,14 @@
  * 32-bit registers; 64-bit values low then high. CONFIG registers take writes
  * only while CONTROL.enable is 0. Mirrored in kernel/wvr_regs.h.
  *
- *   0x000 RB type = APP_ID 0x57565201          0x004 RB version 0x00000300
+ *   0x000 RB type = APP_ID 0x57565201          0x004 RB version 0x00000400 (rev 4: requests forwarded)
  *   0x008 RB next = 0                          0x00C scratch
  *   0x010 CONTROL  bit0 enable (ACC_ENABLE), bit1 isLeader (taken while disabled),
  *                  bit8 flush the proposal ring (pulse, disabled), bit9 clear a proposal read error (pulse)
  *   0x014 STATUS   bit0 running, bit1 halted, bit2 proposal error, bit3 proposal flush pending,
  *                  bit4 idle (no log message unwritten), [15:8] fault (1 term, 2 retransmission beyond the buffer)
- *   0x018 NODE     [7:0] id, [15:8] node count, [31:24] quorum (floor(N/2)+1)       CONFIG
+ *   0x018 NODE     [7:0] id, [15:8] node count, [23:16] the leader's id (where a follower
+ *                  sends its requests), [31:24] quorum (floor(N/2)+1)                CONFIG
  *   0x01C OP_BYTES every operation of the run, 1..1984                             CONFIG
  *   0x020 TERM     currentTerm                                                     CONFIG
  *   0x024 LAST_TERM          lastLogTerm: value to start with / live              CONFIG / RO
@@ -32,7 +33,9 @@
  *   0x06C CPL_BASE lo/hi, 0x074 CPL_DEPTH (log2), 0x078 CPL_CONSUMER (doorbell), 0x07C CPL_PRODUCER (RO)
  *   0x080 SRC_MAC hi16, 0x084 SRC_MAC lo32                                         CONFIG
  *   0x088 STAGE_SLOTS  floor(2048 / message beats)                                 CONFIG
- *   0x08C RETX_SLOTS   floor(4096 / APPEND beats)                                  CONFIG
+ *   0x08C RETX_SLOTS   floor(RETX_BEATS / APPEND beats)                                  CONFIG
+ *   0x098 RETX_BEATS   the retransmission buffer in 64-B beats (RO; a build option, 4096 = the
+ *                      paper's 256 KiB; rev 4 bitstreams read 0 here, and have 4096)
  *   0x090 BATCH        MCDMA batch size (1: none)                                  CONFIG
  *   0x094 BATCH_TIMEOUT  cycles                                                    CONFIG
  *   0x0A0 + 8k PEER_MAC[k] lo32, +4 hi16 (k = 0..7)                                CONFIG
@@ -46,7 +49,9 @@ module wvr_csr #
     parameter REG_ADDR_WIDTH = 24,
     parameter REG_DATA_WIDTH = 32,
     parameter REG_STRB_WIDTH = REG_DATA_WIDTH/8,
-    parameter integer NCNT = 24
+    parameter integer NCNT = 24,
+    parameter integer RETX_BEATS = 4096,
+    parameter integer RETX_SLOT_W = 11
 )
 (
     input  wire                         clk,
@@ -71,6 +76,7 @@ module wvr_csr #
     output reg  [7:0]                   o_node_id = 8'd0,
     output reg  [7:0]                   o_node_count = 8'd3,
     output reg  [7:0]                   o_quorum = 8'd2,
+    output reg  [7:0]                   o_leader_id = 8'd0,
     output reg  [15:0]                  o_op_bytes = 16'd64,
     output reg  [31:0]                  o_term = 32'd1,
     output reg  [31:0]                  o_load_last_term = 32'd0,
@@ -87,7 +93,7 @@ module wvr_csr #
     output reg  [31:0]                  o_cpl_consumer = 32'd0,
     output reg  [47:0]                  o_src_mac = 48'd0,
     output reg  [10:0]                  o_stage_slots = 11'd512,
-    output reg  [10:0]                  o_retx_slots = 11'd1365,
+    output reg  [RETX_SLOT_W-1:0]       o_retx_slots = RETX_BEATS / 3,
     output reg  [15:0]                  o_batch = 16'd1,
     output reg  [31:0]                  o_batch_timeout = 32'd0,
     output reg  [8*48-1:0]              o_peer_mac = {8*48{1'b0}},
@@ -146,6 +152,7 @@ always @(posedge clk) begin
                         12'h018: begin
                             o_node_id    <= reg_wr_data[7:0];
                             o_node_count <= reg_wr_data[15:8];
+                            o_leader_id  <= reg_wr_data[23:16];
                             o_quorum     <= reg_wr_data[31:24];
                         end
                         12'h01C: o_op_bytes        <= reg_wr_data[15:0];
@@ -167,7 +174,7 @@ always @(posedge clk) begin
                         12'h080: o_src_mac[47:32]   <= reg_wr_data[15:0];
                         12'h084: o_src_mac[31:0]    <= reg_wr_data;
                         12'h088: o_stage_slots      <= reg_wr_data[10:0];
-                        12'h08C: o_retx_slots       <= reg_wr_data[10:0];
+                        12'h08C: o_retx_slots       <= reg_wr_data[RETX_SLOT_W-1:0];
                         12'h090: o_batch            <= reg_wr_data[15:0];
                         12'h094: o_batch_timeout    <= reg_wr_data;
                         default:
@@ -185,12 +192,12 @@ always @(posedge clk) begin
         reg_rd_ack <= 1'b1;
         case (ra)
             12'h000: reg_rd_data <= APP_ID;
-            12'h004: reg_rd_data <= 32'h00000300;
+            12'h004: reg_rd_data <= 32'h00000400;
             12'h008: reg_rd_data <= 32'd0;
             12'h00C: reg_rd_data <= scratch;
             12'h010: reg_rd_data <= {30'd0, o_is_leader, o_enable};
             12'h014: reg_rd_data <= {16'd0, i_fault, 3'd0, i_idle, i_prop_pending, i_prop_error, i_halted, i_running};
-            12'h018: reg_rd_data <= {o_quorum, 8'd0, o_node_count, o_node_id};
+            12'h018: reg_rd_data <= {o_quorum, o_leader_id, o_node_count, o_node_id};
             12'h01C: reg_rd_data <= {16'd0, o_op_bytes};
             12'h020: reg_rd_data <= o_term;
             12'h024: reg_rd_data <= o_enable ? i_last_term : o_load_last_term;
@@ -217,7 +224,8 @@ always @(posedge clk) begin
             12'h080: reg_rd_data <= {16'd0, o_src_mac[47:32]};
             12'h084: reg_rd_data <= o_src_mac[31:0];
             12'h088: reg_rd_data <= {21'd0, o_stage_slots};
-            12'h08C: reg_rd_data <= {21'd0, o_retx_slots};
+            12'h08C: reg_rd_data <= {{(32-RETX_SLOT_W){1'b0}}, o_retx_slots};
+            12'h098: reg_rd_data <= RETX_BEATS;
             12'h090: reg_rd_data <= {16'd0, o_batch};
             12'h094: reg_rd_data <= o_batch_timeout;
             default: begin

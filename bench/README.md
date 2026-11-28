@@ -4,72 +4,80 @@ Everything that measures the prototype lives here, apart from the system itself
 (`../fpga`, `../kernel`, `../control`):
 
 ```
-ssr_bench.c  scar_bench.c  wvr_bench.c   the benchmark programs (SSR, scarHW, Waverunner)
+ssr_bench.c    ssr-bench: SSR's benchmark (open loop, zero-copy or a kernel path); its header comment is the manual
+scar_bench.c   scar-bench: scarHW's and scarHW-P's benchmark
+wvr_bench.c    wvr-bench: Waverunner's dataplane alone (E1)
+wvr_raft.c     wvr-raft: Waverunner with its control plane (elections, membership, catch-up)
+xburst.c       xburst: the incast cross traffic (a ConnectX raw-packet QP, PHC-scheduled bursts)
+noise.c        ssr-noise: controlled CPU / memory interference on one host
+cfg/           the cluster configurations of the experiments (ssr.cfg = the three-node default)
 scripts/       runs, sweeps and figures
-baselines/     the compared systems: code and documents only (scarHW, waverunner, swssr, mu, nopaxos)
-bin/           every executable: ssr-bench, scar-bench, wvr-bench, sw-ssr, selfint      (not in git)
+baselines/     the compared systems: code and documents only (scarHW, waverunner, swssr, mu, nopaxos, erpc)
+bin/           every executable                                                     (not in git)
 build/         every other product, one directory a system: object files, Vivado builds and
-               their bitstreams (build/<x>/fpga/<build>/rev/), kernel modules per release
-               (build/<x>/kernel/<release>/), cocotb's sim_build, Mu's and NOPaxos's upstream
-               trees with our patch (fetch.sh) and Mu's user-local toolchain   (not in git)
+               their bitstreams, kernel modules per release, cocotb's sim_build, the upstream
+               trees of Mu / NOPaxos / eRPC with our patch (fetch.sh)                 (not in git)
 ```
 
-`make` here builds the three benchmark programs into `bin/`; each needs only its device
-library (`../control/ssr_dev.c`, `baselines/X/X_dev.c`) and the driver's headers, no gRPC.
-`make -C baselines/swssr` builds SW-SSR's two programs into the same `bin/`.
+`make` here builds every program above into `bin/` (each needs only its device library,
+`../control/ssr_dev.c` or `baselines/X/X_dev.c`, and the driver's headers, no gRPC);
+`make -C baselines/swssr` builds SW-SSR into the same `bin/`. Bringing the hosts and the
+switch up is the testbed's job (`../testbed/ssrtb`, `../testbed/README.md`; ncs-fabric for
+the switch).
 
-- `ssr_bench.c` — the benchmark: proposes one 1984-byte request (a batch: one 2 KiB fragment less its header) at a
-  time, open loop on a Poisson or periodic schedule, on one of three host paths
-  (`--mode zc | copy | copyfast | copybusy`); consumes verdict records; reports commit latency
-  (own request in, record out) and, from the probe header every request carries (an
-  id, t0, t1 and t6 from the application, ten stamps from the NICs when `ssr.cfg` says
-  `probe = 1`), the peers' requests segment by segment. `--out FILE` is one CSV line
-  per request seen. One `SUMMARY key=value ...` line per run. Its header comment is
-  the manual.
-- The results are NOT here: they live in `$SSR_RESULTS` (default `~/ssr-results`,
-  outside the repository; `results/` below means that directory): one directory per
-  experiment with its figures and tables, and inside it one directory per run,
-  `<YYYYmmdd_HHMMSS>_<tag>`, with the `ssr.cfg` and a `meta.txt` (command, nodes,
-  round, mode, tree, bench binary, what else the hosts were running). The baselines'
-  sweep scripts (Mu and NOPaxos included) write into the same directory.
+The results are NOT here: they live in `$SSR_RESULTS` (default `~/ssr-results`, outside
+the repository; `results` is a link to it): one directory per experiment with its figures
+and tables, and inside it one directory per run, `<YYYYmmdd_HHMMSS>_<tag>`, with the
+cluster's cfg and a `meta.txt` (command, nodes, round, mode, tree, binaries). The
+experiment names must match `^e[0-9]+_` (`run_dir.sh`). `results/archive/` holds
+superseded runs, each with the reason (`archive/README.md`); the experiments of the
+paper's appendix figures that were taken before 2026-10-20 are in
+`archive/20261020_before_final/<experiment>` (pass it with `--exp`).
+
+Every experiment runs on the zero-copy path except the host-path comparison. Every
+timestamp is the NIC's PHC: ssrd runs ptp4l on the control port, and the bench maps
+CLOCK_MONOTONIC_RAW onto its card's PHC itself.
 
 ## Scripts (`scripts/`)
 
-Every experiment runs on the zero-copy path except E4, the comparison of the host
-paths. Bringing the hosts and the switch up is the testbed's job
-(`../testbed/ssrtb`: status, flash, the driver, ssrd and a run, `../testbed/README.md`;
-ncs-fabric for the switch).
+**Running**
 
-| script | what | experiments |
+| script | what |
+|---|---|
+| `sweep.sh EXP/TAG [SECONDS] [LOAD% ...]` | every node at once, a list of loads (% of the configuration's capacity; `SSR_CAP` sets it in requests/s), Poisson, one SUMMARY per node and point -> `sweep.tsv`, `<host>_<load>.{log,hist}`; `SSR_MODE` picks the host path |
+| `collect.sh EXP/TAG SECONDS INTERVAL_NS` | one load point on every node with the per-request CSV (every stamp) |
+| `run_dir.sh` | sourced by the two above: the run directory, the cfg, `meta.txt` |
+| `faults.py` + `fault_helper.py` | the failure experiments (crash, watchdog, leave, two crashes, PHC step), the fault injected at a PHC instant |
+| `xtraffic_run.sh` / `xtraffic_base.sh` | SSR / a baseline under the incast cross traffic (`xt_trace.py` draws the trace once; `phc_offset.py` maps the senders' PTP domain onto the cards') |
+| `selfint_ssr.sh` | SSR's latency breakdown under the hosts' own bulk traffic (Section 2) |
+| `ptp_precision.sh` + `ptp_sample.py` | every node's PTP offset from the grandmaster at 128 Hz |
+| `noise_run.sh` | one system under a ladder of controlled host interference (`ssr-noise`) |
+| `stall_inject.py` | freeze a replica's host software for D ms every P ms |
+| `isolate_cores.sh` | keep the bench cores to the bench at run time (apply / restore / show) |
+| `raw_phc_pairs.py` | (MONOTONIC_RAW, PHC) pairs for Mu's runs, whose series use the raw clock |
+| `ssr_counters.py` | the SSR core's event counters, read-only |
+| `derive.py` | `ssrd`'s derive_round offline: a round's instants and how many fragments it carries |
+| `sloc.py` | lines of code without comments and blank lines: with no argument, the three counts the paper's Section 6 quotes (dataplane, driver, daemon) |
+
+**Figures and tables** (`runs.py`: run directories, cfg values, load points from `sweep.tsv`;
+`figstyle.py`: the one look of every figure, sizes in its `SIZES` table)
+
+| script | -> | data (results/) |
 |---|---|---|
-| `sweep.sh NAME [SECONDS] [LOAD% ...]` | every node at once, a list of loads (% of frags x rounds/s), Poisson, one SUMMARY per node and point -> `sweep.tsv` | E1, E2, E4 (`SSR_MODE=copy` / `copyfast`) |
-| `collect.sh NAME SECONDS INTERVAL_NS` | one load point on every node with the per-request CSV (all 13 stamps) | E2, E3, E4 |
-| `run_dir.sh` | sourced by the two above: the run directory, `ssr.cfg`, `meta.txt` | |
-| `runs.py` | for the plot scripts: run directories, the cfg values, load points from `sweep.tsv` (which nodes count, the worst node's tail), the port-saturation bound, path names | |
-| `figstyle.py` | the one look of every figure; **the sizes are the `SIZES` table at its top** | |
-| `e1_plot.py` | SSR (and the baselines, `--system NAME=EXP`) over the load ladder: mean, p99.9 (worst node), max (worst node) against throughput -> `e1_mean`, `e1_tail`, `e1_max`, `e1_table.tsv` | E1 |
-| `e2_plot.py` | the round lengths: mean latency against throughput with the port-saturation bound -> `e2_sweep`; mean / p99.9 / max against the round length at one load -> `e2_latency`; `e2_table.tsv` | E2 |
-| `e3_breakdown.py` | the four parts of a commit and the finer segments -> `e3_series`, `e3_ccdf`, `e3_phase`, `breakdown.tsv` | E3 |
-| `e4_plot.py` | the four host paths -> `e4_sweep` (latency against throughput), `e4_cdf` (CDF of each path's host time) + tables | E4 |
-| `s1_selfint_plot.py RUN [--part P] [--loads L,...]` | S1's host microbenchmark (`bench/baselines/swssr/selfint.sh`), both directions pooled, lost probes infinitely late: the latency CCDF, a curve a load (`*` = not sustained), lost probes in a "lost" column right of the axis -> `s1_<tag>_<part>_ccdf`, `s1_<tag>_table.tsv` | S1 |
-| `s1_metrics.py RUN [--bounds 10,50,100,500] [--merge-us 1000]` | S1 beyond latency: bound violations per second against the load, a line a bound -> `s1_<tag>_violations` + `s1_<tag>_violations.tsv` (with the mean time between them); `s1_<tag>_metrics.tsv` (where the lateness went, loop gaps, PHC read window, clock error, dropped clock samples, PTP) | S1 |
-
-Every experiment has ONE directory under `results/`, holding its figures and tables;
-each run is a directory inside it, `<YYYYmmdd_HHMMSS>_<tag>` (sweep.sh / collect.sh
-take `EXPERIMENT/TAG`; the plot scripts take the newest run of each tag):
-
-| results/ | runs (tag: how it is made) | plotted by -> into results/EXP/ |
-|---|---|---|
-| `e1_comparison` | `ssr`: `sweep.sh e1_comparison/ssr 20 10 20 30 40 50 60 70 80 90 99 110` at 8000/16; a baseline adds its own tag | `e1_plot.py` -> `e1` (mean, p99.9, max side by side), `e1_table.tsv` |
-| `e2_round_length` | `r<T>_sweep`: the E1 ladder with ssr.cfg at T = 4000/4, 8000/16, 16000/39, 32000/86 | `e2_plot.py` -> `e2_sweep` (mean latency against throughput), `e2_latency` (mean / p99.9 / max against T at one load), `e2_table.tsv` |
-| `e3_breakdown` | `zc`: `collect.sh e3_breakdown/zc 60 250000` at 8000/16 | `e3_breakdown.py` -> `e3_series`, `e3_ccdf`, `e3_phase`, `breakdown.tsv` |
-| `e4_host_path` | `zc_sweep`, `copy_sweep`, `lazy_sweep`, `busy_sweep` (`SSR_MODE=copy` / `copyfast` / `copybusy` sweep.sh); `zc_cdf`, `copy_cdf`, `lazy_cdf`, `busy_cdf` (collect.sh, 60 s at 250000 ns) | `e4_plot.py` -> `e4_sweep`, `e4_cdf` + tables |
-| `s1_selfint` | `dram`: `bench/baselines/swssr/selfint.sh dram 1200 10 30 50 70 90` (payload copies through 256-MiB buffers, 20 min a point); `cache`: the same with `EXTRA="--app-mib 2"` (cache-resident buffers) | `s1_selfint_plot.py` -> `s1_<tag>_e2e_ccdf`, `s1_<tag>_table.tsv`; `s1_metrics.py` -> `s1_<tag>_violations`, `s1_<tag>_violations.tsv`, `s1_<tag>_metrics.tsv` |
-
-A run shared by two experiments (E4's zero-copy runs are E1's and E3's) is a
-hard-linked copy with an `origin.txt`. `results/archive/` holds superseded, aborted and diagnostic
-runs, each with the reason (`archive/README.md`).
-
-Every timestamp is the NIC's PHC: ssrd runs ptp4l on the control port (not the
-SSR port), and the bench maps CLOCK_MONOTONIC_RAW onto its card's PHC itself (a
-fit refreshed every 2 ms), so it never depends on the host's CLOCK_REALTIME.
+| `e1_plot.py`, `tail_figs.py` | Figures 9 and 10: mean latency against throughput (`e1_cmp_col_full`, `e1_cmp_lin`), throughput under a tail target (`e1_slo_bar`); the command is `e1_comparison/figs_e1_cmp.sh` | `e1_comparison` |
+| `e1_table.py` | the appendix table at equal throughput (`paper/tables/e1_eqtp.tex`) | `e1_comparison`, `e16_longrun` |
+| `e2_plot.py` | the configuration ladder (`e1_sweep`, `paper/tables/e1_latency.tex`) | `e1_configs` |
+| `e3_breakdown.py` | a commit in parts (`e2_series`, `e2_ccdf`, `e2_phase`) | `e2_breakdown` |
+| `e4_plot.py` | the host paths (`e3_sweep`, `e3_cdf`) | `e3_host_path` |
+| `scal_plot.py` | SSR's scalability (`e4_scal`, `paper/tables/e4_scal_latency.tex`) | `e4_scalability` |
+| `scal_cmp_plot.py`, `scal_ratio_plot.py` | every system's peak against N; SSR over Waverunner (`e1_scal_ratio`) | `e6_scal_cmp` |
+| `s1_selfint_plot.py`, `s1_metrics.py` | Section 2: self-interference (`m_selfint`), bound violations | `s1_selfint` |
+| `motiv_breakdown.py`, `motiv_hop.py` | Section 2: the latency breakdown (`m_breakdown_ccdf`), switch latency against hops (`m_hop`) | `e15_selfint`, `motivation` |
+| `s0_ptp_plot.py` | Section 2: PTP offsets (`m_ptp_spread`) | `s0_ptp` |
+| `ptp_incast.py`, `ptp_servo.py` | PTP under incast (`e14_ptp_incast`); ptp4l's servo, Sync by Sync | `e14_ptp_incast` |
+| `e14_1h.py` (+ `e14_common.py`), `e14_mu.py`, `e14_1h_plot.py`, `e14_1h_tput.py`, `e14_1h_zoom.py`, `e14_ablation_plot.py` | the 1-h incast: every burst against each system's timeline, time lost per burst, latency, throughput, single bursts, the rejoin-backoff ablation | `e14_incast_1h` |
+| `fo_cmp_plot.py`, `wvr_failover_fig.py`, `wvr_failover_table.py` | failure recovery: SSR against Mu; Waverunner's leader failure | `e5_failures` |
+| `mu_breakdown_plot.py` | Mu's commit latency in parts | `mu_breakdown` |
+| `e13_tput_plot.py` | five replicas, 2 h a point under natural noise: throughput against time | `e13_long5` |
+| `e89_plot.py` | bursty arrivals and a stalled replica, SSR against Waverunner | `e8_burst`, `e9_slow_node` |
+| `s1_bound_plot.py` | how much load SW-SSR keeps at each round length | `s1_swssr` |

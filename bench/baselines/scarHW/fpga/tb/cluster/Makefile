@@ -18,7 +18,7 @@ CORUNDUM := $(abspath ../../../../../../fpga/corundum/fpga)
 VERILOG_SOURCES = $(abspath $(TOPLEVEL).v) \
 	$(RTL)/scar_dataplane.v $(RTL)/scar_csr.v $(RTL)/scar_engine.v $(RTL)/scar_tx.v $(RTL)/scar_s2mm.v $(RTL)/scar_pipe.v \
 	$(RTL)/scar_proposal_dma_reader.v $(RTL)/scar_req_buffer.v $(RTL)/scar_rx_demux.v \
-	$(SSR_RTL)/ssr_tx_mux.v \
+	$(RTL)/ssr_tx_mux.v \
 	$(CORUNDUM)/lib/pcie/rtl/dma_psdpram.v \
 	$(CORUNDUM)/lib/axis/rtl/axis_fifo.v
 COMPILE_ARGS += -I$(RTL)

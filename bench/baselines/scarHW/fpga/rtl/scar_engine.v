@@ -46,6 +46,30 @@
  *
  * The timer measures the round in PHC nanoseconds (the NIC's clock): Alg. 2's
  * timer abstraction, restarted at every round change (no global round clock).
+ * A round the timer closes starts where it expired (t0 += dur), and the next
+ * instance after a decision by timeout starts at that expiry, not when the
+ * record copy and the propose are done (2026-11-05): the paper's round timer is
+ * a module of its own (Fig. 2a), whose restart nothing in the engine delays. A
+ * round opened by a message starts when the message is looked at.
+ *
+ * JOIN (ours, 2026-11-05; the paper, 4.3: a process that self-quits "is not
+ * (immediately) excluded from future instances, allowing it asynchronously to
+ * ask for missing values (i.e., state transfer) and start reproposing once it
+ * has caught up", and says no more). The others never exclude anybody: suspect
+ * starts empty in every instance, so a process that comes back is expected
+ * again from the next instance on. What it must do is start that instance
+ * together with them. Enabled with CONTROL.join, the engine does not call
+ * sync-start: it waits for a POPUC header (c_j, r_j) from a peer, takes it as
+ * the peer's round r_j having begun one hop (~ADJ_NS) before it arrived, and
+ * starts instance c_j + 1 when the others will: L - r_j rounds after the end of
+ * that one, L the rounds of an instance with exactly one process missing (it
+ * is us: 2 when t = 1, Alg. 2 line 14; 3 when t >= 2, the lock rule then needs
+ * a third round, Fig. 4c). A round-1 header of c_j + 1 arriving first means
+ * the estimate was late: the engine starts by it at once (the catch-up path).
+ * Anything else is dropped meanwhile. The decisions it missed are the host's to
+ * fetch (state transfer, scar-bench). One unit (G = 1): the pipelined
+ * aggregator interleaves its units' records by count and has no rule for a
+ * unit that skipped instances.
  *
  * sync-start (Alg. 3): the leader is process 0. The first request on a
  * process that has not started calls sync-start (Alg. 4, line 7): process 0
@@ -76,6 +100,7 @@ module scar_engine #
     input  wire                     rst,
     input  wire                     i_clear,         // the enable edge: every state to its start
     input  wire                     i_enable,
+    input  wire                     i_join,          // CONTROL.join: rejoin a running cluster (S_JOIN)
 
     input  wire [7:0]               i_node,
     input  wire [7:0]               i_count,         // N = 2t + 1, <= 8
@@ -180,17 +205,25 @@ end
 
 // ---------------------------------------------------------------- state
 localparam [3:0] S_IDLE = 4'd0, S_RUN = 4'd1, S_BODY = 4'd2, S_DRAIN = 4'd3,
-                 S_DEC = 4'd4, S_PROP = 4'd5, S_PROP_COPY = 4'd6, S_HALT = 4'd7, S_STOP = 4'd8;
+                 S_DEC = 4'd4, S_PROP = 4'd5, S_PROP_COPY = 4'd6, S_HALT = 4'd7, S_STOP = 4'd8,
+                 S_JOIN = 4'd9;
 reg [3:0]  state = S_IDLE;
 
 reg        started = 1'b0, halted = 1'b0, req_sent = 1'b0, boot_wait = 1'b0;
 reg [47:0] boot_t0 = 48'd0;
 reg [7:0]  reason = 8'd0;
 reg [63:0] c = 64'd0;
+// c + 1, kept in a register: the receive side compares headers with it and the result drives
+// s_rx_tready, so the 64-bit increment must not sit on that path (rev 3's first build: -0.427 ns,
+// c_reg -> c + 1 -> compare -> take_hdr_c -> the unit's receive FIFO)
+reg [63:0] c1 = 64'd1;
 reg [7:0]  r = 8'd0;
 reg [7:0]  values = 8'd0, hb = 8'd0, locked = 8'd0, suspect = 8'd0, live = 8'd0;
 reg [47:0] t0 = 48'd0;
 reg [31:0] dur = 32'd0;
+reg [47:0] t_next = 48'd0;         // where the next instance's first round starts (S_PROP)
+reg        joining = 1'b0;
+reg [47:0] join_at = 48'd0;
 reg        by_msg = 1'b0;          // the instance being proposed was started by a message
 reg [7:0]  dec_round = 8'd0;
 reg [47:0] prop_ts = 48'd0, dec_ts = 48'd0;
@@ -223,7 +256,7 @@ wire [7:0]  h_bit   = 8'd1 << h_src[2:0];
 
 wire h_popuc  = h_ok && h_type == SCAR_T_POPUC;
 wire h_same   = h_inst == c;
-wire h_next   = h_inst == c + 64'd1;
+wire h_next   = h_inst == c1;
 wire h_merge  = h_popuc && h_same && h_round == r && !(suspect & h_bit);
 wire h_catch  = h_popuc && ((h_same && h_round == r + 8'd1) || (h_next && h_round == 8'd1));
 wire h_behind = h_popuc && !h_catch && (h_inst > c);
@@ -240,6 +273,23 @@ wire       dec       = (self_lk && pop8(locked) > t) || (r > {4'd0, t});
 wire [47:0] elapsed  = i_rel - t0;
 wire        timeout  = elapsed >= {16'd0, dur};
 wire [31:0] dur_msg  = (i_adj_ns < i_round_ns) ? i_round_ns - i_adj_ns : 32'd0;
+wire [47:0] t_exp    = t0 + {16'd0, dur};       // the expiry of the round in progress
+
+// JOIN: the start of instance h_inst + 1, from a header of round h_round of h_inst
+wire [7:0]  join_len   = (t <= 4'd1) ? 8'd2 : 8'd3;
+wire [7:0]  join_left  = (h_round < join_len) ? join_len - h_round : 8'd0;
+// dur_msg + k round_ns for the k = join_left in 0..3, from registers: both are CSR settings, constant
+// while enabled, and the multiply on the header's path did not fit a cycle (rev 3's second build:
+// -0.119 ns, header round -> join_left -> DSP multiply -> add -> join_at)
+reg  [33:0] join_off [0:3];
+always @(posedge clk) begin
+    join_off[0] <= {2'd0, dur_msg};
+    join_off[1] <= {2'd0, dur_msg} + {2'd0, i_round_ns};
+    join_off[2] <= {2'd0, dur_msg} + {1'd0, i_round_ns, 1'b0};
+    join_off[3] <= {2'd0, dur_msg} + {1'd0, i_round_ns, 1'b0} + {2'd0, i_round_ns};
+end
+wire [47:0] join_start = i_rel + {14'd0, join_off[join_left[1:0]]};
+wire        h_join_go  = h_popuc && h_inst == c1 && h_round == 8'd1;
 
 // ---------------------------------------------------------------- receive
 reg [7:0]  rx_rem = 8'd0;          // values still to come in this frame
@@ -249,6 +299,7 @@ reg [7:0]  rx_j = 8'd0, rx_v = 8'd0, rx_h = 8'd0, rx_l = 8'd0;
 wire rx_take_hdr;                  // the head beat is accepted this cycle
 wire in_body = (state == S_BODY) || (state == S_DRAIN);
 assign s_rx_tready = in_body || rx_take_hdr || (state == S_STOP);
+// (S_JOIN takes every header but h_join_go's, which stays for S_RUN's merge)
 
 // decision copy / own-value copy
 reg [7:0]  cp_k = 8'd0;            // slot being read
@@ -269,8 +320,10 @@ always @* begin
     take_hdr_c = 1'b0;
     if (s_rx_tvalid) begin
         case (state)
-            S_IDLE: take_hdr_c = !(h_popuc && h_inst == 64'd1 && h_round == 8'd1)
+            S_IDLE: take_hdr_c = i_join ? 1'b1
+                              : !(h_popuc && h_inst == 64'd1 && h_round == 8'd1)
                               && !(h_ok && h_type == SCAR_T_START_REQ && leader && i_tx_busy);
+            S_JOIN: take_hdr_c = !h_join_go;
             S_RUN:  take_hdr_c = h_merge || (!h_catch && !h_behind
                               && !(h_ok && h_type == SCAR_T_START_REQ && leader && i_tx_busy));
             default: take_hdr_c = 1'b0;
@@ -290,10 +343,25 @@ always @(posedge clk) begin
 
     case (state)
     // ------------------------------------------------ not started (sync-start)
-    S_IDLE: if (i_enable) begin
+    S_IDLE: if (i_enable && i_join) begin
+        // a restarted process: learn the cluster's instance and phase from the first POPUC header
+        if (s_rx_tvalid) begin
+            if (h_popuc) begin
+                c       <= h_inst;
+                c1      <= h_inst + 64'd1;
+                join_at <= join_start;
+                joining <= 1'b1;
+                state   <= s_rx_tlast ? S_JOIN : S_DRAIN;
+            end else begin
+                o_cnt_discarded <= o_cnt_discarded + 32'd1;
+                if (!s_rx_tlast) state <= S_DRAIN;
+            end
+        end
+    end else if (i_enable) begin
         if (s_rx_tvalid) begin
             if (h_ok && h_type == SCAR_T_START) begin
                 by_msg <= 1'b0;                    // taken (one beat); a START starts us
+                t_next <= i_rel;
                 state  <= S_PROP;
             end else if (h_ok && h_type == SCAR_T_START_REQ && leader) begin
                 if (!i_tx_busy) begin
@@ -305,6 +373,7 @@ always @(posedge clk) begin
                 end
             end else if (h_popuc && h_inst == 64'd1 && h_round == 8'd1) begin
                 by_msg <= 1'b1;                    // not taken: merged once we are in (1, 1)
+                t_next <= i_rel;
                 state  <= S_PROP;
             end else begin
                 o_cnt_discarded <= o_cnt_discarded + 32'd1;
@@ -313,6 +382,7 @@ always @(posedge clk) begin
         end else if (boot_wait) begin
             if (i_rel - boot_t0 >= {16'd0, i_boot_ns}) begin
                 by_msg <= 1'b0;
+                t_next <= boot_t0 + {16'd0, i_boot_ns};
                 state  <= S_PROP;
             end
         end else if ((i_req_avail || i_boot) && !req_sent && !i_tx_busy) begin
@@ -370,6 +440,7 @@ always @(posedge clk) begin
                         dec_round <= r;
                         dec_ts    <= i_tod;
                         by_msg    <= 1'b1;
+                        t_next    <= i_rel;
                         state     <= S_DEC;
                     end else begin
                         r       <= r + 8'd1;
@@ -405,13 +476,14 @@ always @(posedge clk) begin
                 dec_round <= r;
                 dec_ts    <= i_tod;
                 by_msg    <= 1'b0;
+                t_next    <= t_exp;
                 state     <= S_DEC;
             end else begin
                 r       <= r + 8'd1;
                 suspect <= susp_n;
                 locked  <= locked_n;
                 live    <= self | locked_n;
-                t0      <= i_rel;
+                t0      <= t_exp;
                 dur     <= i_round_ns;
                 o_tx_start <= 1'b1; o_tx_kind <= SCAR_T_POPUC; o_tx_inst <= c; o_tx_round <= r + 8'd1;
                 o_tx_values <= values; o_tx_hb <= hb; o_tx_locked <= locked_n;
@@ -449,7 +521,31 @@ always @(posedge clk) begin
         end
     end
 
-    S_DRAIN: if (s_rx_tvalid && s_rx_tlast) state <= started ? S_RUN : S_IDLE;
+    S_DRAIN: if (s_rx_tvalid && s_rx_tlast) state <= started ? S_RUN : joining ? S_JOIN : S_IDLE;
+
+    // ------------------------------------------------ JOIN: wait for the instance the others start next
+    S_JOIN: begin
+        if (s_rx_tvalid) begin
+            if (h_join_go) begin                   // they started it before our estimate: start by it
+                by_msg <= 1'b1;
+                t_next <= i_rel;
+                state  <= S_PROP;
+            end else begin
+                // a later instance or round than we thought: estimate again from this header
+                if (h_popuc && (h_inst > c1 || (h_inst == c1 && h_round != 8'd1))) begin
+                    c       <= h_inst;
+                    c1      <= h_inst + 64'd1;
+                    join_at <= join_start;
+                end
+                o_cnt_discarded <= o_cnt_discarded + 32'd1;
+                if (!s_rx_tlast) state <= S_DRAIN;
+            end
+        end else if ($signed(i_rel - join_at) >= 0) begin
+            by_msg <= 1'b0;
+            t_next <= join_at;
+            state  <= S_PROP;
+        end
+    end
 
     // ------------------------------------------------ decide: the record, then the next instance
     S_DEC: begin
@@ -520,13 +616,15 @@ always @(posedge clk) begin
     S_PROP: if (!i_tx_busy) begin              // (a START job may still be leaving)
         started <= 1'b1;
         boot_wait <= 1'b0;
-        c       <= c + 64'd1;
+        joining <= 1'b0;
+        c       <= c1;
+        c1      <= c1 + 64'd1;
         r       <= 8'd1;
         locked  <= 8'd0;
         suspect <= 8'd0;
         live    <= self;
         values  <= self;
-        t0      <= i_rel;
+        t0      <= t_next;
         dur     <= by_msg ? dur_msg : i_round_ns;
         prop_ts <= i_tod;
         if (i_req_avail) begin
@@ -538,7 +636,7 @@ always @(posedge clk) begin
         end else begin
             hb    <= self;
             o_cnt_heartbeats <= o_cnt_heartbeats + 32'd1;
-            o_tx_start <= 1'b1; o_tx_kind <= SCAR_T_POPUC; o_tx_inst <= c + 64'd1; o_tx_round <= 8'd1;
+            o_tx_start <= 1'b1; o_tx_kind <= SCAR_T_POPUC; o_tx_inst <= c1; o_tx_round <= 8'd1;
             o_tx_values <= self; o_tx_hb <= self; o_tx_locked <= 8'd0; o_tx_dest <= members & ~self;
             state <= S_RUN;
         end
@@ -590,8 +688,8 @@ always @(posedge clk) begin
 
     if (i_clear || rst) begin
         state <= S_IDLE;
-        started <= 1'b0; halted <= 1'b0; req_sent <= 1'b0; boot_wait <= 1'b0; reason <= 8'd0;
-        c <= 64'd0; r <= 8'd0; values <= 8'd0; hb <= 8'd0; locked <= 8'd0; suspect <= 8'd0; live <= 8'd0;
+        started <= 1'b0; halted <= 1'b0; req_sent <= 1'b0; boot_wait <= 1'b0; reason <= 8'd0; joining <= 1'b0;
+        c <= 64'd0; c1 <= 64'd1; r <= 8'd0; values <= 8'd0; hb <= 8'd0; locked <= 8'd0; suspect <= 8'd0; live <= 8'd0;
         hdr_written <= 1'b0; cp_issue <= 1'b0; cp_q1 <= 1'b0; cp_q <= 1'b0; cp_done <= 1'b0;
         o_tx_start <= 1'b0; o_rec_wvalid <= 1'b0; o_rec_wcommit <= 1'b0; st_we <= 1'b0;
     end

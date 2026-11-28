@@ -9,9 +9,11 @@
  * 32-bit registers; 64-bit values low then high. CONFIG registers take writes
  * only while CONTROL.enable is 0. Mirrored in kernel/scar_regs.h.
  *
- *   0x000 RB type = APP_ID 0x53434801          0x004 RB version 0x00000200
+ *   0x000 RB type = APP_ID 0x53434801          0x004 RB version 0x00000300 (rev 3)
  *   0x008 RB next = 0                          0x00C scratch
  *   0x010 CONTROL  bit0 enable (a rising edge clears every engine state),
+ *                  bit1 join (with enable: a restarted process joins the running cluster instead of
+ *                  calling sync-start, scar_engine S_JOIN; ours, 2026-11-05),
  *                  bit8 flush the proposal ring (pulse, disabled), bit9 clear a proposal read error (pulse)
  *   0x014 STATUS   bit0 started, bit1 running, bit2 halted, bit3 proposal error, bit4 proposal flush
  *                  pending, bit5 idle (every record written), [15:8] halt reason (scar_packet.vh)
@@ -61,6 +63,7 @@ module scar_csr #
     output reg                          reg_rd_ack = 1'b0,
 
     output reg                          o_enable = 1'b0,
+    output reg                          o_join = 1'b0,
     output reg                          o_prop_flush = 1'b0,
     output reg                          o_prop_clear = 1'b0,
     output reg  [7:0]                   o_node_id = 8'd0,
@@ -122,6 +125,7 @@ always @(posedge clk) begin
                 12'h00C: scratch <= reg_wr_data;
                 12'h010: begin
                     o_enable     <= reg_wr_data[0];
+                    o_join       <= reg_wr_data[1];
                     o_prop_flush <= reg_wr_data[8] && !reg_wr_data[0] && !o_enable;
                     o_prop_clear <= reg_wr_data[9];
                 end
@@ -167,10 +171,10 @@ always @(posedge clk) begin
         reg_rd_ack <= 1'b1;
         case (ra)
             12'h000: reg_rd_data <= APP_ID;
-            12'h004: reg_rd_data <= 32'h00000200;
+            12'h004: reg_rd_data <= 32'h00000300;
             12'h008: reg_rd_data <= 32'd0;
             12'h00C: reg_rd_data <= scratch;
-            12'h010: reg_rd_data <= {31'd0, o_enable};
+            12'h010: reg_rd_data <= {30'd0, o_join, o_enable};
             12'h014: reg_rd_data <= {16'd0, i_reason, 2'd0, i_idle, i_prop_pending, i_prop_error, i_halted, i_running, i_started};
             12'h018: reg_rd_data <= {16'd0, o_node_count, o_node_id};
             12'h01C: reg_rd_data <= {16'd0, o_value_bytes};
@@ -216,6 +220,7 @@ always @(posedge clk) begin
         reg_wr_ack      <= 1'b0;
         reg_rd_ack      <= 1'b0;
         o_enable        <= 1'b0;
+        o_join          <= 1'b0;
         scratch         <= 32'd0;
         o_prop_producer <= 32'd0;
         o_rec_consumer  <= 32'd0;

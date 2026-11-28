@@ -25,7 +25,7 @@ import ssr_packet
 # ----------------------------------------------------------
 
 SSR_RB_TYPE     = 0x53535201
-SSR_RB_VERSION  = 0x00000900
+SSR_RB_VERSION  = 0x00000A00   # docs/simplify.md batch 3; the sound set in the ack, docs/count_ack.md 13
 
 # identity and build geometry
 REG_TYPE        = 0x000
@@ -39,7 +39,7 @@ REG_PAGE_BYTES  = 0x01C
 REG_FAULT       = 0x020   # sticky: an internal contract broke (ssr_csr.v, FAULT BITS)
 REG_BUILD       = 0x024   # settle_ns | eval_settle_cycles<<8 | clk_mhz<<16 | line_rate_gbps<<24
 REG_LIMITS      = 0x028   # staging slots [15:0] | proposal slots<<16 | max frags per round<<24
-REG_LIMITS2     = 0x02C   # max region shift | max payload depth log2<<8 | max pipeline depth<<16
+REG_LIMITS2     = 0x02C   # max region shift | max payload depth log2<<8 | max pipeline depth<<16 | max nodes<<24
 
 # the cluster and the round: written by the control plane before the first
 # activation, only while CORE_CONTROL.enable is 0 and CORE_STATUS.running has
@@ -67,7 +67,7 @@ REG_CFG_ROUND_OFFSET_HI = 0x084
 # latency probes (ssr_probe.v), read-only ToDs {sec16 in HI, ns32 in LO}
 REG_TX_CTRL_TOD_LO      = 0x540
 REG_TX_MAC_TOD_LO       = 0x548
-REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO/HI, RX_LADDER_TOD_LO/HI
+REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO (+0), RX_LADDER_TOD_LO (+8); ns only since 0xA00
 
 # consensus (ssr_core)
 REG_CORE_CONTROL      = 0x100   # bit 0 enable; W bit 1 activate, bit 2 reboot (one-shot)
@@ -87,7 +87,7 @@ REG_HALT_ROUND_HI     = 0x148
 REG_HALT_WITNESS      = 0x14C   # who agreed with us in the failed evaluation
 REG_HALT_MEMBERSHIP   = 0x150
 REG_HALT_SOUND_SET    = 0x154   # [7:0] the set it produced, [15:8] the one it compared under
-REG_HALT_SELF_ACK_LO  = 0x158   # our ack vector at the halt (about HALT_ROUND, HALT_ROUND - D for a time fault), nodes 0..3 (node k at [8k +: 8])
+REG_HALT_SELF_ACK_LO  = 0x158   # our ack vector at the halt in plain counts, 0 outside HALT_SOUND_SET[15:8] (the wire: count + 1) (about HALT_ROUND, HALT_ROUND - D for a time fault), nodes 0..3 (node k at [8k +: 8])
 REG_HALT_SELF_ACK_HI  = 0x15C   # nodes 4..7
 REG_CORE_WATCHDOG     = 0x12C   # [23:0] rounds without a kick before a running node leaves (0 off)
 REG_CORE_KICK         = 0x130   # W: any write restarts the watchdog
@@ -132,11 +132,8 @@ REG_TIME_FAULT_COUNT  = 0x414
 
 TX_COUNTERS = {
     "tx_ctrl_frames": 0x440, "tx_pay_frames": 0x444, "tx_empty": 0x448, "tx_overrun": 0x44C,
-    "tx_missed": 0x450, "tx_host_frames": 0x454, "tx_cpl_count": 0x458,
+    "tx_missed": 0x450, "tx_host_frames": 0x454,   # (0x458..0x464 TX_CPL_*: gone in 0xA00)
 }
-REG_TX_CPL_TS_0       = 0x45C
-REG_TX_CPL_TS_1       = 0x460
-REG_TX_CPL_TS_2       = 0x464
 RX_COUNTERS = {
     "rx_frames": 0x480, "rx_accept": 0x484, "rx_ctrl": 0x488, "rx_malformed": 0x48C,
     "rx_ctrl_late": 0x490, "rx_window_drop": 0x494, "rx_member_drop": 0x498,
@@ -206,10 +203,7 @@ class CoreStatus(IntFlag):
 # HALT_REASON (ssr_core)
 HALT_NONE            = 0
 HALT_NO_AGREED_ROW   = 1     # fewer than a quorum of witnesses
-HALT_NO_SOUND_SET    = 3
-HALT_SELF_EXCLUDED   = 4
-HALT_SOUND_SET_GREW  = 5
-HALT_TIME_FAULT      = 6
+HALT_TIME_FAULT      = 6     # (2..5 retired: never reported)
 
 
 @dataclass(frozen=True)
@@ -1002,7 +996,7 @@ class SSRDevice:
         assert (int(await self._rb.read_dword(REG_CFG_ROUND_OFFSET_HI)) << 32
                 | int(await self._rb.read_dword(REG_CFG_ROUND_OFFSET_LO))) == round_offset
         assert int(await self._rb.read_dword(REG_CFG_PIPE_DEPTH)) == pipe_depth, \
-            "CFG_PIPE_DEPTH did not take: a bitstream built without the pipeline (LIMITS2[23:16])?"
+            "CFG_PIPE_DEPTH did not take: past LIMITS2[23:16]?"
         # the payload ring's geometry (docs/rev104.md 2): delivery is still off
         assert (1 << (region_shift - ssr_packet.PAGE_SHIFT)) >= frags_per_round
         await wr(REG_CFG_PAY_GEOMETRY, region_shift | (pay_depth_log2 << 8))

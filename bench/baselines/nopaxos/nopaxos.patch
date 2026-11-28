@@ -1,8 +1,8 @@
 diff --git a/bench/Rules.mk b/bench/Rules.mk
-index 5832d6f..e407edd 100644
+index 5832d6f..3e9f35b 100644
 --- a/bench/Rules.mk
 +++ b/bench/Rules.mk
-@@ -1,7 +1,7 @@
+@@ -1,13 +1,26 @@
  d := $(dir $(lastword $(MAKEFILE_LIST)))
  
  SRCS += $(addprefix $(d), \
@@ -11,28 +11,40 @@ index 5832d6f..e407edd 100644
  
  OBJS-benchmark := $(o)benchmark.o \
                    $(LIB-message) $(LIB-latency)
-@@ -10,4 +10,7 @@ $(d)client: $(o)client.o $(OBJS-spec-client) $(OBJS-vr-client) $(OBJS-fastpaxos-
  
- $(d)replica: $(o)replica.o $(OBJS-spec-replica) $(OBJS-vr-replica) $(OBJS-fastpaxos-replica) $(OBJS-unreplicated-replica) $(OBJS-nopaxos-replica) $(LIB-udptransport)
+ $(d)client: $(o)client.o $(OBJS-spec-client) $(OBJS-vr-client) $(OBJS-fastpaxos-client) $(OBJS-unreplicated-client) $(OBJS-nopaxos-client) $(OBJS-benchmark) $(LIB-udptransport)
+ 
+-$(d)replica: $(o)replica.o $(OBJS-spec-replica) $(OBJS-vr-replica) $(OBJS-fastpaxos-replica) $(OBJS-unreplicated-replica) $(OBJS-nopaxos-replica) $(LIB-udptransport)
++# SSR's key-value store (bench/kv.c, docs/kvstore.md), the same code on every system: NOPAXOS_KV=1 in the
++# replicas' and openloop's environment. SSR_BENCH = SSR's bench/ (default: this tree is bench/build/nopaxos/NOPaxos)
++ifndef SSR_BENCH
++SSR_BENCH := $(abspath $(d)../../../..)
++endif
++override CFLAGS += -I$(SSR_BENCH)     # override: the Makefile sets CFLAGS with override, which ignores a plain +=
++$(o)kv.o: $(SSR_BENCH)/kv.c $(SSR_BENCH)/kv.h
++	@mkdir -p $(dir $@)
++	$(CC) -O2 -g -pthread -c -o $@ $<
  
 -BINS += $(d)client $(d)replica
++$(d)replica: $(o)kv.o $(o)replica.o $(OBJS-spec-replica) $(OBJS-vr-replica) $(OBJS-fastpaxos-replica) $(OBJS-unreplicated-replica) $(OBJS-nopaxos-replica) $(LIB-udptransport)
++
 +# open-loop Poisson load (SSR E1 baseline): its own threads, no benchmark lib
-+$(d)openloop: $(o)openloop.o $(OBJS-nopaxos-client) $(LIB-udptransport)
++$(d)openloop: $(o)kv.o $(o)openloop.o $(OBJS-nopaxos-client) $(LIB-udptransport)
 +
 +BINS += $(d)client $(d)replica $(d)openloop
 diff --git a/bench/openloop.cc b/bench/openloop.cc
 new file mode 100644
-index 0000000..2d9222a
+index 0000000..b4da22e
 --- /dev/null
 +++ b/bench/openloop.cc
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,361 @@
 +// -*- mode: c++; c-file-style: "k&r"; c-basic-offset: 4 -*-
 +/*
 + * openloop.cc - open-loop Poisson load on NOPaxos, measured like SSR's
 + * ssr-bench (the baseline of SSR's E1, ~/SSR/bench/EVALUATION.md).
 + *
 + *   openloop -c conf -m nopaxos -r RATE -s SECONDS [-T threads] [-C cpu,cpu,...]
-+ *            [-P clients-per-thread] [-b request-bytes] [-N node]
++ *            [-P clients-per-thread] [-b request-bytes] [-N node] [-Q queue]
 + *
 + * bench/client is closed loop: each client object waits for its reply before
 + * the next request, so a loaded system slows the offered load down and its
@@ -41,7 +53,11 @@ index 0000000..2d9222a
 + * whatever the system does; an arrival takes an idle client object from the
 + * thread's pool (-P; NOPaxos allows one outstanding request per client), or
 + * waits in the thread's queue for one. Latency runs from the scheduled arrival
-+ * to the reply, so the queue's wait counts, as it does in ssr-bench.
++ * to the reply, so the queue's wait counts, as it does in ssr-bench. -Q (default
++ * 256) bounds the requests a node holds, waiting or outstanding, as the other
++ * systems' 256-entry queues do (2026-10-15, one admission policy for every
++ * asynchronous system: a request that finds it full is rejected); each of the T
++ * threads gets Q / T.
 + *
 + * Every thread has its own UDPTransport and drives it itself (Poll(): drain
 + * the sockets, run due timers) between arrivals; with NOPAXOS_BUSY_POLL=1 the
@@ -50,7 +66,7 @@ index 0000000..2d9222a
 + *
 + * Output: one `SUMMARY key=value ...` line with ssr-bench's keys
 + * (bench/scripts/runs.py reads them): proposed = requests offered, rejected =
-+ * arrivals dropped because a thread's queue was full (1M), committed,
++ * arrivals rejected because the node's queue was full (-Q), committed,
 + * offered_rps, committed_rps, lost = requests still outstanding 2 s after the
 + * end, sched_lag_max_us = how late the generator saw an arrival (a generator
 + * behind its schedule measures itself), lat_* in us. Keys that have no
@@ -61,6 +77,7 @@ index 0000000..2d9222a
 +#include "lib/message.h"
 +#include "lib/udptransport.h"
 +#include "nopaxos/client.h"
++#include "kv.h"
 +
 +#include <algorithm>
 +#include <atomic>
@@ -85,8 +102,8 @@ index 0000000..2d9222a
 +    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 +}
 +
-+// latency histogram: 100 ns bins to 400 ms, then one overflow count
-+static const uint64_t BIN_NS = 100;
++// latency histogram: 10 ns bins to 40 ms (the other systems' benches' bins), then one overflow count
++static const uint64_t BIN_NS = 10;
 +static const size_t BINS = 4000000;
 +
 +struct ThreadStats {
@@ -99,7 +116,7 @@ index 0000000..2d9222a
 +
 +static void
 +RunThread(const specpaxos::Configuration *config, double rate, uint64_t t0, uint64_t t1,
-+          int cpu, int pool, size_t reqBytes, unsigned seed, ThreadStats *st)
++          int cpu, int pool, size_t reqBytes, size_t qcap, unsigned seed, ThreadStats *st)
 +{
 +    if (cpu >= 0) {
 +        cpu_set_t set;
@@ -123,7 +140,6 @@ index 0000000..2d9222a
 +    const int poolSize = (int)idle.size();
 +    const std::string request(reqBytes, 'x');
 +    std::deque<uint64_t> queue;
-+    const size_t QMAX = 1000000;
 +
 +    std::mt19937_64 rng(seed);
 +    std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -142,7 +158,7 @@ index 0000000..2d9222a
 +            if (lag > st->lagMaxNs) st->lagMaxNs = lag;
 +            if (lag > 20000) st->late++;
 +            st->offered++;
-+            if (queue.size() >= QMAX) {
++            if (queue.size() + (poolSize - idle.size()) >= qcap) {
 +                st->rejected++;
 +            } else {
 +                queue.push_back(next);
@@ -178,11 +194,83 @@ index 0000000..2d9222a
 +    }
 +}
 +
++// NOPAXOS_KV=1 (2026-11-03, docs/kvstore.md): the requests are SSR's key-value store's pieces, made by
++// kv_client_poll at RATE commands/s (Poisson) under the piece budget (NOPAXOS_KV_PIECE_RATE pieces/s, default 90 %
++// of the measured 125 k requests/s at the node); a piece waits in the queue (-Q, full: rejected) for an idle client
++// object; the reply completes its commands (latency from each command's due time). One thread (-T 1): the store's
++// client is one producer. The store's settings in the environment, the same as the replicas'.
++static std::deque<std::string> *kvQueue;
++static size_t kvRoom;
++static int
++KVPost(void *, const void *piece, uint32_t len)
++{
++    if (kvQueue->size() >= kvRoom)
++        return -1;
++    kvQueue->emplace_back(static_cast<const char *>(piece), len);
++    kvQueue->back().resize(KV_PIECE_BYTES, 0);
++    return 0;
++}
++
++static void
++RunThreadKV(const specpaxos::Configuration *config, double rate, uint64_t t0, uint64_t t1, int cpu, int pool,
++            size_t qcap, ThreadStats *st)
++{
++    if (cpu >= 0) {
++        cpu_set_t set;
++        CPU_ZERO(&set);
++        CPU_SET(cpu, &set);
++        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
++    }
++    UDPTransport transport(0, 0, 0);
++    std::vector<specpaxos::Client *> idle;
++    for (int i = 0; i < pool; i++)
++        idle.push_back(new specpaxos::nopaxos::NOPaxosClient(*config, &transport));
++    const int poolSize = (int)idle.size();
++    std::deque<std::string> queue;
++    kvQueue = &queue;
++    struct kv_sys sys = { nullptr, KVPost, nullptr };
++    struct kv_client_opts kc = {};
++    kc.rate = rate;
++    kc.piece_rate = atof(getenv("NOPAXOS_KV_PIECE_RATE") ? getenv("NOPAXOS_KV_PIECE_RATE") : "112500");
++    kc.piece_burst = 4;
++    kc.db_batch = 1;
++    uint64_t now0 = NowNs();
++    kc.t_start = kv_now() + (t0 > now0 ? t0 - now0 : 0);
++    kc.t_end = kc.t_start + (t1 - t0);
++    kv_client_start(&kc, &sys);
++    while (NowNs() < t0)
++        transport.Poll();
++    for (;;) {
++        uint64_t now = NowNs();
++        kvRoom = qcap > (size_t)(poolSize - idle.size()) ? qcap - (poolSize - idle.size()) : 0;
++        kv_client_poll(kv_now());
++        while (!queue.empty() && !idle.empty()) {
++            specpaxos::Client *c = idle.back();
++            idle.pop_back();
++            std::string piece = std::move(queue.front());
++            queue.pop_front();
++            st->offered++;
++            c->Invoke(piece, [st, c, &idle](const std::string &req, const std::string &) {
++                kv_client_done(req.data());
++                st->committed++;
++                idle.push_back(c);
++            });
++        }
++        transport.Poll();
++        if (now >= t1 && queue.empty() && (int)idle.size() == poolSize)
++            break;
++        if (now >= t1 + 2000000000ULL) {
++            st->outstanding = poolSize - idle.size() + queue.size();
++            break;
++        }
++    }
++}
++
 +static void
 +Usage(const char *p)
 +{
 +    fprintf(stderr, "usage: %s -c conf -m nopaxos -r RATE -s SECONDS [-T threads] [-C cpu,...] "
-+            "[-P clients-per-thread] [-b request-bytes] [-N node]\n", p);
++            "[-P clients-per-thread] [-b request-bytes] [-N node] [-Q queue]\n", p);
 +    exit(1);
 +}
 +
@@ -191,11 +279,11 @@ index 0000000..2d9222a
 +{
 +    const char *confPath = NULL;
 +    double rate = 0, seconds = 0;
-+    int threads = 1, pool = 64, node = 0;
++    int threads = 1, pool = 64, node = 0, qcap = 256;
 +    size_t reqBytes = 64;
 +    std::vector<int> cpus;
 +    int opt;
-+    while ((opt = getopt(argc, argv, "c:m:r:s:T:C:P:b:N:")) != -1) {
++    while ((opt = getopt(argc, argv, "c:m:r:s:T:C:P:b:N:Q:")) != -1) {
 +        switch (opt) {
 +        case 'c': confPath = optarg; break;
 +        case 'm': if (std::string(optarg) != "nopaxos") Usage(argv[0]); break;
@@ -205,6 +293,7 @@ index 0000000..2d9222a
 +        case 'P': pool = atoi(optarg); break;
 +        case 'b': reqBytes = atoi(optarg); break;
 +        case 'N': node = atoi(optarg); break;
++        case 'Q': qcap = atoi(optarg); break;
 +        case 'C': {
 +            std::string s(optarg);
 +            size_t pos = 0;
@@ -227,11 +316,37 @@ index 0000000..2d9222a
 +    // a common start 200 ms ahead: the threads set up, then begin together
 +    uint64_t t0 = NowNs() + 200000000ULL;
 +    uint64_t t1 = t0 + (uint64_t)(seconds * 1e9);
++    if (getenv("NOPAXOS_KV") && atoi(getenv("NOPAXOS_KV"))) {
++        auto env = [](const char *k, const char *d) { return getenv(k) ? getenv(k) : d; };
++        struct kv_opts ko = {};
++        ko.node = (uint32_t)node;
++        ko.parts = (uint32_t)atoi(env("NOPAXOS_KV_PARTS", "8"));
++        ko.keys = strtoull(env("NOPAXOS_KV_KEYS", "10000000"), nullptr, 0);
++        ko.zipf = atof(env("NOPAXOS_KV_ZIPF", "0.99"));
++        ko.read_pct = (uint32_t)atoi(env("NOPAXOS_KV_READ", "50"));
++        ko.seed = 0x5353524b56ULL;
++        if (kv_client_init(&ko) != 0) { fprintf(stderr, "kv: no memory\n"); return 1; }
++        ThreadStats st;
++        t0 = NowNs() + 1000000000ULL;            // the generator's draws (a Zipfian over the keys) take a while
++        t1 = t0 + (uint64_t)(seconds * 1e9);
++        RunThreadKV(&config, rate, t0, t1, cpus.empty() ? -1 : cpus[0], pool, (size_t)qcap, &st);
++        printf("KVSUMMARY mode=nopaxos-kv-client node=%d committed_pieces=%lu lost=%lu ", node,
++               (unsigned long)st.committed, (unsigned long)st.outstanding);
++        kv_print_fields(stdout, seconds);
++        printf("\n");
++        const char *out = getenv("NOPAXOS_KV_OUT");
++        if (out) {
++            FILE *f = fopen((std::string(out) + ".kvhist").c_str(), "w");
++            if (f) { kv_write_hist(f); fclose(f); }
++        }
++        fflush(stdout);
++        _exit(0);
++    }
 +    std::vector<ThreadStats> stats(threads);
 +    std::vector<std::thread> ts;
 +    for (int i = 0; i < threads; i++) {
 +        int cpu = i < (int)cpus.size() ? cpus[i] : -1;
-+        ts.emplace_back(RunThread, &config, rate / threads, t0, t1, cpu, pool, reqBytes,
++        ts.emplace_back(RunThread, &config, rate / threads, t0, t1, cpu, pool, reqBytes, (size_t)(qcap / threads),
 +                        (unsigned)(t0 ^ (i * 0x9E3779B9u) ^ getpid()), &stats[i]);
 +    }
 +    for (auto &t : ts) t.join();
@@ -274,9 +389,102 @@ index 0000000..2d9222a
 +           all.outstanding, all.late, all.lagMaxNs / 1e3,
 +           all.committed ? all.minNs / 1e3 : 0.0, pct(0.5), pct(0.9), pct(0.99), pct(0.999), all.maxNs / 1e3,
 +           all.committed ? all.sumNs / 1e3 / all.committed : 0.0);
++    // the whole latency histogram, one "HIST <bin start, ns> <count>" line a non-empty 10-ns bin and one
++    // "HIST # over <count> max <ns> n <committed>" line: openloop_point.sh cuts them into <host>.hist, the
++    // format ssr-bench and the other baselines write (tail_figs.py, ccdf_col.py read it)
++    for (size_t b = 0; b < BINS; b++)
++        if (all.hist[b]) printf("HIST %lu %u\n", (unsigned long)(b * BIN_NS), all.hist[b]);
++    printf("HIST # over %lu max %lu n %lu\n", (unsigned long)all.overflow, (unsigned long)all.maxNs,
++           (unsigned long)all.committed);
 +    fflush(stdout);
 +    _exit(0);   // the transports' libevent state is not torn down
 +}
+diff --git a/bench/replica.cc b/bench/replica.cc
+index e763c5a..03300f1 100644
+--- a/bench/replica.cc
++++ b/bench/replica.cc
+@@ -36,6 +36,9 @@
+ #include "unreplicated/replica.h"
+ #include "vr/replica.h"
+ #include "nopaxos/replica.h"
++#include "kv.h"
++#include <signal.h>
++#include <string>
+ 
+ #include <unistd.h>
+ #include <stdlib.h>
+@@ -46,6 +49,38 @@
+ #include <sched.h>
+ #include <thread>
+ 
++// SSR's key-value store (NOPAXOS_KV=1, 2026-11-03, docs/kvstore.md): every replica applies each request, one of
++// the store's pieces, in log order; the leader (NOPAXOS_KV_WAIT, default replica 0, the leader of view 0) replies
++// only once its apply threads have applied it (a GET's value is in the reply), the followers apply at their sync
++// points without waiting. Settings in the environment, the same as openloop's: NOPAXOS_KV_PARTS (8), _KEYS
++// (10000000), _ZIPF (0.99), _READ (50), _CORES (a,b,..: the apply threads), _OUT (prefix of .digest). SIGTERM
++// (replicas.sh stop) prints KVSUMMARY and writes the digests.
++class KVApp : public specpaxos::AppReplica
++{
++public:
++    bool wait;
++    void ReplicaUpcall(opnum_t, const string &op, string &res, void *, void *) override {
++        kv_apply_entry(op.data(), (uint32_t)op.size());
++        if (wait)
++            kv_entry_drain(100000000ULL);
++        res.clear();
++    }
++};
++static int kvIndex;
++static void
++KVStop(int)
++{
++    printf("KVSUMMARY mode=nopaxos-kv node=%d ", kvIndex);
++    kv_print_fields(stdout, 1.0);
++    printf("\n");
++    const char *out = getenv("NOPAXOS_KV_OUT");
++    std::string p = std::string(out ? out : "/tmp/nopaxos_kv") + "." + std::to_string(kvIndex) + ".digest";
++    FILE *f = fopen(p.c_str(), "w");
++    if (f) { kv_write_digests(f); fclose(f); }
++    fflush(stdout);
++    _exit(0);
++}
++
+ static void
+ Usage(const char *progName)
+ {
+@@ -214,6 +249,32 @@ main(int argc, char **argv)
+ 
+     UDPTransport transport(dropRate, reorderRate, dscp, nullptr);
+ 
++    if (getenv("NOPAXOS_KV") && atoi(getenv("NOPAXOS_KV"))) {
++        auto env = [](const char *k, const char *d) { return getenv(k) ? getenv(k) : d; };
++        struct kv_opts ko = {};
++        ko.node = (uint32_t)index;
++        ko.parts = (uint32_t)atoi(env("NOPAXOS_KV_PARTS", "8"));
++        ko.keys = strtoull(env("NOPAXOS_KV_KEYS", "10000000"), nullptr, 0);
++        ko.zipf = atof(env("NOPAXOS_KV_ZIPF", "0.99"));
++        ko.read_pct = (uint32_t)atoi(env("NOPAXOS_KV_READ", "50"));
++        ko.seed = 0x5353524b56ULL;
++        for (auto &x : ko.cores) x = -1;
++        std::string cs = env("NOPAXOS_KV_CORES", "");
++        for (size_t i = 0, p = 0; !cs.empty() && i < KV_MAX_PARTS; i++) {
++            size_t q = cs.find(',', p);
++            ko.cores[i] = atoi(cs.substr(p, q - p).c_str());
++            if (q == std::string::npos) break;
++            p = q + 1;
++        }
++        if (kv_start(&ko) != 0) { fprintf(stderr, "kv: cannot start the store\n"); exit(1); }
++        KVApp *app = new KVApp();
++        app->wait = atoi(env("NOPAXOS_KV_WAIT", index == 0 ? "1" : "0")) != 0;
++        nullApp = app;
++        kvIndex = index;
++        signal(SIGTERM, KVStop);
++        signal(SIGINT, KVStop);
++    }
++
+     specpaxos::Replica *replica;
+     switch (proto) {
+     case PROTO_UNREPLICATED:
 diff --git a/lib/udptransport.cc b/lib/udptransport.cc
 index 7eb62c1..fd17084 100644
 --- a/lib/udptransport.cc

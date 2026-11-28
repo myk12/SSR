@@ -24,7 +24,13 @@ NODES=(
   "inet-p4lab-gpu-02 mlx5_1 gm"
   "inet-p4lab-14     mlx5_1 slave"
   "inet-p4lab-13     mlx5_1 slave"
+  "inet-p4lab-gpu-01 rocep66s0f1 slave"
 )
+# gpu-01 (rdma3) joined 2026-10-14 for SW-SSR's four-node runs; the author has since released
+# the GPU servers' NCCL PTP (2026-10-13), so a slave on gpu-01's port 1 is allowed.
+# PTP_HOSTS="host:dev:role ..." replaces the list (2026-10-26, E14's senders without a GPU server: -14 the
+# grandmaster, -13 the slave that also holds an SSR card for the offset between the domains).
+if [ -n "${PTP_HOSTS:-}" ]; then NODES=(); for x in $PTP_HOSTS; do NODES+=("${x//:/ }"); done; fi
 DOMAIN=24
 UDS=/var/run/ptp4l-rdma
 LOG='/var/tmp/$USER/swssr/ptp4l.log'

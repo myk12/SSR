@@ -812,3 +812,72 @@ async def t9_pipelined_load(dut):
     dut._log.info("counters %s", cn)
     if hasattr(c, "round_cycles"):
         log_phases(c)
+
+
+async def rejoin(c, nd, start_cut_off=None):
+    """The host's recovery of a halted node (scar-bench's watchdog): disable, flush the proposal ring
+    (its own undecided requests are lost), both record rings back to the start, then enable with
+    CONTROL.join. Returns the index of the node's first record after it."""
+    await nd.wr_reg(R_CONTROL, 0)
+    await nd.wr_reg(R_CONTROL, 0x100)                  # PROP_FLUSH, while disabled
+    await c.cycles(200)
+    first = len(nd.recs)
+    nd.mem.write(REC_BASE, bytes(REC_SLOT_MAX << REC_DEPTH))
+    nd.mem.write(CPL_BASE, bytes(64 << CPL_DEPTH))
+    nd.rec_seq, nd.cpls = 0, 0
+    await nd.wr_reg(R_REC_CONS, 0)
+    await nd.wr_reg(R_CPL_CONS, 0)
+    if start_cut_off:
+        start_cut_off()
+    await nd.wr_reg(R_CONTROL, 0x3)                    # enable | join
+    return first
+
+
+def check_rejoined(c, nd, first, posted_after):
+    """nd's records from `first` on: no halt, instances contiguous from one later than any it decided
+    before, each agreeing with the others' (check_agreement), and its requests posted after the rejoin
+    delivered once, in order, at every node."""
+    after = nd.recs[first:]
+    assert after and all(r["kind"] == K_DECIDE for r in after), [r["kind"] for r in after][:8]
+    insts = [r["inst"] for r in after]
+    before = [r["inst"] for r in nd.recs[:first] if r["kind"] == K_DECIDE]
+    assert insts == list(range(insts[0], insts[0] + len(insts))), insts[:12]
+    assert not before or insts[0] > before[-1], (before[-1], insts[0])
+    c.check_agreement()
+    for d in c.nodes:
+        got = [v for inst, k, v in d.delivered() if k == nd.i and inst >= insts[0]]
+        want = [value(nd.i, j, nd.vbytes) for j in range(nd.prod - posted_after, nd.prod)]
+        assert got == want, "node %d: %d of node %d's %d requests after the rejoin" % (d.i, len(got), nd.i, len(want))
+    return insts[0]
+
+
+@cocotb.test()
+async def t10_rejoin(dut):
+    """t5's crash, then node 2 rejoins (CONTROL.join, ours: scar_engine S_JOIN): it starts the instance
+    the others start next, together with them (no catch-up needed), decides every instance from there
+    in agreement, and its new requests are delivered everywhere. Twice: the second time the first
+    estimate comes from a round-2 header."""
+    c = Cluster(dut, seed=12)
+    # node 2's frames are lost while "on"; while "rx" (its NIC is disabled for the recovery) the frames
+    # to it are too: a disabled scarHW passes UDP 6060 to the host, which the harness does not take
+    cut = {"on": False, "rx": False}
+    c.drop = lambda s, d, f: (cut["on"] and s == 2) or (cut["rx"] and d == 2)
+    await c.start()
+    await run(c, {0: 10, 1: 10, 2: 10})
+    for rep in range(2):
+        cut["on"] = True
+        await run(c, {0: 6, 1: 6}, count_at=c.nodes[:2])
+        await c.until(lambda: c.nodes[2].recs and c.nodes[2].recs[-1]["kind"] == K_HALT, 20000, "node 2 halts")
+        nd = c.nodes[2]
+        cut["rx"] = True
+        await c.cycles(c.latency + 100)                 # frames already on the way still land while enabled
+        first = await rejoin(c, nd, start_cut_off=lambda: cut.update(on=False, rx=False))
+        await c.cycles(c.rnd.randint(0, 600))           # the first header it sees: any round
+        await run(c, {0: 8, 1: 8, 2: 8}, count_from=[0, 1, 2], count_at=[c.nodes[0], c.nodes[1]])
+        await c.until(lambda: sum(1 for i, k, v in nd.delivered() if k == 2) >= 10 + 8 * (rep + 1) - 0, 60000,
+                      "node 2's new requests delivered at node 2")
+        j = check_rejoined(c, nd, first, 8)
+        cn = [await x.counters() for x in c.nodes]
+        dut._log.info("rejoin %d: node 2 back at instance %d, catchups %s", rep, j, [x["catchups"] for x in cn])
+    st = [await x.rd_reg(R_STATUS) for x in c.nodes]
+    assert all(not x & 4 for x in st), [hex(x) for x in st]

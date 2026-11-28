@@ -35,6 +35,8 @@
  *   ACK       drop the ack rung (hdr_ack_ok = 1)                     L2
  *   ACKPAY    apply the ack rung to payload frames as well           L4
  *   ACKFIRST  test the ack before the round (move the rung up)       L16
+ *   SOUND15   require byte 15 == our sound set (rev110p)             L21
+ *   ACKMASK   compare the ack only over our sound set (rev110p)      L22
  */
 
 module tb_ssr_rx_engine;
@@ -110,7 +112,16 @@ reg           pl_ready = 1'b1;
 wire [DW-1:0] pl_data;
 wire          pl_commit, pl_drop;
 
-wire [31:0] c_frame, c_accept, c_ctrl, c_foreign, c_malformed;
+wire [31:0] c_frame, c_accept, c_ctrl, c_malformed;
+// The engine keeps a flag for foreign frames (FAULT bit 0); the bench counts
+// them from the engine's own decode and checks the flag on every cycle.
+wire        f_foreign;
+reg  [31:0] c_foreign = 0;
+always @(posedge clk) if (!rst && dut.state_reg == dut.S_HDR && dut.beat_fire && !dut.hdr_is_ssr) c_foreign <= c_foreign + 1;
+always @(negedge clk) if (!rst && f_foreign !== (c_foreign != 0)) begin
+    $display("  FAIL: the foreign flag %b with %0d foreign frames", f_foreign, c_foreign);
+    $finish;
+end
 wire [31:0] c_windrop, c_ctrllate, c_member, c_sound, c_run, c_round, c_stall, c_ackdis;
 
 // The cluster's per-round fragment budget: what the host region holds, and
@@ -120,7 +131,6 @@ localparam integer FRAGS_BUDGET = 5;
 
 ssr_rx_engine #(
     .P_MAX_PAYLOAD_BYTES(SSR_FRAG_BYTES),
-    .P_PIPE_MAX_DEPTH(3),          // built pipelined: pipe_depth decides
     .AXIS_DATA_WIDTH(DW),
     .AXIS_KEEP_WIDTH(KW),
     .AXIS_USER_WIDTH(UW),
@@ -131,7 +141,7 @@ ssr_rx_engine #(
     .i_cfg_node_id(NODE_ID), .i_cfg_node_count(NODE_COUNT), .i_cfg_frags_per_round(FRAGS_BUDGET),
     .i_cfg_pipe_depth(pipe_depth),
     .i_rx_ack_open(ack_open),
-    .i_cfg_probe(1'b0), .i_ptp_tod(48'd0), .i_rel_ns(32'd0), .o_probe_valid(), .o_probe_node(), .o_probe_tod(), .o_probe_pipe(),
+    .i_cfg_probe(1'b0), .i_ptp_tod(48'd0), .i_rel_ns(32'd0), .o_probe_valid(), .o_probe_node(), .o_probe_ns(), .o_probe_pipe(),
     .s_axis_tdata(s_tdata), .s_axis_tkeep(s_tkeep), .s_axis_tvalid(s_tvalid),
     .s_axis_tready(s_tready), .s_axis_tlast(s_tlast), .s_axis_tuser(s_tuser),
 
@@ -152,7 +162,7 @@ ssr_rx_engine #(
     .o_pl_commit(pl_commit), .o_pl_drop(pl_drop),
 
     .o_frame_count(c_frame), .o_accept_count(c_accept), .o_ctrl_count(c_ctrl),
-    .o_foreign_count(c_foreign), .o_malformed_count(c_malformed),
+    .o_foreign_seen(f_foreign), .o_malformed_count(c_malformed),
     .o_window_drop_count(c_windrop), .o_ctrl_late_count(c_ctrllate),
     .o_member_drop_count(c_member), .o_sound_drop_count(c_sound),
     .o_run_drop_count(c_run), .o_round_drop_count(c_round),
@@ -256,9 +266,9 @@ begin
     hdr[SSR_OFF_FLAGS] = 8'd0;
     put16(SSR_OFF_FRAG_IDX, frag_idx);
     for (k = 0; k < 8; k = k + 1) hdr[SSR_OFF_ACK + k] = ack[k*8 +: 8];
-    // A control frame carries its sender's sound set: by default the one we
-    // hold, i.e. a sender that agrees with us on who is in.
-    hdr[SSR_OFF_SOUND_SET] = (kind == SSR_KIND_CTRL) ? sound_set : 8'd0;
+    // Byte 15 is reserved (the sender's sound set until rev111, count_ack.md
+    // section 13): zero, as the RTL sends it. L21 puts other values there.
+    hdr[SSR_OFF_SOUND_SET] = 8'd0;
 end
 endtask
 
@@ -645,45 +655,67 @@ initial begin
     check(n_rx_valid == 1, "L20 and one matching the new vector is trusted");
 
     // ============================================================ L21
-    banner("L21 a sender that believes another sound set is not a witness, however its ack reads");
-    // The step that breaks agreement when the ack is masked but the sound sets
-    // are not compared (verify/README.md, variant V1): our set still holds
-    // node 1, the sender's no longer does, and over OUR set its ack equals
-    // ours - because the fragments of node 1 it counted before it dropped
-    // node 1 happen to match. Trusting it would let us commit a count for
-    // node 1 that the sender's side leaves out.
-    sound_set = 8'b0000_0111;
+    banner("L21 byte 15 is not read: a sender whose vector equals ours is a witness, whatever set it names");
+    // docs/count_ack.md section 13. Until rev111 the sender's sound set travelled
+    // in byte 15 and had to equal ours (section 11). Now each node zeroes the
+    // bytes of the nodes outside its own set before it sends, the comparison is
+    // the whole vector, and byte 15 is reserved. Fails on the rev110p rung
+    // (hdr_sound_set == i_rx_sound_set).
+    // On the wire (ssr_dataplane's sent_ack) a member's entry is 1 + its count
+    // and a node outside the sender's set is 0; this bench feeds the vector
+    // as sent.
+    sound_set = 8'b0000_0110;                        // we dropped node 0 ...
+    self_ack  = 64'h0000_0000_0004_0300;             // ... and sent 0 for it; 2 and 3 held: [0, 3, 4]
     snap();
-    ctrl_hdr(8'd0, self_ack);
-    hdr[SSR_OFF_SOUND_SET] = 8'b0000_0101;
+    ctrl_hdr(8'd1, self_ack);
+    hdr[SSR_OFF_SOUND_SET] = 8'b0000_0111;           // the sender names node 0 still
     send_frame(0);
-    check(n_rx_valid == 0, "L21 a sender without node 1 in its sound set is not trusted by one with it");
-    check(c_ackdis == s_ackdis + 1, "L21 charged to ACK_DISAGREE");
-    expect_only("L21 disagree, sound sets differ");
+    check(n_rx_valid == 1 && last_rx_node == 8'd1, "L21 an equal vector makes a witness whatever byte 15 says");
+    expect_only("L21 accept, byte 15 ignored");
     snap();
-    ctrl_hdr(8'd0, self_ack);
-    hdr[SSR_OFF_SOUND_SET] = 8'b0000_1111;
+    ctrl_hdr(8'd1, self_ack);
+    hdr[SSR_OFF_SOUND_SET] = 8'd0;                   // as the RTL sends it now
     send_frame(0);
-    check(n_rx_valid == 0, "L21 nor one whose set holds a node ours has dropped");
-    expect_only("L21 disagree, sender's set larger");
+    check(n_rx_valid == 1, "L21 and with byte 15 zero");
+    expect_only("L21 accept, byte 15 zero");
 
     // ============================================================ L22
-    banner("L22 the ack is compared over the sound set: a dropped node's byte does not count");
-    // Node 1 is out of both sets. Its fragments that landed before the
-    // evaluation dropped it may be counted differently by the two of us
-    // (docs/count_ack.md section 11); that byte must not cost the witness.
-    sound_set = 8'b0000_0101;
+    banner("L22 the whole vector is compared: a byte of a node we dropped counts too");
+    // The example (relabelled: we are node 2, the sender node 1, node 0 the one
+    // we dropped). Our set is {1,2}, so we sent 0 for node 0: [0, 3, 4]. The
+    // sender still believes node 0, all of whose 5 fragments reached both of
+    // us, and sends [6, 3, 4]. The vectors differ: the sender is no witness.
+    // (With a quorum of 2 of 3 and node 0 out, we would halt; the sender, with
+    // node 0 agreeing, would go on.)
     snap();
-    ctrl_hdr(8'd0, self_ack ^ 64'h0000_0000_0000_0300);     // node 1's byte differs
+    ctrl_hdr(8'd1, self_ack | 64'h0000_0000_0000_0006);
+    hdr[SSR_OFF_SOUND_SET] = 8'b0000_0111;
     send_frame(0);
-    check(n_rx_valid == 1, "L22 a difference only in a dropped node's byte leaves the sender a witness");
-    expect_only("L22 accept, masked byte");
+    check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 the example: [6,3,4] against our [0,3,4] disagrees");
+    expect_only("L22 disagree, the example");
+    // The counterexample to a plain 0 for "outside" (count_ack.md section 13):
+    // the sender believes node 0, which sent nothing, and says 1 for it.
     snap();
-    ctrl_hdr(8'd0, self_ack ^ 64'h0000_0000_0001_0000);     // node 2's byte (a member) differs
+    ctrl_hdr(8'd1, self_ack | 64'h0000_0000_0000_0001);
     send_frame(0);
-    check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 a difference in a member's byte still disagrees");
+    check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 [1,3,4] (node 0 believed, nothing from it) against our [0,3,4] disagrees");
+    expect_only("L22 disagree, the counterexample");
+    // The same difference from a sender that names OUR set in byte 15: the
+    // rev110p rung masked node 0's byte off and took it as a witness (fails
+    // there). Node 0 is out of OUR set, not out of the comparison.
+    snap();
+    ctrl_hdr(8'd1, self_ack | 64'h0000_0000_0000_0006);
+    hdr[SSR_OFF_SOUND_SET] = sound_set;
+    send_frame(0);
+    check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 a difference only in a dropped node's byte still disagrees");
+    expect_only("L22 disagree, dropped node's byte");
+    snap();
+    ctrl_hdr(8'd1, self_ack ^ 64'h0000_0000_0001_0000);     // node 2's byte (a member) differs
+    send_frame(0);
+    check(n_rx_valid == 0 && c_ackdis == s_ackdis + 1, "L22 a difference in a member's byte disagrees");
     expect_only("L22 disagree, member byte");
     sound_set = 8'hFF;
+    self_ack  = 64'h0000_0000_0001_0101;
 
     // ============================================================ L23
     banner("L23 pipeline: a fragment of the D newest rounds is taken, older or newer is not; control is always this round's");

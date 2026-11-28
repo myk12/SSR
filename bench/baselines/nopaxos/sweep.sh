@@ -20,23 +20,31 @@
 # SSR's does). TAG (default nopaxos) names the run: e1_plot.py --system NAME=TAG.
 #   BYTES=1344 TAG=nopaxos_batch sweep.sh CAP   (21 commands a request, the most
 #   a 1500-B MTU carries without IP fragmentation)
+# KV=1 (2026-11-03, docs/kvstore.md): SSR's key-value store on the replicas, its YCSB clients in openloop:
+# CAPACITY_TOTAL is then in 64-B COMMANDS/s over the three clients (pieces of up to 15 under the piece budget,
+# KV_PIECE_RATE per client); after each point the replicas are stopped (they print their KVSUMMARY) and their logs
+# and digests kept as <host>.replica_<load>.log / <host>_<load>.digest; kv_sweep.tsv has every client's and
+# replica's KVSUMMARY (scripts/kv_tsv.py).
 set -u
-BYTES=${BYTES:-64}; TAG=${TAG:-nopaxos}
+BYTES=${BYTES:-64}; TAG=${TAG:-nopaxos}; QUEUE=${QUEUE:-256}
 CAP=${1:?usage: sweep.sh CAPACITY_TOTAL [SECONDS] [LOAD% ...]}; shift
 SECS=${1:-20}; [ $# -gt 0 ] && shift
 LOADS=${*:-"10 20 30 40 50 60 70 80 90 99 110"}
 HERE=$(cd "$(dirname "$0")" && pwd)
 NB=$(realpath -m "$HERE/../../build/nopaxos")      # NOPaxos's products: bench/build/nopaxos
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/e1_comparison/$(date +%Y%m%d_%H%M%S)_$TAG
+# N (default 3): replicas (replicas.sh); EXP (default e1_comparison): the experiment directory (2026-10-23)
+N=${N:-3}; export N
+OUT=${SSR_RESULTS:-$HOME/ssr-results}/${EXP:-e1_comparison}/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
-HOSTS="inet-p4lab-14 inet-p4lab-gpu-01 inet-p4lab-gpu-02"
+HOSTS="inet-p4lab-12 inet-p4lab-13 inet-p4lab-11"
 {
 	echo "started  $(date -Is)"
 	echo "by       $(id -un)@$(hostname)"
 	echo "command  $(basename "$0") $CAP $SECS $LOADS"
-	echo "system   NOPaxos (SSR bench/baselines/nopaxos), Tofino sequencer, 3 replicas fpga5/fpga7/fpga8 p1,"
-	echo "         one open-loop client per replica host on p2; busy-polling replicas, 10 ms sync, forced 10 MB socket buffers"
-	echo "capacity $CAP requests/s (all clients); a request is $BYTES B = $((BYTES / 64)) 64-B commands"
+	echo "system   NOPaxos (SSR bench/baselines/nopaxos), Tofino sequencer, $N replicas (replicas.sh: fpga2/fpga3/fpga1[/fpga5/fpga6/fpga4] p1),"
+	echo "         one open-loop client on each of -12/-13/-11 on p2; busy-polling replicas, 10 ms sync, forced 10 MB socket buffers"
+	echo "capacity $CAP requests/s (all clients); a request is $BYTES B = $((BYTES / 64)) 64-B commands; queue $QUEUE a node, full rejects"
+	[ "${KV:-0}" = 1 ] && echo "app      kv: ${KV_PARTS:-8} partitions, ${KV_KEYS:-10000000} keys, zipf ${KV_ZIPF:-0.99}, ${KV_READ:-50} % reads; capacity in commands/s"
 	echo "mode     nopaxos"
 	echo "page     $((BYTES + 64))"
 	echo "tree     $(git -C "$NB/NOPaxos" rev-parse --short HEAD)$(git -C "$NB/NOPaxos" diff --quiet || echo ' + uncommitted changes')"
@@ -50,9 +58,20 @@ for load in $LOADS; do
 	echo "== load $load %: $rate requests/s per client"
 	"$HERE/replicas.sh" start > "$OUT/replicas_$load.log" 2>&1 || { echo "replicas did not start"; cat "$OUT/replicas_$load.log"; exit 1; }
 	pt=$OUT/point_$load
-	BYTES=$BYTES "$HERE/openloop_point.sh" "$rate" "$SECS" "$pt" | sed 's/^/   /'
-	for h in $HOSTS; do mv "$pt/$h.log" "$OUT/${h}_${load}.log"; done
-	rmdir "$pt"
+	BYTES=$BYTES QUEUE=$QUEUE "$HERE/openloop_point.sh" "$rate" "$SECS" "$pt" | sed 's/^/   /'
+	for h in $HOSTS; do mv "$pt/$h.log" "$OUT/${h}_${load}.log"; [ -s "$pt/$h.hist" ] && mv "$pt/$h.hist" "$OUT/${h}_${load}.hist"; done
+	if [ "${KV:-0}" = 1 ]; then
+		for h in $HOSTS; do [ -s "$pt/$h.kvhist" ] && mv "$pt/$h.kvhist" "$OUT/${h}_${load}.kvhist"; done
+		"$HERE/replicas.sh" stop > /dev/null 2>&1
+		i=0
+		for h in $HOSTS; do
+			ssh -o BatchMode=yes "$h" "cat /var/tmp/$USER/nopaxos/replica$i.log" > "$OUT/${h}.replica_${load}.log" 2>/dev/null
+			ssh -o BatchMode=yes "$h" "cat /var/tmp/$USER/nopaxos/kv.$i.digest" > "$OUT/${h}_${load}.digest" 2>/dev/null
+			i=$((i + 1))
+		done
+		python3 "$HERE/../../scripts/kv_tsv.py" "$OUT" "$load" $HOSTS $(for h in $HOSTS; do echo -n "$h.replica "; done) | sed 's/^/   /'
+	fi
+	rm -f "$pt"/*; rmdir "$pt"
 	# sweep.tsv rows: SUMMARY fields, peers = the other clients' commits
 	python3 - "$OUT" "$load" $HOSTS <<'EOF'
 import sys, os

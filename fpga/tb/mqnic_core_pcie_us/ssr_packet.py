@@ -11,11 +11,12 @@ so that a fragment lands in exactly one host page with its header on top.
                   identified by this alone; there is no magic or version field.
     ---------------- consensus header ----------------
         14     1  node_id      sender's replica id
-        15     1  sound_set    CONTROL FRAME ONLY, zero on a fragment: the
-                               sender's sound set in force. A receiver trusts
-                               the frame only if it equals its own, and compares
-                               the ack over that set's members only
-                               (docs/count_ack.md section 11).
+        15     1  reserved     zero from the RTL. Carried the sender's sound
+                               set on a control frame until rev111; the set is
+                               now in the ack (each sender zeroes the nodes
+                               outside it) and the RTL does not read this byte
+                               (docs/count_ack.md section 13). The harness's
+                               peers still write their set here, unread.
         16     4  run_id       fences configurations; a mismatch is dropped
         20     8  round_id     the round this frame belongs to
         28     2  length       THIS frame's payload bytes. Zero on a control
@@ -28,7 +29,9 @@ so that a fragment lands in exactly one host page with its header on top.
         36     8  ack[0..7]    CONTROL FRAME ONLY: the sender's ack vector about
                                the PREVIOUS round, one byte per node - how many
                                of node k's fragments it holds (a prefix), and
-                               for itself how many it sent. docs/count_ack.md.
+                               for itself how many it sent - as 1 + the count
+                               for a member of its sound set, 0 for a node
+                               outside it (docs/count_ack.md section 13).
     ---------------- reserved ----------------
         44    20  zero. Padding that pushes the payload to a beat boundary.
     ---------------- payload ----------------
@@ -116,7 +119,7 @@ class SSRFrame:
     frag_idx: int
     ack: tuple[int, ...]        # ACK_BYTES entries; all zero on a fragment
     payload: bytes
-    sound_set: int = 0          # the sender's sound set; zero on a fragment
+    sound_set: int = 0          # byte 15, reserved (the sender's sound set until rev111)
 
     @property
     def length(self) -> int:
@@ -153,8 +156,10 @@ def encode_header_beat(*, dst_mac: bytes, src_mac: bytes, node_id: int, run_id: 
 def encode_ctrl_frame(*, dst_mac: bytes, src_mac: bytes, node_id: int, run_id: int,
                       round_id: int, ack, sound_set: int) -> bytes:
     """A control frame: the header beat alone, carrying the sender's ack
-    vector about the previous round (ack[k] = fragments of node k it holds,
-    its own entry = fragments it sent) and its sound set in force."""
+    vector about the previous round as the wire carries it (docs/count_ack.md
+    section 13): ack[k] = 0 for a node outside its sound set, else 1 + the
+    fragments of node k it holds (its own entry: 1 + those it sent)
+    and, in the reserved byte 15, that set (unread by the RTL since rev111)."""
     return encode_header_beat(dst_mac=dst_mac, src_mac=src_mac, node_id=node_id,
                               run_id=run_id, round_id=round_id, length=0, kind=KIND_CTRL,
                               frag_idx=0, ack=ack, sound_set=sound_set)

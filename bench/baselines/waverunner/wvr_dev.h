@@ -26,7 +26,10 @@ struct wvr_dev {
 	const volatile uint8_t *log;    /* 2^log_depth_log2 x msg_bytes */
 	const volatile uint8_t *cpl;    /* 2^cpl_depth_log2 x 64 B */
 	unsigned msg_bytes;             /* the run's message slot: wvr_msg_beats(op) x 64 */
-	uint64_t cpl_seq;               /* descriptors read */
+	/* the consumer's cursors on a cache line of their own (2026-10-14): wvr-bench's producer reads
+	 * prop / info on every post, and with these two in the same line every consumer poll took the
+	 * line away from it (the bug ssr_dev.h had until 2026-10-12, ~250 ns a post) */
+	uint64_t cpl_seq __attribute__((aligned(64)));  /* descriptors read */
 	uint64_t msg_seq;               /* messages made available by them */
 };
 
@@ -45,6 +48,8 @@ void wvr_close(struct wvr_dev *d);
 
 static inline uint32_t wvr_rd(struct wvr_dev *d, uint32_t reg) { return d->regs[reg / 4]; }
 static inline void wvr_wr(struct wvr_dev *d, uint32_t reg, uint32_t v) { d->regs[reg / 4] = v; }
+/* the retransmission buffer's beats: a build option since 2026-11-07 (E14's buffer study); rev 4 reads 0 */
+static inline unsigned wvr_retx_beats(struct wvr_dev *d) { uint32_t b = wvr_rd(d, WVR_REG_RETX_BEATS); return b ? b : WVR_RETX_BEATS; }
 uint64_t wvr_rd64(struct wvr_dev *d, uint32_t reg);
 void     wvr_wr64(struct wvr_dev *d, uint32_t reg, uint64_t v);
 

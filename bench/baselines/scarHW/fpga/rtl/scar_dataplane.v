@@ -232,7 +232,7 @@ end
 wire [47:0] tod48 = {ptp_tod_q[63:48], ptp_tod_q[47:16]};    // {sec[15:0], ns}
 
 // ---------------------------------------------------------------- registers
-wire        cfg_enable, cfg_prop_flush, cfg_prop_clear;
+wire        cfg_enable, cfg_join, cfg_prop_flush, cfg_prop_clear;
 wire [7:0]  cfg_node, cfg_count;
 wire [15:0] cfg_value_bytes;
 wire [31:0] cfg_round_ns, cfg_adj_ns, cfg_boot_ns, cfg_prop_producer, cfg_rec_consumer, cfg_cpl_consumer;
@@ -286,6 +286,7 @@ scar_csr #(
     .reg_rd_wait(reg_rd_wait),
     .reg_rd_ack(reg_rd_ack),
     .o_enable(cfg_enable),
+    .o_join(cfg_join),
     .o_prop_flush(cfg_prop_flush),
     .o_prop_clear(cfg_prop_clear),
     .o_node_id(cfg_node),
@@ -620,6 +621,7 @@ generate for (gu = 0; gu < UNITS; gu = gu + 1) begin : g_unit
         .rst(rst),
         .i_clear(clear),
         .i_enable(u_en),
+        .i_join(cfg_join),
         .i_node(cfg_node),
         .i_count(cfg_count),
         .i_round_ns(cfg_round_ns),

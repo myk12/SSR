@@ -11,14 +11,12 @@
  *   not hold; a count that moves after the boundary makes what we broadcast
  *   differ from what the verdict record reports. The cases that matter - a gap,
  *   a repeat, a fragment landing just after its round closed, an opening in the
- *   same cycle as a landing, a DMA error - are timing cases a three-node loop
+ *   same cycle as a landing - are timing cases a three-node loop
  *   cannot produce on demand, so the module is driven by hand.
  *
  * NEGATIVE CONTROLS (edit rtl/ssr_presence_tracker.v, never this file)
  *   pl_count: drop the "pl_idx_reg == pl_have" term       5 fail (P3: a gap or a repeat counts)
  *   pl_open:  replace with 1'b1                           3 fail (P4: a late fragment counts)
- *   err_hit:  replace the slot_round compare with 1'b1    2 fail (P6: stale error lands)
- *   o_qb_present: drop the "!failed" term                 1 fail (P6)
  *   self_count: drop the "&& self_open" term              2 fail (P5: a late self-send counts)
  */
 
@@ -48,13 +46,12 @@ reg         pl_commit = 0;
 reg  [31:0] late0 = 0;
 reg  [1:0]  pipe_depth = 2'd1;  // D (docs/pipeline.md); the T-pipe tests set it
 reg         ack_open   = 1'b0;  // ssr_core's o_ack_open (the control frame mid-round); P12 sets it
-reg         err_valid = 0;   reg [63:0] err_round = 0; reg [7:0] err_node = 0;
 reg  [63:0] qb_round = 0;
 wire [63:0] prev_ack;
 wire        qb_hit;
 wire [7:0]  qb_present;
 wire [127:0] qb_frag;
-wire [31:0] late_count, err_count, err_miss_count;
+wire [31:0] late_count;
 wire [31:0] qb_last;
 reg  [47:0] ptp_tod = 48'd0;
 
@@ -67,11 +64,10 @@ ssr_presence_tracker #(
     .i_local_sent(loc_sent), .i_local_round_id(loc_round),
     .i_pl_sof(pl_sof), .i_pl_node_id(pl_node), .i_pl_round_id(pl_round), .i_pl_frag_idx(pl_idx),
     .i_pl_commit(pl_commit),
-    .i_err_valid(err_valid), .i_err_round_id(err_round), .i_err_node(err_node),
     .o_prev_ack(prev_ack),
     .i_qb_round_id(qb_round), .o_qb_hit(qb_hit), .o_qb_present(qb_present), .o_qb_frag_count(qb_frag),
     .o_qb_last_frag_ts(qb_last), .i_ptp_tod(ptp_tod),
-    .o_late_count(late_count), .o_err_count(err_count), .o_err_miss_count(err_miss_count)
+    .o_late_count(late_count)
 );
 
 // ---------------------------------------------------------------- drivers
@@ -106,12 +102,6 @@ begin
 end
 endtask
 
-task dma_error(input [63:0] round, input integer node);
-begin
-    @(negedge clk); err_valid = 1; err_round = round; err_node = node;
-    @(negedge clk); err_valid = 0;
-end
-endtask
 
 task query(input [63:0] round);
 begin
@@ -185,20 +175,16 @@ initial begin
     query(64'd11);
     check(cnt(0) == 0, "and does not move round 11");
 
-    $display("---- P6  a DMA error clears one present bit and leaves the count");
+    $display("---- P6  a held round reports every member present, and its ack the counts");
     fragment(1, 64'd12, 0);
-    dma_error(64'd12, 1);
     query(64'd12);
-    check(qb_present == 8'b101, "node 1 not present on this host after the error");
-    check(cnt(1) == 1, "its count is what arrived, unchanged");
-    check(err_count == 32'd1, "one error counted");
+    check(qb_present == 8'b111, "a held round: every member present");
+    check(cnt(1) == 1, "node 1's count is what arrived");
     open_round_t(64'd13);
-    check(prev_ack == ack3(8'd1, 8'd1, 8'd0), "the ack reports the wire, not the DMA");
+    check(prev_ack == ack3(8'd1, 8'd1, 8'd0), "the ack reports the counts");
     open_round_t(64'd14);              // 14 mod 4 == 10 mod 4: round 10 is gone
-    dma_error(64'd10, 2);
     query(64'd14);
-    check(qb_present == 8'b111, "an error for evicted round 10 leaves round 14 alone");
-    check(err_miss_count == 32'd1, "and is counted as a miss");
+    check(qb_present == 8'b111, "round 14 held");
 
     $display("---- P7  opening a round clears the slot it reuses");
     query(64'd10);

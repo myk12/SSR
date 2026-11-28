@@ -68,8 +68,8 @@ VERILOG_SOURCES += ../../rtl/ssr_rx_demux.v
 VERILOG_SOURCES += ../../rtl/ssr_proposal_dma_reader.v
 VERILOG_SOURCES += ../../rtl/ssr_proposal_buffer.v
 VERILOG_SOURCES += ../../rtl/ssr_own_log.v
-VERILOG_SOURCES += ../../rtl/ssr_payload_stage.v
-VERILOG_SOURCES += ../../rtl/ssr_payload_dma_writer.v
+VERILOG_SOURCES += ../../rtl/ssr_fragment_stage.v
+VERILOG_SOURCES += ../../rtl/ssr_fragment_dma_writer.v
 VERILOG_SOURCES += ../../rtl/ssr_dma_tag_pool.v
 VERILOG_SOURCES += ../../rtl/ssr_presence_tracker.v
 VERILOG_SOURCES += ../../rtl/ssr_probe.v
@@ -249,7 +249,7 @@ export PARAM_DMA_IMM_WIDTH := 32
 export PARAM_DMA_LEN_WIDTH := 16
 export PARAM_DMA_TAG_WIDTH := 16
 # 19, not clog2(RAM_SIZE) = 17: SSR's 512 KiB staging RAM (config.tcl)
-export PARAM_RAM_ADDR_WIDTH := 19
+export PARAM_RAM_ADDR_WIDTH := 18
 export PARAM_RAM_PIPELINE := 2
 
 # PCIe interface configuration
@@ -309,19 +309,13 @@ else ifeq ($(SIM), verilator)
 endif
 
 # products in build/fpga/tb_mqnic_core_pcie_us (sim_build, results.xml, the waveform), none here
-SIM_BUILD ?= $(abspath ../../../build/fpga/tb_mqnic_core_pcie_us)$(if $(filter 1,$(PIPE)),_pipe)
+SIM_BUILD ?= $(abspath ../../../build/fpga/tb_mqnic_core_pcie_us)
 export COCOTB_RESULTS_FILE ?= $(SIM_BUILD)/results.xml
 export PYTHONDONTWRITEBYTECODE := 1
 
-# THE PIPELINE (docs/pipeline.md): make PIPE=1 compiles the dataplane with
-# `define SSR_PIPELINE (CFG_PIPE_DEPTH up to 3) and runs run_test_ssr_pipeline;
-# every other test runs at D = 1 either way. Its own SIM_BUILD (above): the
-# define is compiled in.
-PIPE ?= 0
-ifeq ($(PIPE),1)
-COMPILE_ARGS += -DSSR_PIPELINE
-export SSR_PIPELINE := 1
-endif
+# THE PIPELINE (docs/pipeline.md) is always built (CFG_PIPE_DEPTH 1..3; until
+# rev111 make PIPE=1). run_test_ssr_pipeline and run_test_ssr_ctrl_offset use
+# it, every other test runs at D = 1.
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 

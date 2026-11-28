@@ -97,7 +97,9 @@ SYN_FILES += $(LOCAL_RTL_DIR)/scar_pipe.v
 SYN_FILES += $(LOCAL_RTL_DIR)/scar_proposal_dma_reader.v
 SYN_FILES += $(LOCAL_RTL_DIR)/scar_req_buffer.v
 SYN_FILES += $(LOCAL_RTL_DIR)/scar_rx_demux.v
-SYN_FILES += $(SSR_RTL_DIR)/ssr_tx_mux.v
+# ssr_tx_mux.v: a frozen copy of SSR's (commit 131b7e8, the version every baseline bitstream was built with;
+# 2026-11-05: SSR's dataplane simplification changed its ports)
+SYN_FILES += $(LOCAL_RTL_DIR)/ssr_tx_mux.v
 INC_FILES += $(LOCAL_RTL_DIR)/scar_hdr.vh
 INC_FILES += $(LOCAL_RTL_DIR)/scar_packet.vh
 

@@ -2,6 +2,8 @@
 # The measurements live outside the repository ($SSR_RESULTS, default ~/ssr-results;
 # bench/scripts/runs.py); the bitstreams that went on a board are kept in
 # fpga/build/rev/ (and each baseline's build*/rev/), which is ignored with its build.
+# bench/results is a link to $SSR_RESULTS, so the raw data is at hand from the tree.
+bench/results
 
 # ---------------------------------------------------------------- builds
 # Vivado: fpga/build*, baselines/*/fpga/build*, scarHW's temporary fpga_s* trees
@@ -74,3 +76,5 @@ __pycache__/
 *.swp
 *.swo
 .DS_Store
+/opt/
+paper

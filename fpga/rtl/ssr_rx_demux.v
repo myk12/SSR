@@ -80,7 +80,12 @@ module ssr_rx_demux #(
     parameter [15:0]  P_SSR_ETHERTYPE = 16'h88B5,
 
     // The host side's drop-when-full frame FIFO, bytes (see THE HOST NEVER HOLDS SSR UP).
-    parameter integer P_HOST_FIFO_BYTES = 16384
+    parameter integer P_HOST_FIFO_BYTES = 16384,
+    // 0 in the product build (ssr_dataplane SSR_PRODUCT): the two-port rule puts
+    // only SSR on this port, so every other frame is dropped here, counted as a
+    // host frame and a host drop, and the FIFO (9 RAMB36: its beat is 643 bits)
+    // is not built. tready still never depends on the host.
+    parameter integer P_HOST_PATH = 1
 ) (
     input  wire                                     clk,
     input  wire                                     rst,
@@ -202,6 +207,17 @@ always @(posedge clk) begin
     else if (host_overflow) host_drop_count_reg <= host_drop_count_reg + 32'd1;
 end
 
+generate if (!P_HOST_PATH) begin : g_no_host
+assign host_tready       = 1'b1;
+assign host_overflow     = host_tvalid && s_axis_rx_tlast;   // a host frame, dropped whole
+assign m_axis_dma_tdata  = {AXIS_IF_DATA_WIDTH{1'b0}};
+assign m_axis_dma_tkeep  = {AXIS_IF_KEEP_WIDTH{1'b0}};
+assign m_axis_dma_tvalid = 1'b0;
+assign m_axis_dma_tlast  = 1'b0;
+assign m_axis_dma_tid    = {AXIS_IF_RX_ID_WIDTH{1'b0}};
+assign m_axis_dma_tdest  = {AXIS_IF_RX_DEST_WIDTH{1'b0}};
+assign m_axis_dma_tuser  = {AXIS_IF_RX_USER_WIDTH{1'b0}};
+end else begin : g_host
 axis_fifo #(
     .DEPTH(P_HOST_FIFO_BYTES),
     .DATA_WIDTH(AXIS_IF_DATA_WIDTH),
@@ -246,6 +262,8 @@ axis_fifo #(
     .status_bad_frame(),
     .status_good_frame()
 );
+end endgenerate
+
 
 endmodule
 

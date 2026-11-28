@@ -11,10 +11,12 @@
  *   wvr_csr                 the CSRs: the Raft variables of Figure 14, ACC_ENABLE, MACs
  *   leader
  *     wvr_proposal_dma_reader + wvr_req_buffer
- *                           requests from the leader's host (SSR's proposal ring; the paper's
- *                           requests come from network clients, see wvr_packet.vh)
- *     wvr_leader            FPGA-AppendEntry and FPGA-ReceiveAppendAck (Figure 4), the packet generator
- *     wvr_retx_ring         the 256 KB retransmission buffer (4.4)
+ *                           requests from the host (SSR's proposal ring; every replica's host
+ *                           proposes, see wvr_packet.vh); a follower's are forwarded to the leader
+ *     wvr_req_buffer (net)  the leader's requests from the followers (REQUEST frames, rev 4)
+ *     wvr_leader            FPGA-AppendEntry and FPGA-ReceiveAppendAck (Figure 4), the packet generator;
+ *                           a follower's: one REQUEST frame per host request
+ *     wvr_retx_ring         the retransmission buffer (4.4): 256 KB, the paper's; a build option
  *   follower
  *     wvr_rx_demux          the packet parser: Raft's UDP frames out of the receive stream
  *     wvr_rx_engine         FPGA-ReceiveAppend (Figure 4); the replies the leader receives
@@ -201,6 +203,10 @@ module wvr_dataplane #
 // ---------------------------------------------------------------- sizes
 localparam integer REQ_SLOTS     = 32;              // requests between the proposal ring and the generator (SSR's 32)
 localparam integer REQ_PTR_W     = 5;
+localparam integer NREQ_SLOTS    = 128;             // the leader's REQUESTs from the followers: 256 KiB
+localparam integer NREQ_PTR_W    = 7;
+localparam integer NREQ_ADDR_W   = 18;
+localparam integer NREQ_SEG_ADDR_W = NREQ_ADDR_W - 7;
 localparam integer PROP_INFLIGHT = 16;              // SSR's reader, as in SSR
 localparam integer NCNT          = 24;
 localparam [DMA_TAG_WIDTH-1:0] TAG_PROP = 0;        // data DMA reads: TAG_PROP | request slot
@@ -220,15 +226,27 @@ reg [95:0] ptp_tod_q = 96'd0;
 always @(posedge clk) ptp_tod_q <= ptp_sync_ts_tod;
 wire [47:0] tod48 = {ptp_tod_q[63:48], ptp_tod_q[47:16]};    // {sec[15:0], ns}
 
+// The retransmission buffer's size, a build option (2026-11-07, E14's buffer
+// study): fpga/Makefile RETX_KB=K defines WVR_RETX_KB (config.tcl, the
+// fileset's verilog_define); without it the paper's 256 KiB. The host reads it
+// back (WVR_REG_RETX_BEATS) to size RETX_SLOTS.
+`ifdef WVR_RETX_KB
+localparam integer RETX_BEATS = `WVR_RETX_KB * 16;
+`else
+localparam integer RETX_BEATS = 4096;
+`endif
+localparam integer RETX_SLOT_W = $clog2(RETX_BEATS / 3 + 1);
+
 // ---------------------------------------------------------------- registers
 wire        cfg_enable, cfg_leader, cfg_prop_flush, cfg_prop_clear;
-wire [7:0]  cfg_node, cfg_count, cfg_quorum;
+wire [7:0]  cfg_node, cfg_count, cfg_quorum, cfg_leader_id;
 wire [15:0] cfg_op, cfg_batch;
 wire [31:0] cfg_term, cfg_load_last_term, cfg_prop_producer, cfg_log_consumer, cfg_cpl_consumer, cfg_batch_timeout;
 wire [47:0] cfg_load_last, cfg_load_commit, cfg_src_mac;
 wire [63:0] cfg_prop_base, cfg_log_base, cfg_cpl_base;
 wire [4:0]  cfg_prop_depth, cfg_log_depth, cfg_cpl_depth;
-wire [10:0] cfg_stage_slots, cfg_retx_slots;
+wire [10:0] cfg_stage_slots;
+wire [RETX_SLOT_W-1:0] cfg_retx_slots;
 wire [8*48-1:0] cfg_peer_mac;
 
 // a run's frame sizes: an APPEND is 128 + OP_BYTES bytes; a log slot is that, in an even number of beats
@@ -253,12 +271,14 @@ wire [31:0] log_staged, log_written, cpl_seq, log_transfers, log_errors;
 wire        log_idle;
 wire [31:0] c_requests, c_commits, c_rejects_in, c_retx_in, c_msg_drops, c_retx_started, c_frames_sent,
             c_tx_appends, c_tx_replies, c_reply_drops, c_rx_appended, c_rx_ignored, c_retx_sent, c_reject_sent,
-            c_rx_no_room, c_rx_bad, c_replies_in;
+            c_rx_no_room, c_rx_bad, c_replies_in, c_nreq_in, c_nreq_drop;
 
 wire running = cfg_leader ? l_running : cfg_enable;
 
 wvr_csr #(
     .APP_ID(APP_ID),
+    .RETX_BEATS(RETX_BEATS),
+    .RETX_SLOT_W(RETX_SLOT_W),
     .REG_ADDR_WIDTH(REG_ADDR_WIDTH),
     .REG_DATA_WIDTH(REG_DATA_WIDTH),
     .REG_STRB_WIDTH(REG_STRB_WIDTH),
@@ -284,6 +304,7 @@ wvr_csr #(
     .o_node_id(cfg_node),
     .o_node_count(cfg_count),
     .o_quorum(cfg_quorum),
+    .o_leader_id(cfg_leader_id),
     .o_op_bytes(cfg_op),
     .o_term(cfg_term),
     .o_load_last_term(cfg_load_last_term),
@@ -318,7 +339,7 @@ wvr_csr #(
     .i_log_producer(log_written),
     .i_cpl_producer(cpl_seq),
     .i_match(l_match),
-    .i_counters({64'd0, log_staged, prop_read_errors, prop_reads, log_errors, log_transfers,
+    .i_counters({c_nreq_drop, c_nreq_in, log_staged, prop_read_errors, prop_reads, log_errors, log_transfers,
                  c_replies_in, c_rx_bad, c_rx_no_room, c_reject_sent, c_retx_sent, c_rx_ignored, c_rx_appended,
                  c_reply_drops, c_tx_replies, c_tx_appends, c_frames_sent, c_retx_started,
                  c_msg_drops, c_retx_in, c_rejects_in, c_commits, c_requests})
@@ -344,7 +365,7 @@ wvr_proposal_dma_reader #(
 ) proposal_dma_reader_inst (
     .clk(clk),
     .rst(rst),
-    .i_enable(l_running),
+    .i_enable(running),            // a follower's host proposes too (forwarded)
     .i_flush(cfg_prop_flush),
     .i_clear_error(cfg_prop_clear),
     .i_ring_base(cfg_prop_base),
@@ -388,7 +409,8 @@ wvr_proposal_dma_reader #(
 
 wire [511:0]         rq_data;
 wire                 rq_valid, rq_ready, rq_last, rq_start, rq_release;
-wire [REQ_PTR_W-1:0] rq_slot, req_head;
+wire [NREQ_PTR_W-1:0] rq_slot;
+wire [REQ_PTR_W-1:0] req_head;
 wire [5:0]           rq_beats;
 
 wvr_req_buffer #(
@@ -427,13 +449,73 @@ wvr_req_buffer #(
     .dma_ram_wr_cmd_ready(data_dma_ram_wr_cmd_ready),
     .dma_ram_wr_done(data_dma_ram_wr_done),
     .i_rd_start(rq_start),
-    .i_rd_slot(rq_slot),
+    .i_rd_slot(rq_slot[REQ_PTR_W-1:0]),
     .i_rd_beats(rq_beats),
     .o_rd_busy(),
     .o_rd_data(rq_data),
     .o_rd_valid(rq_valid),
     .i_rd_ready(rq_ready),
     .o_rd_last(rq_last)
+);
+
+// ---- the leader's requests from the followers: REQUEST frames, written by
+// wvr_rx_engine beat by beat into the slot the buffer would reserve next
+// (nothing else reserves in it) and handed over whole: reserve and done in
+// one pulse. The RAM takes a write in the cycle it is given, so the beats are
+// in place before the slot can be read.
+wire                  nreq_room, nreq_wvalid, nreq_commit;
+wire [511:0]          nreq_wdata;
+wire [5:0]            nreq_wbeat;
+wire [NREQ_PTR_W-1:0] nreq_slot, nreq_head;
+wire [NREQ_PTR_W:0]   nreq_retained;
+wire [511:0]          nrq_data;
+wire                  nrq_valid, nrq_ready, nrq_last, nrq_start, nrq_release;
+wire [NREQ_SEG_ADDR_W-1:0] nreq_row = {nreq_slot, 4'd0} + (nreq_wbeat >> 1);
+
+wvr_req_buffer #(
+    .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
+    .RAM_ADDR_WIDTH(NREQ_ADDR_W),
+    .RAM_SEG_COUNT(RAM_SEG_COUNT),
+    .RAM_SEG_DATA_WIDTH(RAM_SEG_DATA_WIDTH),
+    .RAM_SEG_BE_WIDTH(RAM_SEG_BE_WIDTH),
+    .RAM_SEG_ADDR_WIDTH(NREQ_SEG_ADDR_W),
+    .RAM_PIPELINE(RAM_PIPELINE),
+    .PROPOSAL_SLOT_BYTES(2048),
+    .PROPOSAL_SLOT_COUNT(NREQ_SLOTS),
+    .SLOT_PTR_WIDTH(NREQ_PTR_W)
+) net_req_buffer_inst (
+    .clk(clk),
+    .rst(rst),
+    .o_resv_ready(nreq_room),
+    .o_resv_slot(nreq_slot),
+    .o_resv_addr(),
+    .i_resv(nreq_commit),
+    .i_done(nreq_commit),
+    .i_done_slot(nreq_slot),
+    .o_commit(),
+    .o_settled(),
+    .i_rewind(1'b0),
+    .i_flush(1'b0),
+    .i_hold(1'b0),
+    .i_clear(clear),
+    .i_release(nrq_release),
+    .o_retained(nreq_retained),
+    .o_head_slot(nreq_head),
+    .dma_ram_wr_cmd_be(nreq_wbeat[0] ? {{RAM_SEG_BE_WIDTH{1'b1}}, {RAM_SEG_BE_WIDTH{1'b0}}}
+                                     : {{RAM_SEG_BE_WIDTH{1'b0}}, {RAM_SEG_BE_WIDTH{1'b1}}}),
+    .dma_ram_wr_cmd_data({nreq_wdata, nreq_wdata}),
+    .dma_ram_wr_cmd_addr({nreq_row, nreq_row}),
+    .dma_ram_wr_cmd_valid(nreq_wvalid ? (nreq_wbeat[0] ? 2'b10 : 2'b01) : 2'b00),
+    .dma_ram_wr_cmd_ready(),
+    .dma_ram_wr_done(),
+    .i_rd_start(nrq_start),
+    .i_rd_slot(rq_slot),
+    .i_rd_beats(rq_beats),
+    .o_rd_busy(),
+    .o_rd_data(nrq_data),
+    .o_rd_valid(nrq_valid),
+    .i_rd_ready(nrq_ready),
+    .o_rd_last(nrq_last)
 );
 
 wire         log_room;
@@ -448,7 +530,7 @@ wire [31:0]  ack_term;
 wire [47:0]  ack_index;
 
 wvr_leader #(
-    .SLOT_PTR_W(REQ_PTR_W)
+    .SLOT_PTR_W(NREQ_PTR_W)
 ) leader_inst (
     .clk(clk),
     .rst(rst),
@@ -464,9 +546,10 @@ wvr_leader #(
     .i_op_bytes(cfg_op),
     .i_src_mac(cfg_src_mac),
     .i_peer_mac(cfg_peer_mac),
+    .i_leader_id(cfg_leader_id),
     .o_clear(),
     .i_req_avail(req_retained != {(REQ_PTR_W+1){1'b0}}),
-    .i_req_slot(req_head),
+    .i_req_slot({{(NREQ_PTR_W-REQ_PTR_W){1'b0}}, req_head}),
     .o_rd_start(rq_start),
     .o_rd_slot(rq_slot),
     .o_rd_beats(rq_beats),
@@ -475,6 +558,14 @@ wvr_leader #(
     .i_rd_last(rq_last),
     .o_rd_ready(rq_ready),
     .o_release(rq_release),
+    .i_nreq_avail(nreq_retained != {(NREQ_PTR_W+1){1'b0}}),
+    .i_nreq_slot(nreq_head),
+    .o_nrd_start(nrq_start),
+    .i_nrd_data(nrq_data),
+    .i_nrd_valid(nrq_valid),
+    .i_nrd_last(nrq_last),
+    .o_nrd_ready(nrq_ready),
+    .o_nrelease(nrq_release),
     .i_log_room(log_room),
     .o_log_valid(l_log_valid),
     .o_log_data(l_log_data),
@@ -500,6 +591,7 @@ wvr_leader #(
     .o_commit(l_commit),
     .o_match(l_match),
     .o_cnt_requests(c_requests),
+    .o_cnt_net_requests(),
     .o_cnt_commits(c_commits),
     .o_cnt_rejects(c_rejects_in),
     .o_cnt_retx(c_retx_in),
@@ -509,7 +601,10 @@ wvr_leader #(
 wire         tx_ring_valid, tx_ring_ready, tx_ring_last;
 wire [511:0] tx_ring_data;
 
-wvr_retx_ring retx_ring_inst (
+wvr_retx_ring #(
+    .BEATS(RETX_BEATS),
+    .SLOT_W(RETX_SLOT_W)
+) retx_ring_inst (
     .clk(clk),
     .rst(rst),
     .i_clear(clear),
@@ -576,13 +671,20 @@ wvr_rx_engine #(
     .o_ack_src(ack_src),
     .o_ack_term(ack_term),
     .o_ack_index(ack_index),
+    .i_nreq_room(nreq_room),
+    .o_nreq_wvalid(nreq_wvalid),
+    .o_nreq_wdata(nreq_wdata),
+    .o_nreq_wbeat(nreq_wbeat),
+    .o_nreq_commit(nreq_commit),
     .o_cnt_appended(c_rx_appended),
     .o_cnt_ignored(c_rx_ignored),
     .o_cnt_retx_req(c_retx_sent),
     .o_cnt_rejected(c_reject_sent),
     .o_cnt_no_room(c_rx_no_room),
     .o_cnt_bad(c_rx_bad),
-    .o_cnt_replies_in(c_replies_in)
+    .o_cnt_replies_in(c_replies_in),
+    .o_cnt_req_in(c_nreq_in),
+    .o_cnt_req_drop(c_nreq_drop)
 );
 
 wire [511:0] wtx_tdata;

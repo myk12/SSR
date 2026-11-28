@@ -78,7 +78,7 @@ OFF_LAST_FRAG_TS = 52     # when the round's latest peer fragment was counted
 OFF_LAST_CTRL_TS = 56     # when the latest witness for the round was taken
 OFF_KIND = 60             # 0 commit, or KIND_HALT / KIND_LEAVE / KIND_JOIN (ssr_verdict.vh)
 OFF_REASON = 61           # halt reason, or LEAVE_*
-OFF_USED_SET = 62         # the sound set the decision compared under
+OFF_USED_SET = 62         # the sound set the decision was taken under = the one our sent ack was zeroed by (count_ack.md 13)
 OFF_RESERVED = 63
 
 RESERVED_BYTES = 1

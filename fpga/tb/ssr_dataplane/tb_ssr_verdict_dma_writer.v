@@ -18,10 +18,9 @@
  *   fence_open = 1'b1                                   V2 fails (record before the pages)
  *   be64 -> identity                                    V1 fails (byte order)
  *   seq_reg not incremented                             V3 fails (all records at entry 0)
- *   ring_offset: whole seq, not seq mod D               V8 fails (falls off the ring)
+ *   ring_addr: whole seq, not seq mod D                 V8 fails (falls off the ring)
  *   q_full = 1'b0                                       V4 fails (overflow never counted)
- *   cpl_hit without the tag compare                     V6 fails (a stray completes us)
- *   cpl_err not counted                                 V5 fails
+ *   cpl_hit = 1'b1                                      V6 fails (the next record does not wait)
  *   present_set <= i_q_present without the hit gate     V7 fails
  *   S_IDLE: drop the i_enable term                      V9 fails
  *   read port: gs*RAM_SEG_DATA_WIDTH -> 0               V1 fails (segment 1 never answers)
@@ -118,7 +117,7 @@ reg  [47:0] ptp_tod    = {16'd9, 32'd123_456_789};
 reg  [31:0] last_ctrl  = 32'h8000_0303;
 reg  [31:0] last_frag  = 32'h8000_0202;
 reg  [31:0] landed     = 32'h8000_0101;
-wire [31:0] record_count, err_count, overflow_count, stale_count;
+wire [31:0] record_count, overflow_count, stale_count;
 
 ssr_verdict_dma_writer #(
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH), .DMA_LEN_WIDTH(DMA_LEN_WIDTH), .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
@@ -143,11 +142,10 @@ ssr_verdict_dma_writer #(
     .m_axis_dma_write_desc_ram_addr(desc_ram_addr), .m_axis_dma_write_desc_len(desc_len),
     .m_axis_dma_write_desc_tag(desc_tag), .m_axis_dma_write_desc_valid(desc_valid),
     .m_axis_dma_write_desc_ready(desc_ready),
-    .s_axis_dma_write_desc_status_tag(cpl_tag), .s_axis_dma_write_desc_status_error(cpl_err),
     .s_axis_dma_write_desc_status_valid(cpl_valid),
     .dma_ram_rd_cmd_addr(rd_addr), .dma_ram_rd_cmd_valid(rd_valid), .dma_ram_rd_cmd_ready(rd_ready),
     .dma_ram_rd_resp_data(rd_data), .dma_ram_rd_resp_valid(rd_resp_valid), .dma_ram_rd_resp_ready(rd_resp_ready),
-    .o_seq(seq), .o_record_count(record_count), .o_err_count(err_count),
+    .o_seq(seq), .o_record_count(record_count),
     .o_overflow_count(overflow_count), .o_stale_count(stale_count)
 );
 
@@ -297,7 +295,7 @@ initial begin
     check_record(64'd10, 64'd0, 8'b011, 8'b011, q_frag);
     check(record_count == 32'd0 && seq == 64'd0, "nothing is counted until the completion");
     complete(TAG, 4'd0);
-    check(record_count == 32'd1 && seq == 64'd1 && err_count == 32'd0, "one record, seq 1");
+    check(record_count == 32'd1 && seq == 64'd1, "one record, seq 1");
 
     $display("---- V2  the fence: no record while the round's pages are in flight");
     unit_idle[11 % UNIT_COUNT] = 1'b0;
@@ -349,20 +347,22 @@ initial begin
     repeat (10) @(posedge clk); #1;
     check(desc_seen == 9 && record_count == 32'd9, "exactly four records for four queued decisions");
 
-    $display("---- V5  a DMA error is counted; the writer moves on");
+    // (V5, a DMA error, is gone: Corundum's write engine reports none, rev111)
+    $display("---- V5  a completion counts the record and advances seq");
     commit(64'd30, 8'b111);
     wait_desc(10);
     fetch_record;
-    complete(TAG, 4'd3);
-    check(err_count == 32'd1 && record_count == 32'd10 && seq == 64'd10, "error counted, record counted, seq advanced");
+    complete(TAG, 4'd0);
+    check(record_count == 32'd10 && seq == 64'd10, "record counted, seq advanced");
 
-    $display("---- V6  a completion with someone else's tag is not ours");
+    // (until rev110p also: a completion with another tag is not ours. The
+    // control DMA carries only these records, so there is no other tag.)
+    $display("---- V6  the next record waits for the completion");
     commit(64'd31, 8'b111);
     wait_desc(11);
     fetch_record;
-    complete(TAG ^ 13'h0001, 4'd0);
     repeat (5) @(posedge clk); #1;
-    check(record_count == 32'd10, "a stray completion does not complete our record");
+    check(record_count == 32'd10, "no completion, no record");
     commit(64'd32, 8'b111);
     repeat (10) @(posedge clk); #1;
     check(desc_seen == 11, "and the next record still waits");
