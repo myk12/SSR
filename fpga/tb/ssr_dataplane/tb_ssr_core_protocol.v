@@ -93,7 +93,6 @@ localparam integer QUORUM = (NODE_COUNT >> 1) + 1;
 
 localparam [3:0] HALT_NONE               = 4'd0;
 localparam [3:0] HALT_NO_AGREED_ROW      = 4'd1;
-localparam [3:0] HALT_SOUND_SET_GREW     = 4'd5;
 localparam [3:0] HALT_TIME_FAULT         = 4'd6;
 
 // -------------------------------------------------------------------------
@@ -422,7 +421,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_prop_consumer('0), .i_prop_fetch('0), .i_prop_inflight('0), .i_prop_next('0), .i_prop_reads('0),
         .i_prop_read_errors('0), .i_unit_idle('0), .i_tag_high_water('0), .i_verdict_seq('0),
         .i_tx_ctrl_frames('0), .i_tx_pay_frames('0), .i_tx_empty('0), .i_tx_overrun('0),
-        .i_tx_missed('0), .i_tx_host_frames('0), .i_tx_cpl_count('0), .i_tx_cpl_ts('0), .i_rx_frames('0),
+        .i_tx_missed('0), .i_tx_host_frames('0), .i_rx_frames('0),
         .i_rx_accept('0), .i_rx_ctrl('0), .i_rx_malformed('0), .i_rx_ctrl_late('0),
         .i_rx_window_drop('0), .i_rx_member_drop('0), .i_rx_sound_drop('0), .i_rx_run_drop('0),
         .i_rx_round_drop('0), .i_rx_stall('0), .i_rx_host_frames('0), .i_rx_ack_disagree('0), .i_stage_push('0),

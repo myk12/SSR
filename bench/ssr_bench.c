@@ -161,6 +161,7 @@ struct opts {
 	int workers;                /* threads for the peers' requests (zero-copy, no --out); -1: 2 then, else 0 */
 	double lead_in_ms;          /* spinning before the first request (--lead-in-ms, default 300) */
 	uint64_t out_min_ns;        /* --out-min-ns N: CSV lines only for requests of t6 - t0 >= N (the tail alone) */
+	uint32_t out_every;         /* --out-every N: CSV lines only for requests whose seq is a multiple of N */
 };
 
 static struct opts o = {
@@ -530,8 +531,13 @@ static void csv_line(uint32_t node, uint32_t seq, uint64_t round, const uint64_t
 	 * shape (workers, no CSV load) and the lines are rare enough for a lock among the writers */
 	if (o.out_min_ns && (!t[0] || t[6] - t[0] < o.out_min_ns))
 		return;
+	/* --out-every (2026-11-22, the breakdown at 90 % load): a sample by the sender's seq, which says nothing
+	 * about the request's latency, so the sample is unbiased; the CSV writer keeps ~2 M lines/s, a node at 90 %
+	 * of 2 us, D = 2 sees ~8 M peer requests/s. Same lock and workers as --out-min-ns. */
+	if (o.out_every > 1 && seq % o.out_every)
+		return;
 	static pthread_mutex_t csv_lock = PTHREAD_MUTEX_INITIALIZER;
-	if (o.out_min_ns)
+	if (o.out_min_ns || o.out_every > 1)
 		pthread_mutex_lock(&csv_lock);
 	len = snprintf(line, sizeof line, "%u,%u,%" PRIu64, node, seq, round);
 	for (i = 0; i < CSV_T; i++)
@@ -550,7 +556,7 @@ static void csv_line(uint32_t node, uint32_t seq, uint64_t round, const uint64_t
 		__sync_synchronize();
 		csv_head = head + len;
 	}
-	if (o.out_min_ns)
+	if (o.out_min_ns || o.out_every > 1)
 		pthread_mutex_unlock(&csv_lock);
 }
 
@@ -674,7 +680,7 @@ static void on_event(const struct ssr_record *r)
 }
 
 /* --series: what this node's application saw committed, round by round, for
- * the failure experiments' throughput plots (scripts/e5_plot.py): per round
+ * the failure experiments' throughput plots (scripts/fo_cmp_plot.py): per round
  * one byte of commit set, then each node's committed request count; 0xff in
  * the first byte = this node committed nothing for that round (it was out, or
  * the round was the activation's quiet one). Indexed by round - the first
@@ -1574,7 +1580,7 @@ static void usage(const char *p)
 {
 	fprintf(stderr,
 		"usage: %s [--dev /dev/ssr0] [--mode zc|copy|copyfast|copybusy|copybatch] [--activate RUN --membership M [--rounds-ahead N]]\n"
-		"          [--count N] [--seconds S] [--interval-us U | --interval-ns N] [--poisson] [--burst K] [--fail-fast] [--out FILE.csv] [--series FILE] [--series-ms FILE] [--loghash FILE] [--verbose] [--cpu C]\n"
+		"          [--count N] [--seconds S] [--interval-us U | --interval-ns N] [--poisson] [--burst K] [--fail-fast] [--out FILE.csv [--out-every N]] [--series FILE] [--series-ms FILE] [--loghash FILE] [--verbose] [--cpu C]\n"
 		"          [--workers N]\n"
 		"  runs until ^C, --count N requests or --seconds S, one line of rates and percentiles a second,\n"
 		"  then the whole run's distributions and one SUMMARY line; an interval is open loop (a full ring\n"
@@ -1594,7 +1600,7 @@ int main(int argc, char **argv)
 		{ "membership", 1, 0, 'M' }, { "rounds-ahead", 1, 0, 'r' }, { "count", 1, 0, 'c' },
 		{ "interval-us", 1, 0, 'i' }, { "interval-ns", 1, 0, 'I' }, { "seconds", 1, 0, 'S' }, { "poisson", 0, 0, 'P' }, { "burst", 1, 0, 'K' }, { "out", 1, 0, 'o' },
 		{ "verbose", 0, 0, 'v' }, { "monitor", 1, 0, 'w' }, { "cpu", 1, 0, 'C' }, { "series", 1, 0, 'Z' }, { "series-ms", 1, 0, 'Q' }, { "fail-fast", 0, 0, 'F' }, { "hist", 1, 0, 'H' },
-		{ "enable", 0, 0, 'e' }, { "workers", 1, 0, 'W' }, { "lead-in-ms", 1, 0, 'L' }, { "out-min-ns", 1, 0, 'T' }, { "loghash", 1, 0, 'G' }, { 0, 0, 0, 0 },
+		{ "enable", 0, 0, 'e' }, { "workers", 1, 0, 'W' }, { "lead-in-ms", 1, 0, 'L' }, { "out-min-ns", 1, 0, 'T' }, { "out-every", 1, 0, 'Y' }, { "loghash", 1, 0, 'G' }, { 0, 0, 0, 0 },
 	};
 	int c, ret;
 	pthread_t consumer, csv_thread, rep_thread, clk_tid;
@@ -1633,15 +1639,16 @@ int main(int argc, char **argv)
 		case 'W': o.workers = atoi(optarg); break;
 		case 'L': o.lead_in_ms = atof(optarg); break;
 		case 'T': o.out_min_ns = strtoull(optarg, NULL, 0); break;
+		case 'Y': o.out_every = strtoul(optarg, NULL, 0); break;
 		default: usage(argv[0]);
 		}
 	}
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	if (o.workers < 0)
-		o.workers = (!o.out || o.out_min_ns) && !o.monitor_s ? 2 : 0;
-	if (o.workers && ((o.out && !o.out_min_ns) || o.monitor_s)) {
-		fprintf(stderr, "--workers: not with --out (unless --out-min-ns) or --monitor\n");
+		o.workers = (!o.out || o.out_min_ns || o.out_every > 1) && !o.monitor_s ? 2 : 0;
+	if (o.workers && ((o.out && !o.out_min_ns && o.out_every <= 1) || o.monitor_s)) {
+		fprintf(stderr, "--workers: not with --out (unless --out-min-ns or --out-every) or --monitor\n");
 		return 2;
 	}
 	if (o.workers > MAX_WORKERS) {

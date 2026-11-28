@@ -3,7 +3,7 @@ locks relayed, the early stopping of POPUC (min(f + 2, t + 1) rounds). The model
 are test_scar_cluster.py's."""
 import cocotb
 
-from test_scar_cluster import Cluster, run, R_STATUS, K_DECIDE
+from test_scar_cluster import Cluster, run, R_STATUS, K_DECIDE, K_HALT, rejoin, check_rejoined
 
 
 @cocotb.test()
@@ -72,4 +72,34 @@ async def f2_two_crashes(dut):
         for p in c.nodes[:3]:
             c.check_requests(p, 15, nd)
     sts = [await nd.rd_reg(R_STATUS) for nd in c.nodes[:3]]
+    assert all(not s & 4 for s in sts), [hex(s) for s in sts]
+
+
+@cocotb.test()
+async def f3_rejoin(dut):
+    """t10's rejoin at t = 2: node 4 goes silent and crashes, then rejoins (CONTROL.join). With one
+    process missing an instance takes three rounds (f1), so its estimate of the next instance's start
+    counts three rounds, not two; it must start that instance together with the others."""
+    cut = {"on": False, "rx": False}
+    c = Cluster(dut, n=5, seed=14, latency=60)
+    c.drop = lambda s, d, f: (cut["on"] and s == 4) or (cut["rx"] and d == 4)
+    await c.start(round_ns=1600)
+    await run(c, {k: 5 for k in range(5)})
+    cut["on"] = True
+    await run(c, {k: 6 for k in range(4)}, count_at=c.nodes[:4], limit=400000)
+    await c.until(lambda: c.nodes[4].recs and c.nodes[4].recs[-1]["kind"] == K_HALT, 40000, "node 4 halts")
+    cut["rx"] = True
+    await c.cycles(c.latency + 100)
+    nd = c.nodes[4]
+    first = await rejoin(c, nd, start_cut_off=lambda: cut.update(on=False, rx=False))
+    await c.cycles(c.rnd.randint(0, 900))
+    await run(c, {k: 8 for k in range(5)}, count_from=list(range(5)), count_at=c.nodes[:4], limit=400000)
+    await c.until(lambda: sum(1 for i, k, v in nd.delivered() if k == 4) >= 5 + 8, 80000,
+                  "node 4's new requests delivered at node 4")
+    j = check_rejoined(c, nd, first, 8)
+    later = [r for r in c.nodes[0].decisions() if r["inst"] > j + 1]
+    assert later and all(r["round"] == 2 for r in later), [(r["inst"], r["round"]) for r in later][:8]
+    cn = [await x.counters() for x in c.nodes]
+    dut._log.info("node 4 back at instance %d, catchups %s", j, [x["catchups"] for x in cn])
+    sts = [await x.rd_reg(R_STATUS) for x in c.nodes]
     assert all(not s & 4 for s in sts), [hex(s) for s in sts]

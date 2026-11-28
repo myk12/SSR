@@ -23,8 +23,8 @@
  *   receive
  *     ssr_rx_demux             ethertype 0x88B5 -> SSR, everything else -> host
  *     ssr_rx_engine            the header ladder, the ack rung: trusted peers, payload
- *     ssr_payload_stage        256 slots of received frames on their way to the host
- *     ssr_payload_dma_writer   a staged frame -> one DMA write to its host page
+ *     ssr_fragment_stage        256 slots of received frames on their way to the host
+ *     ssr_fragment_dma_writer   a staged frame -> one DMA write to its host page
  *     ssr_dma_tag_pool         tags for those writes, and the per-round fence
  *     ssr_presence_tracker     how many fragments we hold of each node -> our ack vector
  *     ssr_verdict_dma_writer   the 64-byte verdict record, fenced behind its pages
@@ -44,7 +44,7 @@
  *
  *   port -> ssr_rx_demux -> ssr_rx_engine -+-> ssr_core             (trusted peers)
  *                                          +-> ssr_presence_tracker (fragment counts)
- *                                          +-> ssr_payload_stage -> ssr_payload_dma_writer -> host pages
+ *                                          +-> ssr_fragment_stage -> ssr_fragment_dma_writer -> host pages
  *   ssr_core -> ssr_verdict_dma_writer -> host record, fenced behind the pages
  *
  *   The two writers use the two DMA paths Corundum gives an app block. Pages
@@ -100,7 +100,7 @@ module ssr_dataplane #
     parameter DMA_LEN_WIDTH = 16,
     parameter DMA_TAG_WIDTH = 13,
     parameter RAM_SEL_WIDTH = 1,
-    parameter RAM_ADDR_WIDTH = 19,
+    parameter RAM_ADDR_WIDTH = 18,
     parameter RAM_SEG_COUNT = 2,
     // One segment is one 512-bit frame beat; a RAM row is RAM_SEG_COUNT of
     // them side by side (1024 bits on the AU200's Gen3 x16).
@@ -167,10 +167,11 @@ module ssr_dataplane #
     // ---- speculative delivery ----
     // Slots in the receive staging RAM, one frame each: the whole of a
     // round's arrivals from every peer, (N-1) x frags_per_round, while PCIe
-    // drains them. 256 x 1 KiB = 256 KiB of the 2^19 RAM address space
-    // (config.tcl RAM_ADDR_WIDTH): (N-1) x 79 = 158 at the 16 us round, N = 3;
-    // a pipelined round holds D x that (D + 1 with x past the settle,
-    // docs/pipeline.md).
+    // drains them. 256 x 1 KiB = 256 KiB, the whole 2^18 RAM address space
+    // (config.tcl RAM_ADDR_WIDTH). A pipelined round holds D x that (D + 1 with
+    // x past the settle, docs/pipeline.md): the most any configuration in use
+    // needs is 2 x 45 x 2 = 180 (8 us, D = 2). The slot count costs nothing in
+    // URAM: the RAM is two 512-bit segments, 16 URAM at any depth to 512 slots.
     parameter P_PAY_SLOT_COUNT      = 256,
     // Rounds ssr_presence_tracker holds, and the modulus of the DMA fence. At
     // least D+1 - round R is decided at round R+D's control deadline - and a
@@ -186,6 +187,11 @@ module ssr_dataplane #
     // (64 pages, 64 rounds).
     parameter P_REGION_SHIFT_MAX    = 17,
     parameter P_HOST_DEPTH_LOG2_MAX = 12,
+    // The most nodes this build serves, 2..8 (LIMITS2[31:24]): the frame format
+    // has eight (the ack vector's bytes), the per-node state only what a build
+    // needs. The benches build 8 (and 128-page regions); the AU200 build 6 and
+    // 64 pages (mqnic_app_block: every configuration the paper runs).
+    parameter P_NODE_MAX            = 8,
     parameter P_REGION_SHIFT        = 16,
     parameter P_HOST_DEPTH_LOG2     = 6,
     // log2 of the host verdict ring, in records: 4096 x 64 B = 256 KiB, 32 ms
@@ -194,14 +200,11 @@ module ssr_dataplane #
     // Proposal DMA reads outstanding at once. A read measured ~2.5 us doorbell
     // to data; a 32 us round sent 86 fragments (rev104, 2 KiB), 2.7 per us,
     // so sixteen in flight. At most RAM_BUFF_SLOT_COUNT.
-    parameter P_PROP_MAX_INFLIGHT   = 16,
-    // THE PIPELINE (docs/pipeline.md), a build option. The deepest D the
-    // control plane may set in CFG_PIPE_DEPTH: round R's fragments may arrive
-    // until the boundary into R+D and R is decided at R+D's control deadline.
-    // 1 builds the round without a pipeline (D is the constant 1 and the logic
-    // for more folds away); at most 3, the rounds ssr_presence_tracker holds
-    // (P_ROUND_DEPTH) less one.
-    parameter P_PIPE_MAX_DEPTH      = 1
+    parameter P_PROP_MAX_INFLIGHT   = 16
+    // (THE PIPELINE, docs/pipeline.md, is always built: CFG_PIPE_DEPTH = D may
+    // be 1..3, the rounds ssr_presence_tracker holds (P_ROUND_DEPTH) less one.
+    // Until rev111 the parameter P_PIPE_MAX_DEPTH, 1 building the round without
+    // a pipeline.)
 )
 (
     input  wire                                     clk,
@@ -495,7 +498,7 @@ wire [AXIS_IF_RX_USER_WIDTH-1:0]        axis_cons_rx_tuser;
 wire        rx_valid;
 wire [7:0]  rx_node_id;
 
-// ssr_rx_engine -> ssr_payload_stage: the payload, tagged with whose it is.
+// ssr_rx_engine -> ssr_fragment_stage: the payload, tagged with whose it is.
 wire        rx_pl_sof, rx_pl_valid, rx_pl_last, rx_pl_ready;
 wire        rx_pl_commit, rx_pl_drop;
 wire [7:0]  rx_pl_node_id;
@@ -504,7 +507,7 @@ wire [15:0] rx_pl_len;
 wire [AXIS_IF_DATA_WIDTH-1:0] rx_pl_data;
 
 wire [15:0] rx_pl_frag_idx;
-// The header beat, valid with rx_pl_sof. ssr_payload_stage stages it as beat 0 of
+// The header beat, valid with rx_pl_sof. ssr_fragment_stage stages it as beat 0 of
 // the slot; it has no other consumer.
 wire [AXIS_IF_DATA_WIDTH-1:0] rx_pl_hdr_data;
 
@@ -513,24 +516,23 @@ wire [AXIS_IF_DATA_WIDTH-1:0] rx_pl_hdr_data;
 wire [63:0] pres_prev_ack;
 
 wire [31:0] rx_frame_count, rx_accept_count, rx_ctrl_count, rx_ack_disagree_count;
-wire [31:0] rx_foreign_count, rx_malformed_count;
+wire [31:0] rx_malformed_count;
+wire        rx_foreign_seen;
 wire [31:0] rx_window_drop_count, rx_ctrl_late_count, rx_member_drop_count, rx_sound_drop_count;
 wire [31:0] rx_run_drop_count, rx_round_drop_count, rx_stall_count;
 
 // ---- speculative delivery: the counters the delivery block reads ----
-wire [31:0] stage_push_count, stage_full_count, stage_oversize_count;
-wire [31:0] stage_overlap_count, stage_len_mismatch_count;
-wire [31:0] pay_desc_count, pay_cpl_count, pay_err_count, pay_starve_count, pay_stray_count;
+wire [31:0] stage_push_count, stage_full_count;
+wire        stage_oversize_seen, stage_overlap_seen, stage_len_mismatch_seen;
+wire [31:0] pay_desc_count, pay_cpl_count, pay_starve_count;
 wire [$clog2(P_DMA_TAG_COUNT+1)-1:0] pay_high_water;
 wire [P_ROUND_DEPTH-1:0] pay_unit_idle;
-wire [31:0] pres_late_count, pres_err_count, pres_err_miss_count;
+wire [31:0] pres_late_count;
 wire [63:0] verdict_seq;
-wire [31:0] verdict_record_count, verdict_err_count, verdict_overflow_count, verdict_stale_count;
+wire [31:0] verdict_record_count, verdict_overflow_count, verdict_stale_count;
 
 // ---- ssr_tx_mux: the last SSR completion, and its counters ----
-wire [PTP_TS_WIDTH-1:0] ssr_cpl_ts;
-wire [95:0]             ssr_cpl_ts_96 = ssr_cpl_ts;   // zero-extended for TX_CPL_TS_0..2
-wire [31:0] ssr_cpl_count, mux_dma_frames;
+wire [31:0] ssr_cpl_ns, mux_dma_frames;
 
 // --------------------------------------------------------------
 //                 Consensus Core
@@ -694,18 +696,33 @@ always @(posedge clk) begin
 end
 wire [47:0] core_ptp_tod_sec = ptp_tod_q[95:48];
 wire [31:0] core_ptp_tod_ns  = ptp_tod_q[47:16];
+// THE PRODUCT BUILD (SSR_PRODUCT; fpga/Makefile PRODUCT=1, docs/product_build.md)
+// leaves out what only measures: every latency stamp (the probe header's stamps
+// in the payload, decide_ts / landed_ts / last_frag_ts / last_ctrl_ts in the
+// verdict record, the doorbell FIFO behind t_db, ssr_probe) and
+// port 0's host path (ssr_rx_demux drops every frame that is not SSR's). The
+// stamps are cut where they leave the dataplane - into the payload, the record
+// and the CSR - so synthesis removes every register and RAM that only fed them;
+// the register map, the record layout and the protocol stay as they are, and the
+// fields read 0. Without the define this build is the research build, unchanged.
+`ifdef SSR_PRODUCT
+localparam P_STAMPS = 0;
+`else
+localparam P_STAMPS = 1;
+`endif
 // The latency probes' clock: {sec[15:0], ns[31:0]} of the ToD, and the ns of
 // the relative clock (the base the MAC's frame timestamps are in).
 wire [47:0] probe_tod    = {ptp_tod_q[63:48], ptp_tod_q[47:16]};
 wire [31:0] probe_rel_ns = ptp_rel_q[47:16];
-wire [47:0] tx_ctrl_tod, buf_tx_tod;
+wire [31:0] tx_ctrl_ns;
+wire [47:0] buf_tx_tod;
 wire [31:0] buf_tx_db, buf_tx_issue;            // the slot's ts_db and ts_issue, stamps
 wire        probe_rx_valid, ssr_cpl_pulse;
 wire [7:0]  probe_rx_node;
-wire [47:0] probe_rx_tod;
+wire [31:0] probe_rx_ns;
 wire [31:0] probe_rx_pipe;
-wire [47:0] tx_mac_tod;
-wire [8*48-1:0] rx_mac_tod, rx_ladder_tod;
+wire [31:0] tx_mac_ns;
+wire [8*32-1:0] rx_mac_ns, rx_ladder_ns;
 
 wire        core_tx_start_pulse;   // the whole transmit interface from the core
 wire [63:0] core_tx_round_id;
@@ -740,8 +757,51 @@ wire [7:0]  core_event_reason, core_event_set, core_event_witness, core_event_us
 wire [63:0] core_event_round_id, core_event_row;
 wire [31:0] core_event_run_id;
 
+// THE ACK VECTOR WE SEND, and the one every peer's must equal (docs/count_ack.md
+// section 13). Entry k is
+//     0 (bottom)              k outside our sound set in force
+//     count(k) + 1            k a member: its heartbeat (our control frame or its
+//                             own, always counted) plus its fragments we hold
+//                             (for ourselves: those we sent)
+// so a member's entry is never 0, and two vectors are equal exactly when the two
+// senders believe the same sound set AND hold the same counts of its members:
+// the set needs no byte of its own. (With a plain 0 for "outside" a member that
+// sent nothing would read like an excluded node and two different sets could
+// match; the recovery rule's proof then fails, count_ack.md section 13.)
+// Counts are at most 128 (LIMITS), so count + 1 fits the byte.
+//
+// The set is the one our evaluation of round cur - D - 1 left: that evaluation
+// is at the deadline of the round before this one (deadline + settle < T,
+// ssrd's derive_round), so the set does not move between the boundary and our
+// control frame at x, nor before the deadline that closes the peers' control
+// frames for this round; it moves at this round's evaluation, after the last
+// reader. The counts are final by x - settle (ssr_presence_tracker), and the
+// vector is combinational from the tracker's register and the core's, as the
+// masked compare before it was: ssr_rx_engine judges a frame against the value
+// on its header beat, and a register here would hand it the previous round's
+// vector for a cycle after every boundary (tb_ssr_dataplane's peers, which
+// answer at once, found that). The increment sits on a register-to-compare
+// path beside the frame data, not after it. Two readers: the control frame
+// (ssr_tx_engine) and the witness test (ssr_rx_engine).
+//
+// self_row is the same vector in plain counts (0 outside the set): the halt
+// record's row (ssr_core, read at the evaluation edge, still under the old set).
+// What is committed is the same: ssr_verdict_dma_writer zeroes the tracker's
+// counts by the set the decision was taken under (o_commit_used_set), this one.
+// So records and registers keep plain counts and the host is unchanged.
+wire [63:0] sent_ack;
+wire [63:0] self_row;
+genvar sa;
+generate
+    for (sa = 0; sa < 8; sa = sa + 1) begin : g_sent_ack
+        assign self_row[sa*8 +: 8] = pres_prev_ack[sa*8 +: 8] & {8{core_rx_sound_set[sa]}};
+        assign sent_ack[sa*8 +: 8] = core_rx_sound_set[sa] ? pres_prev_ack[sa*8 +: 8] + 8'd1 : 8'd0;
+    end
+endgenerate
+
 ssr_core #(
-    .P_SETTLE_NS(P_PRESENT_SETTLE_NS)
+    .P_SETTLE_NS(P_PRESENT_SETTLE_NS),
+    .P_NODE_MAX(P_NODE_MAX)
 ) core_inst (
     .clk(clk),
     .rst(rst),
@@ -790,7 +850,7 @@ ssr_core #(
     .o_rx_run_id(core_rx_run_id),
     .o_rx_sound_set(core_rx_sound_set),
 
-    .i_self_ack(pres_prev_ack),
+    .i_self_ack(self_row),
 
     .i_rx_valid(rx_valid),
     .i_rx_node_id(rx_node_id),
@@ -881,20 +941,17 @@ wire                          ssr_tx_tvalid, ssr_tx_tready, ssr_tx_tlast;
 wire [AXIS_IF_TX_USER_WIDTH-1:0] ssr_tx_tuser;
 
 wire [31:0] tx_ctrl_frame_count, tx_pay_frame_count, tx_empty_count;
-wire [31:0] tx_overrun_count, tx_missed_count;
-wire [31:0] tx_len_mismatch_count, tx_oversize_count;
+wire [31:0] tx_overrun_count;
 
 // One of our own fragments left: ssr_presence_tracker counts it as ack[self].
 wire        ssr_local_sent;
 wire [63:0] ssr_local_sent_round;
 
 ssr_tx_engine #(
-    .P_MAX_PAYLOAD_BYTES(SSR_FRAG_BYTES_LOCAL),
     .AXIS_DATA_WIDTH(AXIS_IF_DATA_WIDTH),
     .AXIS_KEEP_WIDTH(AXIS_IF_KEEP_WIDTH),
     .AXIS_USER_WIDTH(AXIS_IF_TX_USER_WIDTH),
     .P_TX_CPL_TAG(SSR_TX_CPL_TAG),
-    .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
     .RAM_SEG_COUNT(RAM_SEG_COUNT),
     .RAM_SEG_DATA_WIDTH(RAM_SEG_DATA_WIDTH)
 ) tx_engine_inst (
@@ -908,7 +965,7 @@ ssr_tx_engine #(
     .i_cfg_pace_period(cfg_pace_period),
     .i_cfg_probe(cfg_probe),
     .i_ptp_tod(probe_tod),
-    .o_tx_ctrl_tod(tx_ctrl_tod),
+    .o_tx_ctrl_ns(tx_ctrl_ns),
 
     .i_tx_start_pulse(core_tx_start_pulse),
     .i_tx_round_id(core_tx_round_id),
@@ -916,14 +973,12 @@ ssr_tx_engine #(
     .i_tx_pay_open(core_tx_pay_open),
     .i_round_open(round_start_pulse),
     .i_tx_pay_pre_open(core_tx_pay_pre_open),
-    .i_tx_ack(pres_prev_ack),
-    .i_tx_sound_set(core_rx_sound_set),
+    .i_tx_ack(sent_ack),
 
     .i_buf_rd_data(proposal_buf_rd_data),
     .i_buf_rd_valid(proposal_buf_rd_valid),
     .o_buf_rd_ready(proposal_buf_rd_ready),
     .i_buf_tx_last(proposal_buf_tx_last),
-    .i_buf_tx_len(proposal_buf_tx_len),
     .i_buf_tx_tod(buf_tx_tod),
     .i_buf_tx_db(buf_tx_db),
     .i_buf_tx_issue(buf_tx_issue),
@@ -941,10 +996,7 @@ ssr_tx_engine #(
     .o_ctrl_frame_count(tx_ctrl_frame_count),
     .o_pay_frame_count(tx_pay_frame_count),
     .o_empty_count(tx_empty_count),
-    .o_overrun_count(tx_overrun_count),
-    .o_missed_count(tx_missed_count),
-    .o_len_mismatch_count(tx_len_mismatch_count),
-    .o_oversize_count(tx_oversize_count)
+    .o_overrun_count(tx_overrun_count)
 );
 
 
@@ -998,11 +1050,8 @@ ssr_tx_mux #(
     .m_axis_tx_cpl_valid(lane_m_tx_cpl_valid),
     .m_axis_tx_cpl_ready(lane_m_tx_cpl_ready),
 
-    .o_ssr_cpl_ts(ssr_cpl_ts),
+    .o_ssr_cpl_ns(ssr_cpl_ns),
     .o_ssr_cpl_pulse(ssr_cpl_pulse),
-    .o_ssr_cpl_count(ssr_cpl_count),
-    .o_ssr_cpl_overrun(),              // i_ssr_cpl_ack is unwired, so this would only count completions
-    .i_ssr_cpl_ack(1'b0),
 
     .o_ssr_frame_count(),              // = TX_CTRL_FRAMES + TX_PAY_FRAMES
     .o_dma_frame_count(mux_dma_frames)
@@ -1179,10 +1228,10 @@ ssr_own_log own_log_inst (
 //
 //   port -> ssr_rx_demux -> ssr_rx_engine -+-> ssr_core      trusted peers
 //                                      +-> ssr_presence_tracker    fragment counts
-//                                      +-> ssr_payload_stage       the bytes
+//                                      +-> ssr_fragment_stage       the bytes
 //                                             |
 //                                             v
-//                                      ssr_payload_dma_writer -> host pages
+//                                      ssr_fragment_dma_writer -> host pages
 //   ssr_core -> ssr_verdict_dma_writer -> host record
 //
 // ssr_rx_engine replaced consensus_rx, which used to parse the frame AND hand the
@@ -1198,7 +1247,6 @@ ssr_own_log own_log_inst (
 
 ssr_rx_engine #(
     .P_MAX_PAYLOAD_BYTES(SSR_FRAG_BYTES_LOCAL),  // == SSR_FRAG_BYTES, checked inside
-    .P_PIPE_MAX_DEPTH(P_PIPE_MAX_DEPTH),
     .P_ETHERTYPE(P_ETHERNET_TYPE),
     .AXIS_DATA_WIDTH(AXIS_IF_DATA_WIDTH),
     .AXIS_KEEP_WIDTH(AXIS_IF_KEEP_WIDTH),
@@ -1219,7 +1267,7 @@ ssr_rx_engine #(
     .i_rel_ns(probe_rel_ns),
     .o_probe_valid(probe_rx_valid),
     .o_probe_node(probe_rx_node),
-    .o_probe_tod(probe_rx_tod),
+    .o_probe_ns(probe_rx_ns),
     .o_probe_pipe(probe_rx_pipe),
 
     .s_axis_tdata(axis_cons_rx_tdata),
@@ -1235,7 +1283,7 @@ ssr_rx_engine #(
     .i_rx_run_id(core_rx_run_id),
     .i_rx_round_id(current_round_id),
     .i_rx_sound_set(core_rx_sound_set),
-    .i_rx_self_ack(pres_prev_ack),
+    .i_rx_self_ack(sent_ack),
 
     .o_rx_valid(rx_valid),
     .o_rx_node_id(rx_node_id),
@@ -1256,7 +1304,7 @@ ssr_rx_engine #(
     .o_frame_count(rx_frame_count),
     .o_accept_count(rx_accept_count),
     .o_ctrl_count(rx_ctrl_count),
-    .o_foreign_count(rx_foreign_count),
+    .o_foreign_seen(rx_foreign_seen),
     .o_malformed_count(rx_malformed_count),
     .o_window_drop_count(rx_window_drop_count),
     .o_ctrl_late_count(rx_ctrl_late_count),
@@ -1273,7 +1321,6 @@ ssr_rx_engine #(
 // small ring, and leaves as one DMA write descriptor. The slot is not reused
 // until that descriptor's completion comes back: Corundum's write engine reads
 // the RAM asynchronously after accepting the descriptor.
-localparam integer PAY_SLOT_PTR_W = (P_PAY_SLOT_COUNT > 1) ? $clog2(P_PAY_SLOT_COUNT) : 1;
 
 wire                        stage_staged;      // a frame was stored, on its commit cycle
 wire                        stage_head_valid;
@@ -1282,12 +1329,10 @@ wire [DMA_LEN_WIDTH-1:0]    stage_head_len;
 wire [63:0]                 stage_head_round_id;
 wire [7:0]                  stage_head_node_id;
 wire [15:0]                 stage_head_frag_idx;
-wire [PAY_SLOT_PTR_W-1:0]   stage_head_slot;
 wire                        stage_head_pop;
 wire                        stage_desc_done;
-wire [PAY_SLOT_PTR_W-1:0]   stage_done_slot;
 
-ssr_payload_stage #(
+ssr_fragment_stage #(
     .AXIS_DATA_WIDTH(AXIS_IF_DATA_WIDTH),
     .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
     .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH),
@@ -1298,7 +1343,7 @@ ssr_payload_stage #(
     .RAM_PIPELINE(RAM_PIPELINE),
     .PAY_SLOT_BYTES(RAM_BUFF_SLOT_BYTES),
     .PAY_SLOT_COUNT(P_PAY_SLOT_COUNT)
-) payload_stage_inst (
+) fragment_stage_inst (
     .clk(clk),
     .rst(rst),
 
@@ -1322,16 +1367,14 @@ ssr_payload_stage #(
     .o_head_round_id(stage_head_round_id),
     .o_head_node_id(stage_head_node_id),
     .o_head_frag_idx(stage_head_frag_idx),
-    .o_head_slot(stage_head_slot),
     .i_head_pop(stage_head_pop),
     .i_desc_done(stage_desc_done),
-    .i_done_slot(stage_done_slot),
 
     .o_push_count(stage_push_count),
     .o_full_count(stage_full_count),
-    .o_oversize_count(stage_oversize_count),
-    .o_overlap_count(stage_overlap_count),
-    .o_len_mismatch_count(stage_len_mismatch_count),
+    .o_oversize_seen(stage_oversize_seen),
+    .o_overlap_seen(stage_overlap_seen),
+    .o_len_mismatch_seen(stage_len_mismatch_seen),
 
     // the data DMA's RAM read port: only pages are read through it
     // (data_dma_ram_rd_cmd_sel is always RAM_SEL_PAYLOAD and not looked at)
@@ -1344,13 +1387,14 @@ ssr_payload_stage #(
 );
 
 // ---------------------------------------------------------------- pages out
-// The payload writer owns the data DMA's write side outright.
+// The payload writer owns the data DMA's write side outright. Corundum's
+// write engine reports its completions in issue order and never an error
+// (dma_if_pcie_wr), so s_axis_data_dma_write_desc_status_error is not read:
+// PAY_ERR, PRES_ERR and PRES_ERR_MISS read 0, and so does FAULT bit 6 (a
+// completion for no live tag). Until rev110p a failed page was withdrawn from
+// the record's present_set (docs/simplify.md, batch 2).
 
-wire        pay_err_valid;
-wire [63:0] pay_err_round_id;
-wire [7:0]  pay_err_node;
-
-ssr_payload_dma_writer #(
+ssr_fragment_dma_writer #(
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH),
     .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
     .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
@@ -1362,9 +1406,8 @@ ssr_payload_dma_writer #(
     .P_HOST_DEPTH_LOG2_MAX(P_HOST_DEPTH_LOG2_MAX),
     .TAG_COUNT(P_DMA_TAG_COUNT),
     .TAG_BASE(DMA_TAG_PAY_BASE),
-    .UNIT_COUNT(P_ROUND_DEPTH),
-    .SLOT_PTR_W(PAY_SLOT_PTR_W)
-) payload_dma_writer_inst (
+    .UNIT_COUNT(P_ROUND_DEPTH)
+) fragment_dma_writer_inst (
     .clk(clk),
     .rst(rst),
 
@@ -1381,15 +1424,10 @@ ssr_payload_dma_writer #(
     .i_head_round_id(stage_head_round_id),
     .i_head_node_id(stage_head_node_id),
     .i_head_frag_idx(stage_head_frag_idx),
-    .i_head_slot(stage_head_slot),
     .o_head_pop(stage_head_pop),
 
     .o_desc_done(stage_desc_done),
-    .o_done_slot(stage_done_slot),
 
-    .o_err_valid(pay_err_valid),
-    .o_err_round_id(pay_err_round_id),
-    .o_err_node(pay_err_node),
     .o_unit_idle(pay_unit_idle),
     .i_q_round(verdict_q_round_id),
     .o_q_landed_ts(verdict_q_landed),
@@ -1403,14 +1441,11 @@ ssr_payload_dma_writer #(
     .m_axis_dma_write_desc_ready(m_axis_data_dma_write_desc_ready),
 
     .s_axis_dma_write_desc_status_tag(s_axis_data_dma_write_desc_status_tag),
-    .s_axis_dma_write_desc_status_error(s_axis_data_dma_write_desc_status_error),
     .s_axis_dma_write_desc_status_valid(s_axis_data_dma_write_desc_status_valid),
 
     .o_desc_count(pay_desc_count),
     .o_cpl_count(pay_cpl_count),
-    .o_err_count(pay_err_count),
     .o_starve_count(pay_starve_count),
-    .o_stray_count(pay_stray_count),
     .o_high_water(pay_high_water)
 );
 
@@ -1422,7 +1457,9 @@ wire [7:0]   verdict_q_present;
 wire [127:0] verdict_q_frag_count;
 
 ssr_presence_tracker #(
-    .P_ROUND_DEPTH(P_ROUND_DEPTH)
+    .P_ROUND_DEPTH(P_ROUND_DEPTH),
+    .P_NODE_MAX(P_NODE_MAX),
+    .P_MAX_FRAGS(1 << (P_REGION_SHIFT_MAX - $clog2(RAM_BUFF_SLOT_BYTES)))
 ) presence_tracker_inst (
     .clk(clk),
     .rst(rst),
@@ -1447,10 +1484,6 @@ ssr_presence_tracker #(
     .i_pl_frag_idx(rx_pl_frag_idx),
     .i_pl_commit(stage_staged),      // stored, not merely received
 
-    .i_err_valid(pay_err_valid),
-    .i_err_round_id(pay_err_round_id),
-    .i_err_node(pay_err_node),
-
     .o_prev_ack(pres_prev_ack),
 
     .i_qb_round_id(verdict_q_round_id),
@@ -1460,9 +1493,7 @@ ssr_presence_tracker #(
     .o_qb_last_frag_ts(verdict_q_last_frag),
     .i_ptp_tod(probe_tod),
 
-    .o_late_count(pres_late_count),
-    .o_err_count(pres_err_count),
-    .o_err_miss_count(pres_err_miss_count)
+    .o_late_count(pres_late_count)
 );
 
 // ---------------------------------------------------------------- verdict
@@ -1481,7 +1512,8 @@ ssr_verdict_dma_writer #(
     .P_RAM_SEL(RAM_SEL_VERDICT),
     .P_TAG(DMA_TAG_VERDICT),
     .UNIT_COUNT(P_ROUND_DEPTH),
-    .P_HOST_DEPTH_LOG2(P_VERDICT_DEPTH_LOG2)
+    .P_HOST_DEPTH_LOG2(P_VERDICT_DEPTH_LOG2),
+    .P_STAMPS(P_STAMPS)
 ) verdict_dma_writer_inst (
     .clk(clk),
     .rst(rst),
@@ -1496,7 +1528,7 @@ ssr_verdict_dma_writer #(
     .i_commit_round_id(core_commit_round_id),
     .i_commit_set(core_commit_set),
     .i_commit_used_set(core_commit_used_set),
-    .i_commit_last_ctrl_ts(core_commit_last_ctrl),
+    .i_commit_last_ctrl_ts(P_STAMPS ? core_commit_last_ctrl : 32'd0),
     .i_event_valid(core_event_valid),
     .i_event_kind(core_event_kind),
     .i_event_reason(core_event_reason),
@@ -1521,8 +1553,8 @@ ssr_verdict_dma_writer #(
     .i_q_hit(verdict_q_hit),
     .i_q_present(verdict_q_present),
     .i_q_frag_count(verdict_q_frag_count),
-    .i_q_last_frag_ts(verdict_q_last_frag),
-    .i_q_landed_ts(verdict_q_landed),
+    .i_q_last_frag_ts(P_STAMPS ? verdict_q_last_frag : 32'd0),
+    .i_q_landed_ts(P_STAMPS ? verdict_q_landed : 32'd0),
 
     .m_axis_dma_write_desc_dma_addr(m_axis_ctrl_dma_write_desc_dma_addr),
     .m_axis_dma_write_desc_ram_sel(m_axis_ctrl_dma_write_desc_ram_sel),
@@ -1532,9 +1564,7 @@ ssr_verdict_dma_writer #(
     .m_axis_dma_write_desc_valid(m_axis_ctrl_dma_write_desc_valid),
     .m_axis_dma_write_desc_ready(m_axis_ctrl_dma_write_desc_ready),
 
-    .s_axis_dma_write_desc_status_tag(s_axis_ctrl_dma_write_desc_status_tag),
-    .s_axis_dma_write_desc_status_error(s_axis_ctrl_dma_write_desc_status_error),
-    .s_axis_dma_write_desc_status_valid(s_axis_ctrl_dma_write_desc_status_valid),
+    .s_axis_dma_write_desc_status_valid(s_axis_ctrl_dma_write_desc_status_valid),   // (tag, error: see the writer, rev111)
 
     // the control DMA's RAM read port: the record register answers it
     .dma_ram_rd_cmd_addr(ctrl_dma_ram_rd_cmd_addr),
@@ -1546,7 +1576,6 @@ ssr_verdict_dma_writer #(
 
     .o_seq(verdict_seq),
     .o_record_count(verdict_record_count),
-    .o_err_count(verdict_err_count),
     .o_overflow_count(verdict_overflow_count),
     .o_stale_count(verdict_stale_count)
 );
@@ -1574,7 +1603,8 @@ ssr_rx_demux #(
     .AXIS_IF_RX_USER_WIDTH(AXIS_IF_RX_USER_WIDTH),
     .AXIS_IF_RX_ID_WIDTH(AXIS_IF_RX_ID_WIDTH),
     .AXIS_IF_RX_DEST_WIDTH(AXIS_IF_RX_DEST_WIDTH),
-    .P_SSR_ETHERTYPE(SSR_ETHERTYPE_PARAM)
+    .P_SSR_ETHERTYPE(SSR_ETHERTYPE_PARAM),
+    .P_HOST_PATH(P_STAMPS)          // the product build: port 0 carries SSR only
 ) ssr_rx_demux_inst (
     .clk(clk),
     .rst(rst),
@@ -1620,11 +1650,11 @@ ssr_rx_demux #(
 wire        csr_core_enable, csr_core_reboot, csr_activate_pending;
 // the cluster and the round (0x040), to every module that used to be built with them
 wire [7:0]  cfg_node_id, cfg_node_count, cfg_frags_per_round;
-wire        cfg_probe;
-// D. A build without the pipeline sees the constant 1, whatever the register
-// holds, so every 'round - D' below is 'round - 1' and synthesis folds the rest.
+wire        cfg_probe_reg;
+wire        cfg_probe = P_STAMPS && cfg_probe_reg;   // the product build never stamps a payload
+// D, 1..3 (ssr_csr clamps a write).
 wire [1:0]  cfg_pipe_depth;
-wire [1:0]  pipe_depth = (P_PIPE_MAX_DEPTH <= 1) ? 2'd1 : cfg_pipe_depth;
+wire [1:0]  pipe_depth = cfg_pipe_depth;
 wire [3:0]  cfg_quorum;
 wire [47:0] cfg_src_mac;
 wire [31:0] cfg_round_ns, cfg_rounds_per_sec, cfg_tx_start_ns, cfg_ctrl_deadline_ns, cfg_pay_cutoff_ns;
@@ -1647,36 +1677,43 @@ wire [7:0]  csr_unit_idle  = pay_unit_idle;
 wire [7:0]  csr_high_water = pay_high_water;
 
 // Events a correct design never produces, one FAULT bit each (ssr_csr's
-// header lists them). The modules keep the exact counts for simulation.
+// header lists them). The modules keep one sticky flag each (rev111; counts
+// until rev110p): the benches count the events from the modules' own pulses.
 // ---------------------------------------------------------------- probes
 // Where the last control frames were in time, per peer, for ssrctl to turn
 // into Corundum-tx / fabric / Corundum-rx latencies.
-ssr_probe probe_inst (
+generate if (P_STAMPS) begin : g_probe
+ssr_probe #(.P_NODE_MAX(P_NODE_MAX)) probe_inst (
     .clk(clk),
     .rst(rst),
-    .i_tod(probe_tod),
+    .i_tod_ns(probe_tod[31:0]),
     .i_rel_ns(probe_rel_ns),
-    .i_tx_ctrl_tod(tx_ctrl_tod),
+    .i_tx_ctrl_ns(tx_ctrl_ns),
     .i_cpl_pulse(ssr_cpl_pulse),
-    .i_cpl_ns(ssr_cpl_ts[16 +: 32]),
+    .i_cpl_ns(ssr_cpl_ns),
     .i_rx_valid(probe_rx_valid),
     .i_rx_node(probe_rx_node),
-    .i_rx_tod(probe_rx_tod),
+    .i_rx_ns(probe_rx_ns),
     .i_rx_pipe(probe_rx_pipe),
-    .o_tx_ctrl_tod(),
-    .o_tx_mac_tod(tx_mac_tod),
-    .o_rx_mac_tod(rx_mac_tod),
-    .o_rx_ladder_tod(rx_ladder_tod)
+    .o_tx_ctrl_ns(),
+    .o_tx_mac_ns(tx_mac_ns),
+    .o_rx_mac_ns(rx_mac_ns),
+    .o_rx_ladder_ns(rx_ladder_ns)
 );
+end else begin : g_no_probe
+assign tx_mac_ns = 0;
+assign rx_mac_ns = 0;
+assign rx_ladder_ns = 0;
+end endgenerate
 
 wire [7:0]  csr_fault = {1'b0,
-                         pay_stray_count != 0,
-                         stage_len_mismatch_count != 0,
-                         stage_overlap_count != 0,
-                         stage_oversize_count != 0,
-                         tx_oversize_count != 0,
-                         tx_len_mismatch_count != 0,
-                         rx_foreign_count != 0};
+                         1'b0,                      // (pay stray: Corundum returns only our tags, rev111)
+                         stage_len_mismatch_seen,
+                         stage_overlap_seen,
+                         stage_oversize_seen,
+                         1'b0,                      // (tx oversize: a fragment is a page, rev111)
+                         1'b0,                      // (tx length mismatch: likewise)
+                         rx_foreign_seen};
 
 ssr_csr #(
     .REG_ADDR_WIDTH(REG_ADDR_WIDTH),
@@ -1706,7 +1743,7 @@ ssr_csr #(
     .P_HOST_DEPTH_LOG2(P_HOST_DEPTH_LOG2),
     .P_VERDICT_DEPTH_LOG2(P_VERDICT_DEPTH_LOG2),
     .P_PAGE_BYTES(RAM_BUFF_SLOT_BYTES),
-    .P_PIPE_MAX_DEPTH(P_PIPE_MAX_DEPTH)
+    .P_NODE_MAX(P_NODE_MAX)
 ) csr_inst (
     .clk(clk),
     .rst(rst),
@@ -1741,7 +1778,7 @@ ssr_csr #(
     .o_cfg_pay_depth_log2(cfg_pay_depth_log2),
     .o_cfg_pay_gap(cfg_pay_gap),
     .o_cfg_frags_per_round(cfg_frags_per_round),
-    .o_cfg_probe(cfg_probe),
+    .o_cfg_probe(cfg_probe_reg),
     .o_cfg_pipe_depth(cfg_pipe_depth),
 
     .o_core_enable(csr_core_enable),
@@ -1804,10 +1841,8 @@ ssr_csr #(
     .i_tx_pay_frames(tx_pay_frame_count),
     .i_tx_empty(tx_empty_count),
     .i_tx_overrun(tx_overrun_count),
-    .i_tx_missed(tx_missed_count),
+    .i_tx_missed(tx_overrun_count),     // the same condition (ssr_tx_engine)
     .i_tx_host_frames(mux_dma_frames),
-    .i_tx_cpl_count(ssr_cpl_count),
-    .i_tx_cpl_ts(ssr_cpl_ts_96),
 
     .i_rx_frames(rx_frame_count),
     .i_rx_accept(rx_accept_count),
@@ -1827,20 +1862,20 @@ ssr_csr #(
     .i_stage_full(stage_full_count),
     .i_pay_desc(pay_desc_count),
     .i_pay_cpl(pay_cpl_count),
-    .i_pay_err(pay_err_count),
+    .i_pay_err(32'd0),
     .i_pay_starve(pay_starve_count),
     .i_pres_late(pres_late_count),
-    .i_pres_err(pres_err_count),
-    .i_pres_err_miss(pres_err_miss_count),
+    .i_pres_err(32'd0),
+    .i_pres_err_miss(32'd0),
     .i_verdict_records(verdict_record_count),
-    .i_verdict_err(verdict_err_count),
+    .i_verdict_err(32'd0),               // (Corundum never reports a write error, rev111)
     .i_verdict_overflow(verdict_overflow_count),
     .i_verdict_stale(verdict_stale_count),
 
-    .i_tx_ctrl_tod(tx_ctrl_tod),
-    .i_tx_mac_tod(tx_mac_tod),
-    .i_rx_mac_tod(rx_mac_tod),
-    .i_rx_ladder_tod(rx_ladder_tod)
+    .i_tx_ctrl_ns(tx_ctrl_ns),
+    .i_tx_mac_ns(tx_mac_ns),
+    .i_rx_mac_ns(rx_mac_ns),
+    .i_rx_ladder_ns(rx_ladder_ns)
 );
 
 endmodule

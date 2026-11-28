@@ -14,6 +14,31 @@ mlx5_1 (ssr-topo.yaml rdma2/3/4, 177.2.N.1); the registry is memcached on
   RTR sets a GRH (is_global, dgid, sgid_index, hop_limit 64) on Ethernet.
 * Device: DORY_DEVICE names the RDMA device (Mu takes the last one listed, which
   is a down port on the GPU servers).
+* `main-fo` (demo, added) + `Consensus::amILeader()` (an accessor) + the failure detector's
+  constants from the environment (`MU_HB_MAX` score cap, `MU_HB_SLEEP_US` heartbeat loop sleep,
+  `MU_HB_FOLLOWER_US` a non-leader's extra sleep; unset = the released 50 / 1000 / 50000):
+  leader fail-over, `./run_fo.sh` (2026-10-27). The released code reads the leader's counter
+  every ~51 ms at a follower, so with the cap of 50 it detects a failure after seconds; the
+  paper (5.1) gives a cap of 15 and no read period. Mu's own injection (the `/tmp/fifo-1`
+  pause, the paper's 7.3) stops only the heartbeat thread: the paused leader still grants
+  permissions. Against a real failure (SIGSTOP of the process, or its exit) the released code
+  never elects a new leader, for three reasons, each fixed behind a switch (unset = released):
+  `MU_PERM_QUORUM=majority`: `waitForApprovalStep1/2` (leader-switch.hpp) wait for EVERY other
+  replica's permission reply, the failed leader's included (the paper's 4.2: a majority);
+  `MU_FAIL_TOLERATE=minority`: (a) `catchFUO`'s read (slow-path.hpp) waits for every reply
+  ("but tolerate failures": it does not, it spins until the leader changes), now a majority - 1
+  as its other reads; (b) the fast path fails a request on any replica's error completion and on
+  a post to a full send queue (a crashed peer never acks), so every later request failed; now a
+  replica that errs is skipped from then on and a request fails only past a minority (the
+  paper's confirmed-followers set; sticky, Mu has no rejoin).
+* `MU_PROBE=1` (main-ol, 2026-10-27): the leader's own requests split into queue / slot / post / wait /
+  commit / return from TSC stamps in propose()'s fast path (`dory::probe_ts`, crash-consensus.hpp), one
+  `PROBE part=...` line each; off, one predictable branch (10 %: 5.56 us without, 5.62 with).
+* `MU_LOG_GIB` (2026-10-27): the log's size on every replica (default the released 2 GiB). The released leader
+  never reaches the recycling check while it stays on the fast path (propose()'s first branch returns before it), so
+  a run must end before the log is full (run_ol.sh cuts a point to 70 % of it); E14's hour is 40 runs at 24 GiB.
+  main-ol `MU_SERIES=FILE`: the leader's own requests per ms (committed / rejected) and a `SCHEDULE t0_raw_ns=` line;
+  run_ol.sh `SERIES=1` writes them with (raw, PHC) pairs from scripts/raw_phc_pairs.py (root: the PHC).
 * `main-ol` (demo, added): Mu driven open loop for the SSR evaluation (E1), see its
   header; `./run_ol.sh` runs the load ladder.
 * Build only: gcc 10 profiles (were gcc 7), two missing includes, -Wnoexcept

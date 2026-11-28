@@ -90,7 +90,7 @@ struct ssr_info {
 	__u32 eval_settle_cycles;   /* from the control deadline to the evaluation */
 	__u32 clk_mhz;
 	__u32 line_rate_gbps;
-	__u32 stage_slots;          /* (N-1) x frags x the rounds still arriving (D, +1 with x past the settle) must fit */
+	__u32 stage_slots;          /* receive stage slots: a frame holds one until its DMA write completes */
 	__u32 region_pages;         /* the ceiling on frags_per_round (LIMITS: the largest region's pages) */
 	__u32 prop_slots;
 	/* how far CONFIGURE may cut the rings (LIMITS2, and the proposal ring as
@@ -98,7 +98,8 @@ struct ssr_info {
 	__u32 region_shift_max;
 	__u32 pay_depth_log2_max;
 	__u32 prop_depth_log2_max;
-	__u32 pipe_depth_max;       /* LIMITS2: the deepest pipeline the bitstream supports (1: none) */
+	__u32 pipe_depth_max;       /* LIMITS2: the deepest pipeline the bitstream supports (3) */
+	__u32 node_count_max;       /* LIMITS2: the most nodes the bitstream serves (RB 0xA00) */
 };
 
 /*
@@ -171,8 +172,9 @@ struct ssr_status {
 	__u32 prop_consumer;
 	__u32 dlv_status;
 	__u64 seq;                  /* the next verdict record's seq */
-	/* the latency probes (SSR_REG_TX_CTRL_TOD_LO ..): ToDs of the PHC as
-	 * sec << 32 | ns, control frames only; 0 until one has been seen */
+	/* the latency probes (SSR_REG_TX_CTRL_TOD_LO ..): the ns of a ToD of the
+	 * PHC (sec << 32 | ns until RB 0xA00; the upper half is 0 now), control
+	 * frames only; 0 until one has been seen */
 	__u64 tx_ctrl_tod;          /* our last control frame left the tx engine */
 	__u64 tx_mac_tod;           /* the MAC finished sending our last frame */
 	__u64 rx_mac_tod[8];        /* the MAC finished receiving peer k's last control frame */

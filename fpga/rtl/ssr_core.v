@@ -30,7 +30,11 @@
 module ssr_core #(
     // The tracker's settle (ssr_dataplane P_PRESENT_SETTLE_NS): round cur - D's
     // counts close this long before our control frame leaves (o_ack_open).
-    parameter integer P_SETTLE_NS = 32
+    parameter integer P_SETTLE_NS = 32,
+    // The most nodes this build serves (ssr_dataplane P_NODE_MAX, LIMITS2[31:24]):
+    // the member mask never names one past it, so everything per node above it
+    // folds away. The control plane keeps CFG_NODE's count within it.
+    parameter integer P_NODE_MAX  = 8
 ) (
     input wire                              clk,
     input wire                              rst,
@@ -96,8 +100,14 @@ module ssr_core #(
     output wire                             o_rx_ctrl_window,
     output wire                             o_rx_pay_enable,
 
-    output reg [63:0]                       o_tx_round_id,
-    output reg [31:0]                       o_tx_run_id,
+    // The round in progress and the run: round_id_reg and current_run_id_reg
+    // themselves. Until rev110p a copy of each was taken at every boundary in
+    // S_RUN; the copy lagged by the boundary's own cycle and stood still out of
+    // S_RUN, and nothing samples them there (ssr_tx_engine at its start pulse
+    // and at an admission, both protocol-gated and at least 16 ns into the
+    // round; the verdict writer at a commit).
+    output wire [63:0]                      o_tx_round_id,
+    output wire [31:0]                      o_tx_run_id,
     // High from the round boundary to CFG_PAY_CUTOFF_NS: ssr_tx_engine may start
     // a fragment only while it is. Gated like every protocol output, and low in
     // the quiet rounds before an activation.
@@ -139,7 +149,9 @@ module ssr_core #(
     output wire [31:0]                      o_rx_run_id,     // the run frames must claim
     output wire [7:0]                       o_rx_sound_set,  // whose control frames are still believed
 
-    // ---- our ack vector about round cur - D (ssr_presence_tracker) -----------
+    // ---- our ack vector about round cur - D, in plain counts (ssr_dataplane's
+    // self_row: the tracker's counts, 0 outside current_sound_set_reg; the wire
+    // carries the same vector with count + 1 for the members) ----------------
     // Read only to freeze it into the halt record: the control plane's recovery
     // needs the halting node's row for the round it halted on, and the tracker
     // forgets it four rounds later (verify/README.md, the recovery rule).
@@ -165,8 +177,10 @@ module ssr_core #(
     // The sound set the evaluation compared under - the one in force before
     // this decision. What was committed of node k is our count for it if k is
     // in this set and nothing otherwise: a node outside it was dropped earlier,
-    // its fragments were left out of every comparison and are left out of the
-    // commit too (ssr_verdict_dma_writer masks the record's counts with it).
+    // our ack vector said bottom for it, and the commit says 0
+    // (ssr_verdict_dma_writer zeroes the record's counts with it): what is
+    // committed is the vector we sent, in plain counts (docs/count_ack.md
+    // section 13).
     output reg [7:0]                        o_commit_used_set,
     // last_ctrl_ts for the verdict record: when the latest control frame that
     // made a witness for the committed round was taken (4-byte stamp,
@@ -377,98 +391,76 @@ wire time_fault  = timing_running && (i_ptp_step || second_jumped || time_moved_
 // expression had. The multiplicand was a constant once; a register costs the
 // same here, the loop already loads it into mul_b_reg and shifts.
 localparam integer SEQ_STEPS = 32;
+//
+// The two run in lockstep off one step counter, from the same sample of the
+// PHC, so one seconds tag and one valid bit serve both results. (Until rev110p
+// each had its own counter, tag and valid bit; they were equal on every cycle,
+// both counters leaving reset together and counting the same 34 states.)
+//
+// The divider brings the numerator down MSB first and shifts the quotient bit
+// in at the bottom of the same register, so after 32 steps div_n_reg IS the
+// quotient (until rev110p a separate div_q_reg).
 
-reg [5:0]  mul_step_reg = 6'd0;
+reg [5:0]  seq_step_reg = 6'd0;
+reg [47:0] seq_sec_reg = 48'd0;         // the sec both results are for
 reg [63:0] mul_a_reg = 64'd0;           // sec, shifted left one bit per step
 reg [31:0] mul_b_reg = 32'd0;           // rounds per second, shifted right
 reg [63:0] mul_acc_reg = 64'd0;
-reg [47:0] mul_sec_reg = 48'd0;         // the sec this product is for
+reg [31:0] div_ns_reg = 32'd0;          // the ns sampled for this division
+reg [31:0] div_n_reg = 32'd0;           // numerator bits out at the top, quotient bits in at the bottom
+reg [32:0] div_r_reg = 33'd0;
+
 reg [63:0] second_base_reg = 64'd0;     // the last complete product
-reg [47:0] second_base_sec_reg = 48'd0; // and the sec it belongs to
+reg [31:0] pos_q_reg = 32'd0;           // the last quotient: ns / round length
+reg [31:0] pos_base_reg = 32'd0;        // the round's first ns
+reg [47:0] second_base_sec_reg = 48'd0; // and the sec both belong to
 reg        second_base_valid_reg = 1'b0;
 reg [63:0] next_second_base_reg = 64'd0;
 
+wire [32:0] div_r_next = {div_r_reg[31:0], div_n_reg[31]};
+wire        div_q_bit  = (div_r_next >= {1'b0, i_cfg_round_ns});
+
 always @(posedge clk) begin
-    if (mul_step_reg == 6'd0) begin
+    if (seq_step_reg == 6'd0) begin
+        seq_sec_reg  <= i_ptp_tod_sec;
         mul_a_reg    <= {16'd0, i_ptp_tod_sec};
         mul_b_reg    <= i_cfg_rounds_per_sec;
         mul_acc_reg  <= 64'd0;
-        mul_sec_reg  <= i_ptp_tod_sec;
-        mul_step_reg <= 6'd1;
-    end else if (mul_step_reg <= SEQ_STEPS) begin
+        div_ns_reg   <= i_ptp_tod_ns;
+        div_n_reg    <= i_ptp_tod_ns;
+        div_r_reg    <= 33'd0;
+        seq_step_reg <= 6'd1;
+    end else if (seq_step_reg <= SEQ_STEPS) begin
         if (mul_b_reg[0]) mul_acc_reg <= mul_acc_reg + mul_a_reg;
         mul_a_reg    <= mul_a_reg << 1;
         mul_b_reg    <= mul_b_reg >> 1;
-        mul_step_reg <= mul_step_reg + 6'd1;
+        div_r_reg    <= div_q_bit ? div_r_next - {1'b0, i_cfg_round_ns} : div_r_next;
+        div_n_reg    <= {div_n_reg[30:0], div_q_bit};
+        seq_step_reg <= seq_step_reg + 6'd1;
     end else begin
         // O goes in here, once per product: every round id is derived from
         // second_base_reg (arming, the second rollover, +1 at a boundary), and
         // this keeps the add off the tod -> round_id_reg path that failed
         // timing in rev102.
         second_base_reg       <= mul_acc_reg + i_cfg_round_offset;
-        second_base_sec_reg   <= mul_sec_reg;
+        pos_q_reg             <= div_n_reg;
+        pos_base_reg          <= div_ns_reg - div_r_reg[31:0];
+        second_base_sec_reg   <= seq_sec_reg;
         second_base_valid_reg <= 1'b1;
-        mul_step_reg          <= 6'd0;
+        seq_step_reg          <= 6'd0;
     end
     next_second_base_reg <= second_base_reg + {32'd0, i_cfg_rounds_per_sec};
     if (rst) begin
-        mul_step_reg          <= 6'd0;
+        seq_step_reg          <= 6'd0;
         second_base_valid_reg <= 1'b0;
-    end
-end
-
-// The quotient: a restoring divider, one bit per step. It also yields the
-// remainder, so the round's base (ns - remainder) needs no multiply back.
-reg [5:0]  div_step_reg = 6'd0;
-reg [31:0] div_ns_reg = 32'd0;          // the ns sampled for this division
-reg [47:0] div_sec_reg = 48'd0;         // and the sec at that moment
-reg [31:0] div_n_reg = 32'd0;           // numerator bits, brought down MSB first
-reg [31:0] div_q_reg = 32'd0;
-reg [32:0] div_r_reg = 33'd0;
-reg [31:0] pos_q_reg = 32'd0;           // results: ns / round length
-reg [31:0] pos_base_reg = 32'd0;        // the round's first ns
-reg [47:0] pos_sec_reg = 48'd0;
-reg        pos_valid_reg = 1'b0;
-
-wire [32:0] div_r_next = {div_r_reg[31:0], div_n_reg[31]};
-
-always @(posedge clk) begin
-    if (div_step_reg == 6'd0) begin
-        div_ns_reg   <= i_ptp_tod_ns;
-        div_sec_reg  <= i_ptp_tod_sec;
-        div_n_reg    <= i_ptp_tod_ns;
-        div_q_reg    <= 32'd0;
-        div_r_reg    <= 33'd0;
-        div_step_reg <= 6'd1;
-    end else if (div_step_reg <= SEQ_STEPS) begin
-        if (div_r_next >= {1'b0, i_cfg_round_ns}) begin
-            div_r_reg <= div_r_next - {1'b0, i_cfg_round_ns};
-            div_q_reg <= {div_q_reg[30:0], 1'b1};
-        end else begin
-            div_r_reg <= div_r_next;
-            div_q_reg <= {div_q_reg[30:0], 1'b0};
-        end
-        div_n_reg    <= div_n_reg << 1;
-        div_step_reg <= div_step_reg + 6'd1;
-    end else begin
-        pos_q_reg     <= div_q_reg;
-        pos_base_reg  <= div_ns_reg - div_r_reg[31:0];
-        pos_sec_reg   <= div_sec_reg;
-        pos_valid_reg <= 1'b1;
-        div_step_reg  <= 6'd0;
-    end
-    if (rst) begin
-        div_step_reg  <= 6'd0;
-        pos_valid_reg <= 1'b0;
     end
 end
 
 // A position is usable for arming when both results belong to the second we
 // are in now and the round it names has not ended yet (the division is up to
 // 34 cycles old; if a boundary passed meanwhile, the next result is used).
-wire position_ready = second_base_valid_reg && pos_valid_reg
+wire position_ready = second_base_valid_reg
                    && (second_base_sec_reg == i_ptp_tod_sec)
-                   && (pos_sec_reg == i_ptp_tod_sec)
                    && (i_ptp_tod_ns >= pos_base_reg)
                    && (i_ptp_tod_ns < pos_base_reg + i_cfg_round_ns);
 
@@ -639,14 +631,28 @@ assign o_rx_pay_enable      = protocol_active;
 // the dead time before the first fragment anyway.
 // The value for the round about to open is computed a round ahead and taken on
 // the edge that opens it, so the window is shut from that round's first cycle.
+//
+// One subtractor answers this and the activation (activation_due, below):
+// d = round - E, signed. round >= E is d >= 0, round + D >= E is d >= -D, and
+// round + D + 1 >= E is d >= -D-1. Until rev110p: two 64-bit adders and three
+// 64-bit compares, the same for every round id below 2^63.
+// d >= -m for m <= 4 is d >= 0, or d in [-8, -1] (bits 64..3 all ones) with
+// its low three bits, read as 8 + d, at least 8 - m: a 62-input AND and a
+// 4-bit compare, not a 65-bit one.
+wire [64:0] act_d    = {1'b0, round_id_reg} - {1'b0, i_cfg_effective_round};
+wire        act_due  = !act_d[64];
+wire        act_near = &act_d[64:3];
+wire [3:0]  act_low  = {1'b0, act_d[2:0]};
+wire        act_ge_mD  = act_due || (act_near && act_low >= 4'd8 - {2'd0, i_cfg_pipe_depth});
+wire        act_ge_mD1 = act_due || (act_near && act_low >= 4'd7 - {2'd0, i_cfg_pipe_depth});
 reg reconfig_quiet_reg = 1'b0;
 reg reconfig_quiet_next_reg = 1'b0;     // the same, for the round after this one
 always @(posedge clk) begin
-    reconfig_quiet_next_reg <= i_activate_pending && (round_id_reg + {62'd0, i_cfg_pipe_depth} + 64'd1 >= i_cfg_effective_round);
+    reconfig_quiet_next_reg <= i_activate_pending && act_ge_mD1;
     if (round_boundary_hit || second_advanced)          // round_id_reg moves on this edge
         reconfig_quiet_reg <= reconfig_quiet_next_reg;
     else
-        reconfig_quiet_reg <= i_activate_pending && (round_id_reg + {62'd0, i_cfg_pipe_depth} >= i_cfg_effective_round);
+        reconfig_quiet_reg <= i_activate_pending && act_ge_mD;
 end
 // Registered: the PHC -> round offset -> cutoff compare chain fed ssr_tx_engine's
 // admission and the proposal RAM's read enable in one cycle and missed timing by
@@ -679,8 +685,10 @@ assign o_time_fault_count   = time_fault_count_reg;
 //                             settle into N+D (o_ack_open); then the counts are
 //                             our ack vector for N
 //    round N+D   as PREVIOUS  collects WITNESSES for round N: peers whose round
-//                             N+D control frame carried our sound set and a
-//                             vector equal to ours under it
+//                             N+D control frame carried a vector equal to the
+//                             one we sent (count + 1 for the sender's sound
+//                             set's members, 0 outside, docs/count_ack.md
+//                             section 13)
 //    deadline of N+D          judged: commits or halts
 //
 //  Only the stage being judged needs state here: it is round_id - D, and it
@@ -716,15 +724,13 @@ assign o_time_fault_count   = time_fault_count_reg;
 // Getting that wrong reads as a safety bug even when the logic is right, which
 // is exactly what happened to installed_membership_reg when it was called
 // current_membership_reg.
-wire [7:0] MEMBER_MASK = (8'd1 << i_cfg_node_count[3:0]) - 8'd1;
+localparam [7:0] NODE_MAX_MASK = (1 << P_NODE_MAX) - 1;
+wire [7:0] MEMBER_MASK = ((8'd1 << i_cfg_node_count[3:0]) - 8'd1) & NODE_MAX_MASK;
 wire [2:0] SELF        = i_cfg_node_id[2:0];
 
 localparam [3:0] HALT_NONE              = 4'd0;
 localparam [3:0] HALT_NO_AGREED_ROW     = 4'd1;
-localparam [3:0] HALT_COMMIT_SET_INVALID= 4'd2;
-localparam [3:0] HALT_NO_SOUND_SET      = 4'd3;
-localparam [3:0] HALT_SELF_EXCLUDED     = 4'd4;
-localparam [3:0] HALT_SOUND_SET_GREW    = 4'd5;
+// 2..5 retired (2 since rev104, 3..5 since rev111: see the evaluation)
 localparam [3:0] HALT_TIME_FAULT        = 4'd6;
 
 // event kinds and leave reasons: ssr_verdict.vh's SSRV_KIND_* / SSRV_LEAVE_*
@@ -746,8 +752,12 @@ reg [1:0] state_reg = S_IDLE;
 
 // ------------------ pipeline registers ------------------
 
-reg [63:0] previous_stage_round_id_reg = 64'd0;
 reg        previous_stage_valid_reg = 1'b0;
+// The stage being judged is round - D: it is read only at the control deadline
+// in S_RUN, and the round does not move between its boundary and its deadline
+// (ssrd's derive_round: deadline + settle < round). Until rev110p a register
+// loaded with the same value at every boundary.
+wire [63:0] previous_stage_round_id = round_id_reg - {62'd0, i_cfg_pipe_depth};
 // The first round whose period judges a stage: the activation round + D. Set at
 // the activation, so the boundary needs a compare, not an add.
 reg [63:0] eval_from_round_reg = 64'd0;
@@ -791,33 +801,24 @@ wire       eval_agreed_row_valid = current_sound_set_reg[SELF]
 wire [7:0] eval_sound_set = eval_witness_mask;
 
 // The sound set may shrink but never grow: that monotonicity is what keeps two
-// partitions from both believing they hold the agreement.
-//
-// Mind which of the two is newer. current_sound_set_reg is not written until the
-// end of this boundary, so right here it still holds the value derived at the
-// PREVIOUS boundary, while eval_sound_set is the newer of the two. The test
-// therefore reads "new must be contained in old", despite the word "current"
-// sitting on the right-hand side.
-wire eval_sound_set_shrinks =
-        ((eval_sound_set & current_sound_set_reg) == eval_sound_set);
+// partitions from both believing they hold the agreement. eval_sound_set is
+// the witness mask, ANDed with current_sound_set_reg (the set derived at the
+// previous boundary), so it holds by construction.
 
-reg [3:0] eval_halt_reason;
-always @* begin
-    if      (!eval_agreed_row_valid)                eval_halt_reason = HALT_NO_AGREED_ROW;
-    // HALT_COMMIT_SET_INVALID (2) is retired: what is committed is our own
-    // vector, which we hold by definition. The code stays reserved.
-    //
-    // The last three are defensive: none can fire once agreed_row_valid holds.
-    //   NO_SOUND_SET   - a quorum of witnesses is not empty.
-    //   SELF_EXCLUDED  - we are in our own sound set and witness ourselves.
-    //   SOUND_SET_GREW - the witness mask is ANDed with current_sound_set_reg.
-    // Kept because an unreachable check costing a handful of gates is worth
-    // having when the thing it guards is the safety argument.
-    else if (eval_sound_set == 8'd0)                eval_halt_reason = HALT_NO_SOUND_SET;
-    else if (!eval_sound_set[SELF])                 eval_halt_reason = HALT_SELF_EXCLUDED;
-    else if (!eval_sound_set_shrinks)               eval_halt_reason = HALT_SOUND_SET_GREW;
-    else                                            eval_halt_reason = HALT_NONE;
-end
+// An evaluation halts for one reason only: no agreed row.
+//
+// HALT_COMMIT_SET_INVALID (2) is retired: what is committed is our own vector,
+// which we hold by definition. The codes stay reserved.
+//
+// Until rev110p three more checks followed, each unreachable once
+// agreed_row_valid holds, so they are gone (rev111):
+//   NO_SOUND_SET (3)   - our own bit is in the witness mask: we set it at the
+//                        boundary, agreed_row_valid needs current[SELF], and
+//                        ssrd's node id is below the node count (MEMBER_MASK);
+//   SELF_EXCLUDED (4)  - the same bit;
+//   SOUND_SET_GREW (5) - the witness mask is ANDed with current_sound_set_reg,
+//                        so the new set is contained in the old by construction.
+wire [3:0] eval_halt_reason = eval_agreed_row_valid ? HALT_NONE : HALT_NO_AGREED_ROW;
 
 wire eval_runs   = previous_stage_valid_reg;
 wire eval_halts  = eval_runs && (eval_halt_reason != HALT_NONE);
@@ -835,7 +836,7 @@ wire eval_commits = eval_runs && (eval_halt_reason == HALT_NONE);
 // automatic recovery this design rules out everywhere else.
 wire activation_due = ((state_reg == S_WAIT_ACTIVATE) || (state_reg == S_RUN))
                    && i_activate_pending
-                   && (round_id_reg >= i_cfg_effective_round);
+                   && act_due;                          // round >= E
 
 // A config that does not name this node is not something to activate into; the
 // node would have to halt on its first evaluation anyway.
@@ -864,8 +865,8 @@ wire protocol_stop = i_reboot || !core_enable;
 
 // ---------------------------------------------------------------- receive
 // Node.receive's rule - sender inside the current sound set, matching run,
-// matching round, protocol running, and now the same sound set and an ack
-// vector equal to ours under it - is
+// matching round, protocol running, and an ack vector equal to the one we
+// sent - is
 // applied by ssr_rx_engine. It is NOT repeated here: two copies of a dynamic
 // rule that must agree is precisely the failure this arrangement avoids.
 //
@@ -938,9 +939,6 @@ always @(posedge clk) begin
             eval_from_round_reg      <= round_id_reg + {62'd0, i_cfg_pipe_depth};
             previous_stage_witness_reg <= 8'd0;
 
-            o_tx_round_id  <= round_id_reg;
-            o_tx_run_id    <= i_cfg_run_id;
-
             config_excludes_self_reg <= 1'b0;
             wd_fired_reg <= 1'b0;
             state_reg <= S_RUN;
@@ -987,15 +985,12 @@ always @(posedge clk) begin
                 // a re-arm - it is simply overwritten. Nothing is decided at a
                 // boundary any more.
                 previous_stage_valid_reg      <= (round_id_reg >= eval_from_round_reg);
-                previous_stage_round_id_reg   <= round_id_reg - {62'd0, i_cfg_pipe_depth};
                 // The stage becoming PREVIOUS starts with one witness: us.
                 // Our vector about it is ssr_presence_tracker's, and goes out
                 // in our control frame this round without passing through here.
                 previous_stage_witness_reg    <= (8'd1 << SELF);
                 previous_stage_last_any_reg   <= 1'b0;
 
-                o_tx_round_id  <= round_id_reg;
-                o_tx_run_id    <= current_run_id_reg;
                 // The round we are entering needs nothing here: its counts
                 // are ssr_presence_tracker's until its own judgement, D rounds on.
             end
@@ -1022,7 +1017,7 @@ always @(posedge clk) begin
             // Freeze who agreed with us. By the time software reads it the
             // pipeline has shifted several times over.
             halt_reason_reg         <= eval_halt_reason;
-            halt_round_id_reg       <= previous_stage_round_id_reg;
+            halt_round_id_reg       <= previous_stage_round_id;
             halt_witness_reg        <= previous_stage_witness_reg;
             halt_membership_reg     <= installed_membership_reg;
             halt_sound_set_reg      <= eval_sound_set;
@@ -1032,7 +1027,7 @@ always @(posedge clk) begin
             o_event_valid    <= 1'b1;
             o_event_kind     <= EV_HALT;
             o_event_reason   <= {4'd0, eval_halt_reason};
-            o_event_round_id <= previous_stage_round_id_reg;
+            o_event_round_id <= previous_stage_round_id;
             o_event_run_id   <= current_run_id_reg;
             o_event_set      <= eval_sound_set;
             o_event_witness  <= previous_stage_witness_reg;
@@ -1047,7 +1042,7 @@ always @(posedge clk) begin
             commit_count_reg      <= commit_count_reg + 64'd1;
 
             o_commit_valid    <= 1'b1;
-            o_commit_round_id <= previous_stage_round_id_reg;
+            o_commit_round_id <= previous_stage_round_id;
             o_commit_set      <= eval_sound_set;
             o_commit_used_set <= current_sound_set_reg;
             o_commit_last_ctrl_ts <= previous_stage_last_any_reg ? {2'b10, previous_stage_last_ns_reg} : 32'd0;
@@ -1109,8 +1104,6 @@ always @(posedge clk) begin
 
     if (rst) begin
         state_reg              <= S_IDLE;
-        o_tx_round_id          <= 64'd0;
-        o_tx_run_id            <= 32'd0;
         o_commit_valid         <= 1'b0;
         o_commit_round_id      <= 64'd0;
         o_commit_set           <= 8'd0;
@@ -1144,6 +1137,8 @@ assign o_rx_accepted   = rx_accept;
 assign o_rx_run_id     = current_run_id_reg;
 assign o_rx_sound_set  = current_sound_set_reg;
 assign protocol_active = (state_reg == S_RUN);
+assign o_tx_round_id   = round_id_reg;
+assign o_tx_run_id     = current_run_id_reg;
 assign state_running   = (state_reg == S_RUN);
 assign o_running       = state_running;
 assign o_halt          = (state_reg == S_HALT);

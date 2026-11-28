@@ -8,13 +8,14 @@
 #define SCAR_REGS_H
 
 #define SCAR_RB_TYPE            0x53434801u     /* the app ID */
-#define SCAR_RB_VERSION         0x00000200u     /* rev 2: as the paper */
+#define SCAR_RB_VERSION         0x00000300u     /* rev 3: rev 2 + CONTROL.join and the timer restart from its expiry (2026-11-05) */
 
 #define SCAR_REG_TYPE           0x000
 #define SCAR_REG_VERSION        0x004
 #define SCAR_REG_SCRATCH        0x00C
 #define SCAR_REG_CONTROL        0x010
 #define   SCAR_CTL_ENABLE         (1u << 0)     /* a rising edge clears every engine state */
+#define   SCAR_CTL_JOIN           (1u << 1)     /* with ENABLE: rejoin a running cluster (scar_engine S_JOIN; ours) */
 #define   SCAR_CTL_PROP_FLUSH     (1u << 8)     /* disabled only */
 #define   SCAR_CTL_PROP_CLEAR     (1u << 9)
 #define SCAR_REG_STATUS         0x014

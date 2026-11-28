@@ -28,7 +28,7 @@ import struct
 import cocotb
 from cocotb.triggers import Timer, RisingEdge
 
-T_APPEND, T_OK, T_REJECT, T_RETX, T_COMMIT, T_HALT = 1, 2, 3, 4, 5, 6
+T_APPEND, T_OK, T_REJECT, T_RETX, T_COMMIT, T_HALT, T_REQUEST = 1, 2, 3, 4, 5, 6, 7
 
 # ---- registers (wvr_csr.v)
 R_CONTROL, R_STATUS, R_NODE, R_OP, R_TERM, R_LAST_TERM, R_LAST, R_COMMIT = 0x010, 0x014, 0x018, 0x01C, 0x020, 0x024, 0x028, 0x030
@@ -39,7 +39,8 @@ R_SRC_MAC_HI, R_SRC_MAC_LO, R_STAGE_SLOTS, R_RETX_SLOTS, R_BATCH, R_BATCH_TO = 0
 R_PEER, R_CNT, R_MATCH = 0x0A0, 0x100, 0x180
 CNT = ["requests", "commits", "rejects_in", "retx_in", "msg_drops", "retx_started", "frames_sent", "tx_appends",
        "tx_replies", "reply_drops", "rx_appended", "rx_ignored", "retx_sent", "reject_sent", "rx_no_room", "rx_bad",
-       "replies_in", "log_transfers", "log_errors", "prop_reads", "prop_read_errors", "log_staged"]
+       "replies_in", "log_transfers", "log_errors", "prop_reads", "prop_read_errors", "log_staged", "nreq_in",
+       "nreq_drop"]
 
 PROP_BASE, PROP_DEPTH = 0x0100000, 8        # 256 x 2 KiB
 LOG_BASE, LOG_DEPTH = 0x0200000, 10         # 1024 messages of at most 34 beats
@@ -55,6 +56,11 @@ def mac(i):
 
 def payload(i, n):
     return bytes(((i * 7 + k) & 0xFF) for k in range(n))
+
+
+def tagged_op(t, n):
+    """an operation that names its request: t in the first four bytes"""
+    return (t.to_bytes(4, "little") + payload(t, n))[:n]
 
 
 class Memory:
@@ -304,7 +310,7 @@ class Node:
         self.msg_beats = frame_beats + (frame_beats & 1)
         self.op = op
         self.leader = (leader == self.i)
-        await self.wr_reg(R_NODE, self.i | (n << 8) | ((n // 2 + 1) << 24))
+        await self.wr_reg(R_NODE, self.i | (n << 8) | (leader << 16) | ((n // 2 + 1) << 24))
         await self.wr_reg(R_OP, op)
         await self.wr_reg(R_TERM, 1)
         await self.wr_reg(R_LAST_TERM, 0)
@@ -319,7 +325,7 @@ class Node:
         await self.wr_reg(R_SRC_MAC_HI, mac(self.i) >> 32)
         await self.wr_reg(R_SRC_MAC_LO, mac(self.i) & 0xFFFFFFFF)
         await self.wr_reg(R_STAGE_SLOTS, 2048 // self.msg_beats)
-        await self.wr_reg(R_RETX_SLOTS, retx_slots or 4096 // frame_beats)
+        await self.wr_reg(R_RETX_SLOTS, retx_slots or (await self.rd_reg(0x098)) // frame_beats)
         await self.wr_reg(R_BATCH, batch)
         await self.wr_reg(R_BATCH_TO, batch_timeout)
         for k in range(n):
@@ -329,9 +335,12 @@ class Node:
     async def enable(self):
         await self.wr_reg(R_CONTROL, 1 | (int(self.leader) << 1))
 
-    async def post(self, k):
+    async def post(self, k, tagged=False):
+        """k requests; tagged: operation tagged_op(1000 x (node + 1) + n) for this node's n-th, so a
+        request made at any node is told apart (forwarding tests), else payload(n) (the leader alone)"""
         for _ in range(k):
-            e = bytes(64) + payload(self.prod + 1, self.op)
+            e = bytes(64) + (tagged_op(1000 * (self.i + 1) + self.prod + 1, self.op) if tagged
+                             else payload(self.prod + 1, self.op))
             self.mem.write(PROP_BASE + (self.prod % (1 << PROP_DEPTH)) * 2048, e)
             self.prod += 1
         await self.wr_reg(R_PROP_PROD, self.prod)
@@ -470,6 +479,87 @@ async def replicate(dut, op, count, batch_posts, drop=None, **kw):
         await c.cycles(c.rnd.randint(0, 200))
     await c.until(lambda: ld.commit == count, 60000, "leader commit %d" % count)
     return c
+
+
+async def everywhere(dut, op, per_node, batch_posts, gap):
+    """Every node posts per_node tagged requests; the followers' go to the leader as REQUEST frames."""
+    c = Cluster(dut)
+    await c.start(op)
+    ld, n = c.nodes[0], len(c.nodes)
+    posted = [0] * n
+    while min(posted) < per_node:
+        for nd in c.nodes:
+            k = min(batch_posts, per_node - posted[nd.i])
+            if k:                                       # never more than the ring holds
+                k = min(k, (1 << PROP_DEPTH) - (nd.prod - await nd.rd_reg(R_PROP_CONS)))
+            if k > 0:
+                await nd.post(k, tagged=True)
+                posted[nd.i] += k
+        await c.cycles(c.rnd.randint(0, gap))
+    return c
+
+
+def check_same_log(c, upto):
+    """Every node holds the same operation at every index 1..upto, each request exactly once."""
+    logs = [nd.entries() for nd in c.nodes]
+    ops = []
+    for i in range(1, upto + 1):
+        vals = [lg.get(i) for lg in logs]
+        assert vals[0] is not None and all(v == vals[0] for v in vals), "index %d differs: %s" % (i, [v[:2] if v else v for v in vals])
+        ops.append(vals[0])
+    assert len(set(ops)) == len(ops), "a request appended twice"
+    return ops
+
+
+@cocotb.test()
+async def t7_requests_at_every_node(dut):
+    """Every replica proposes (rev 4): the followers forward to the leader in REQUEST frames, the
+    leader appends both sources in turn, every node's log is the same, every request in it once,
+    and each follower learns of its own requests' commit from a later APPEND's commitIndex."""
+    per, op = 40, 256
+    c = await everywhere(dut, op, per, batch_posts=3, gap=150)
+    ld, n = c.nodes[0], len(c.nodes)
+    total = per * n
+    await c.until(lambda: ld.commit == total, 80000, "leader commit %d" % total)
+    await ld.post(1, tagged=True)                       # an APPEND carrying commitIndex = total
+    for nd in c.nodes:
+        await c.until(lambda: len(nd.entries()) >= total + 1, 20000, "node %d entries" % nd.i)
+    ops = check_same_log(c, total)
+    want = {tagged_op(1000 * (k + 1) + j + 1, op) for k in range(n) for j in range(per)}
+    assert set(ops) == want, "the log is not the requests made"
+    for nd in c.nodes[1:]:
+        mine = [i for i, o in nd.entries().items() if o in {tagged_op(1000 * (nd.i + 1) + j + 1, op) for j in range(per)}]
+        assert len(mine) == per
+        seen = max(m["commit"] for m in nd.msgs if m["type"] == T_APPEND)
+        assert seen >= max(mine), (nd.i, seen, max(mine))
+    cl = await ld.counters()
+    assert cl["nreq_in"] == per * (n - 1) and cl["nreq_drop"] == 0 and cl["requests"] == total + 1, cl
+    for nd in c.nodes[1:]:
+        f = await nd.counters()
+        assert f["requests"] == per and f["rx_appended"] == total + 1, f      # forwarded / appended
+    dut._log.info("leader %s", cl)
+
+
+@cocotb.test()
+async def t8_leader_buffer_full(dut):
+    """Both followers flood the leader with 64-byte requests faster than it appends: the network
+    request buffer (128 slots) fills, REQUESTs beyond it are dropped and counted, everything taken
+    is appended once and the logs agree."""
+    per, op = 300, 64
+    c = await everywhere(dut, op, per, batch_posts=100, gap=0)
+    ld, n = c.nodes[0], len(c.nodes)
+    for _ in range(40):                                 # until every REQUEST has arrived or been dropped
+        cl = await ld.counters()
+        if cl["nreq_in"] + cl["nreq_drop"] == per * (n - 1):
+            break
+        await c.cycles(2000)
+    total = per + cl["nreq_in"]
+    assert cl["nreq_drop"] > 0 and cl["nreq_in"] + cl["nreq_drop"] == per * (n - 1), cl
+    await c.until(lambda: ld.commit == total, 80000, "leader commit %d" % total)
+    for nd in c.nodes:
+        await c.until(lambda: len(nd.entries()) >= total, 20000, "node %d entries" % nd.i)
+    check_same_log(c, total)
+    dut._log.info("leader %s", cl)
 
 
 @cocotb.test()

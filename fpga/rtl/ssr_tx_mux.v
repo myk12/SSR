@@ -47,8 +47,10 @@
  *   The completion also carries the PTP transmit timestamp of the frame, which
  *   is the hardware's own measurement of when this node actually transmitted.
  *   That is exactly what tells you whether our frames leave when ssr_core
- *   thinks they do, so it is captured here and published through a CSR (and
- *   ssr_probe) rather than discarded with the rest of the completion.
+ *   thinks they do, so its ns are captured here for ssr_probe (TX_MAC_TOD)
+ *   rather than discarded with the rest of the completion. (Until rev110p also
+ *   the whole stamp and a count of completions as TX_CPL_TS / TX_CPL_COUNT,
+ *   which nothing on the host read, and an overrun count that was not wired.)
  */
 
 module ssr_tx_mux #(
@@ -110,14 +112,8 @@ module ssr_tx_mux #(
     input  wire                            m_axis_tx_cpl_ready,
 
     // ---- the SSR frames' own transmit timestamps -------------------------
-    output reg  [PTP_TS_WIDTH-1:0]         o_ssr_cpl_ts,
+    output reg  [31:0]                     o_ssr_cpl_ns = 32'd0,     // the last one's ns (stamp bits 47:16)
     output reg                             o_ssr_cpl_pulse = 1'b0,   // one cycle per SSR completion
-    output reg  [31:0]                     o_ssr_cpl_count,
-    // Counts SSR completions that arrived while a previous one had not been
-    // read. Harmless - the newest timestamp simply wins - but a non-zero value
-    // means software is sampling more slowly than the round rate.
-    output reg  [31:0]                     o_ssr_cpl_overrun,
-    input  wire                            i_ssr_cpl_ack,
 
     output wire [31:0]                     o_ssr_frame_count,
     output wire [31:0]                     o_dma_frame_count
@@ -189,26 +185,14 @@ assign m_axis_tx_cpl_valid = s_axis_tx_cpl_valid && !cpl_is_ssr;
 // it. A host completion follows the interface's own ready.
 assign s_axis_tx_cpl_ready = cpl_is_ssr ? 1'b1 : m_axis_tx_cpl_ready;
 
-reg ssr_cpl_pending_reg = 1'b0;
-
 always @(posedge clk) begin
     o_ssr_cpl_pulse <= s_axis_tx_cpl_valid && cpl_is_ssr;
-    if (s_axis_tx_cpl_valid && cpl_is_ssr) begin
-        o_ssr_cpl_ts    <= s_axis_tx_cpl_ts;
-        o_ssr_cpl_count <= o_ssr_cpl_count + 32'd1;
-        if (ssr_cpl_pending_reg)
-            o_ssr_cpl_overrun <= o_ssr_cpl_overrun + 32'd1;
-        ssr_cpl_pending_reg <= 1'b1;
-    end else if (i_ssr_cpl_ack) begin
-        ssr_cpl_pending_reg <= 1'b0;
-    end
+    if (s_axis_tx_cpl_valid && cpl_is_ssr)
+        o_ssr_cpl_ns <= s_axis_tx_cpl_ts[16 +: 32];
 
     if (rst) begin
-        o_ssr_cpl_ts        <= {PTP_TS_WIDTH{1'b0}};
-        o_ssr_cpl_pulse     <= 1'b0;
-        o_ssr_cpl_count     <= 32'd0;
-        o_ssr_cpl_overrun   <= 32'd0;
-        ssr_cpl_pending_reg <= 1'b0;
+        o_ssr_cpl_ns    <= 32'd0;
+        o_ssr_cpl_pulse <= 1'b0;
     end
 end
 

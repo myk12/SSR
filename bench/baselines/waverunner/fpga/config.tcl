@@ -263,3 +263,10 @@ dict for {name value} $params {
 
 # set_property generic $param_list [current_fileset]
 set_property generic $param_list [get_filesets sources_1]
+
+# The retransmission buffer's size (fpga/Makefile RETX_KB; wvr_dataplane
+# WVR_RETX_KB): a define on the fileset, so the app block sees it.
+if {[info exists ::env(WVR_RETX_KB)]} {
+    set_property verilog_define [list WVR_RETX_KB=$::env(WVR_RETX_KB)] [get_filesets sources_1]
+    puts "Waverunner: retransmission buffer $::env(WVR_RETX_KB) KiB"
+}

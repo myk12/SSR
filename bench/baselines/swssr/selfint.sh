@@ -11,12 +11,16 @@
 # After each point the slaves' ptp4l summary lines of that point (rms / max
 # offset per second) go into ptp_<load>.txt: e2e and network cross the two
 # PHCs, so a point is only as good as its PTP (host TX / RX do not cross).
+# BULK=a: only host A sends bulk (B sends none, its receivers still copy A's frames). The probes
+# B -> A then travel against the bulk: they share both hosts' loaded NIC and memory but no wire or
+# switch queue with it, so what grows with LOAD% is the hosts' own (A's log = that direction).
 # Plot: ../../scripts/s1_selfint_plot.py RUN_DIR.
 set -u
 TAG=${1:?usage: selfint.sh TAG [SECONDS] [LOAD% ...]}; shift
 SECS=${1:-10}; [ $# -gt 0 ] && shift
 LOADS=${*:-"10 20 30 40 50 60 70 80 90 100"}
 PROBE_NS=${PROBE_NS:-20000}
+BULK=${BULK:-both}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ME=$(hostname)
 OUT=${SSR_RESULTS:-$HOME/ssr-results}/s1_selfint/$(date +%Y%m%d_%H%M%S)_$TAG
@@ -38,7 +42,7 @@ mkdir -p "$OUT"
 {
 	echo "started  $(date -Is)"
 	echo "command  $(basename "$0") $TAG $SECS $LOADS"
-	echo "what     selfint (bench/baselines/swssr/selfint.c): probes every $PROBE_NS ns both ways, bulk 2048-B frames both ways at LOAD% of 100 Gb/s"
+	echo "what     selfint (bench/baselines/swssr/selfint.c): probes every $PROBE_NS ns both ways, bulk 2048-B frames at LOAD% of 100 Gb/s, BULK=$BULK (both: both ways; a: A -> B only)"
 	echo "A        $A"
 	echo "B        $B"
 	echo "tree     $(git -C "$HERE" rev-parse --short HEAD)$(git -C "$HERE" diff --quiet -- . || echo ' + uncommitted changes')"
@@ -52,10 +56,11 @@ on "$ha" "$STAGE" && on "$hb" "$STAGE" || exit 1
 for load in $LOADS; do
 	now=$(on "$ha" "sudo -n /var/tmp/\$USER/swssr/selfint --phc ${PHC//IBDEV/$da} --print-phc | tail -1")
 	start=$((now + 3000000000))
-	common="--start-ns $start --seconds $SECS --load-pct $load --probe-ns $PROBE_NS ${EXTRA:-}"
-	on "$ha" "sudo -n /var/tmp/\$USER/swssr/selfint --phc ${PHC//IBDEV/$da} --ibdev $da --mac $ma --peer-mac $mb --cores $ca $common 2>&1" > "$OUT/${ha}_${load}.log" &
+	common="--start-ns $start --seconds $SECS --probe-ns $PROBE_NS ${EXTRA:-}"
+	lb=$load; [ "$BULK" = a ] && lb=0
+	on "$ha" "sudo -n /var/tmp/\$USER/swssr/selfint --phc ${PHC//IBDEV/$da} --ibdev $da --mac $ma --peer-mac $mb --cores $ca --load-pct $load $common 2>&1" > "$OUT/${ha}_${load}.log" &
 	pa=$!
-	on "$hb" "sudo -n /var/tmp/\$USER/swssr/selfint --phc ${PHC//IBDEV/$db} --ibdev $db --mac $mb --peer-mac $ma --cores $cb $common 2>&1" > "$OUT/${hb}_${load}.log" &
+	on "$hb" "sudo -n /var/tmp/\$USER/swssr/selfint --phc ${PHC//IBDEV/$db} --ibdev $db --mac $mb --peer-mac $ma --cores $cb --load-pct $lb $common 2>&1" > "$OUT/${hb}_${load}.log" &
 	pb=$!
 	wait $pa $pb
 	for h in "$ha" "$hb"; do

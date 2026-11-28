@@ -9,6 +9,21 @@ Host dependencies (Debian/Ubuntu, apt): `./setenv_nopaxos.sh`.
 `cluster.conf` is the cluster; `sequencer.conf` is for the end-host
 sequencer, unused with the Tofino sequencer.
 
+## Setup (2026-10-15: the comparison's hosts and admission policy)
+
+Since 2026-10-15 NOPaxos runs on SSR's own three hosts and cards: replicas on the p1 ports of fpga2 / fpga3 /
+fpga1 (inet-p4lab-12 / -13 / -11, SSR's nodes 0 / 1 / 2), clients on their p2 ports; the switch section is
+ncs-fabric `ssr-topo.yaml`'s `nopaxos` (`ops.tofino_setup --topo ssr-topo.yaml --p4-prog nopaxos_tofino --mode
+ports,nopaxos_flat`; `apply_nopaxos_flat.py` reads ssr-topo's `endpoint:` too). Requests are 960 B (15 64-B
+commands, every system's request size), and a client host holds at most 256 requests, waiting or outstanding
+(`openloop -Q`, `QUEUE`): a request that finds them full is rejected, as in every other asynchronous system of
+the comparison. `replicas.sh start` now also puts the group address on each replica's p1 and the clients'
+permanent neighbour for it (they were set by hand and lost whenever the namespaces were rebuilt). openloop's
+histogram is in 10-ns bins with a `# over N max M n K` line, the other benches' format. Replica core: the
+host's first bench core (31 / 39 / 31), clients the next two.
+
+The section below is the 2026-10-07 setup (-14 / gpu-01 / gpu-02, ncs-fabric's topo.yaml names).
+
 ## Setup (2026-10-07)
 
 - **Replicas**: fpga5 / fpga7 / fpga8 (inet-p4lab-14 / gpu-01 / gpu-02), the p1 port
@@ -55,6 +70,25 @@ unfragmented, the datagram is 1454 B) and writes `~/ssr-results/e1_comparison/<s
 --xlog --log` draws both. Without BYTES a request is one 64-B command (capacity 160k).
 
 ## Results
+
+- **A point must stay below 10 M requests (found 2026-10-23)**: NOPaxos's log (common/log.cc, upstream) reserves
+  10,000,000 entries; the next Append reallocates the vector and copies every entry (each with its 960-B request)
+  on every replica at about the same moment, a stall of seconds: requests are lost, the replicas fall into gap
+  agreement and state transfers (114048-fragment StateTransferReply) and never recover (each client's queue of 256
+  stays full, ~11k req/s a client from then on, 1e5 resends). The 2026-10-21 (120 s) and 2026-10-22 (300 s) E1
+  runs broke exactly there (first resend after 10.0-10.7 M requests at every load from 30 %); the 2026-10-15 run
+  (20 s points, at most 3.6 M) is valid. sweep.sh restarts the replicas every point: keep SECONDS x rate < 10 M.
+- 2026-10-15 (`e1_comparison/<stamp>_nopaxos_e1`, -12 / -13 / -11, 960-B requests, queue 256): capacity
+  ~182k requests/s over the three clients (2.7 Mops/s of 64-B commands; 210k offered commits 182.5k). The
+  ladder is 10-90, 95, 110 % of 182k.
+- **2026-11-28, the paper's E1 run** (`e1_comparison/20261128_140836_nopaxos_e1`, replaces 2026-10-15's in
+  e1_table.py and figs_e1_cmp.sh): hosts in the plain state like the other systems' E1 runs, 40 s a point. A first
+  try at 182k (`20261128_135422_nopaxos_e1`) was saturated at 90 % (p50 3.6 ms) and lost committing at 110 % (a state
+  transfer over protobuf's 2 GB limit): capacity is now ~162k requests/s (2.4 Mops/s). At 162k: committed 0.24 / 0.73
+  / 1.21 / 1.70 / 2.18 / 2.30 Mops/s at 10 / 30 / 50 / 70 / 90 / 95 %, worst-node p50 32 / 33 / 38 / 44 / 55 / 61 us,
+  p99.9 1.2 / 7.9 / 10.4 / 11.7 / 12.2 / 12.5 ms (the 10-ms sync's stalls), max 5-15 ms; 110 % runs through at 2.49
+  Mops/s with the clients ~1.5 ms behind schedule (sweep_points: saturated; the table says so), p50 4.3 ms.
+
 
 - Capacity ~150-170k requests/s (64-B requests) over the three clients: 150k holds
   (p50 72 / p99 240 us), 180k queues without bound. The replica's time is the kernel's

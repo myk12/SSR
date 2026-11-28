@@ -2,8 +2,9 @@
  *
  * The baseline that isolates what SSR's hardware buys. Same protocol
  * (docs/count_ack.md), same frames (fpga/rtl/ssr_packet.vh: 64-B header,
- * 1984-B fragment, ethertype 0x88B5), same clock (the SSR card's PHC, kept in
- * step across the nodes by the same ptp4l, read through control/ssr_clock.h),
+ * 960-B fragment in a 1-KiB frame since rev106, ethertype 0x88B5), a PTP clock
+ * (each ConnectX port's own PHC, kept in step by ptp.sh's ptp4l, read through
+ * control/ssr_clock.h),
  * same open-loop load and the same SUMMARY keys as bench/ssr_bench.c - but the
  * rounds are kept, the fragments sent, counted and checked, and the decision
  * taken by CPU threads on a kernel-bypass NIC (a ConnectX raw-packet QP),
@@ -58,9 +59,9 @@
 #include <unistd.h>
 
 /* ---- the frame: fpga/rtl/ssr_packet.vh, byte for byte ---- */
-#define FRAME_BYTES   2048
+#define FRAME_BYTES   1024          /* SSR's frame = page since rev106 (was 2048 until 2026-10-13) */
 #define HDR_BYTES     64
-#define FRAG_BYTES    (FRAME_BYTES - HDR_BYTES)     /* 1984 */
+#define FRAG_BYTES    (FRAME_BYTES - HDR_BYTES)     /* 960 = 15 x 64-B commands */
 #define ETHERTYPE     0x88B5
 #define OFF_NODE      14
 #define OFF_SOUND_SET 15    /* control frame: the sender's sound set (count_ack.md section 11) */
@@ -79,7 +80,8 @@
 #define WIRE_EXTRA    24    /* FCS 4 + preamble 8 + IFG 12 */
 
 #define MAXN    8           /* ack[] has 8 entries */
-#define MAXF    1024        /* fragments a round (SSR's is 64: SSR_MAX_FRAGS) */
+#define MAXF    4096        /* fragments a round (SSR's is 64: SSR_MAX_FRAGS); 1024 until 2026-10-14 capped rounds >= 500 us with 1-KiB frames */
+#define TX_CHAIN 8          /* fragments posted in one ibv_post_send (TX, broadcast) */
 typedef uint16_t cnt_t;     /* a count of fragments */
 #define D       8           /* round slots kept (counts, witnesses, pages) */
 
@@ -121,10 +123,14 @@ static struct {
 	int cpu[4];
 	int ring_log2;
 	int print_phc;
+	const char *coord;      /* node: the coordinator's IP:PORT (recovery on); coordinator: --coord-port */
+	int coord_port, coordinator;
+	uint64_t margin_ns;     /* coordinator: E's margin past the furthest reply (ssrd's join_margin_us) */
 } o = {
 	.node = -1, .ibport = 1, .udp_base = 47000,
 	.round_ns = 64000, .tx_start_ns = 500, .guard_ns = 200, .prop_ns = 6000, .ctrl_prop_ns = 5000,
 	.frags = MAXF, .gbps = 100, .run_id = 1, .seconds = 10, .cpu = { -1, -1, -1, -1 }, .ring_log2 = 8,
+	.coord_port = 47300, .margin_ns = 500000,
 };
 
 /* derived, as ssrd's derive_round does for the hardware */
@@ -138,7 +144,7 @@ static volatile sig_atomic_t stop_flag;
  *   hdrs    per entry and peer, the 64-B header that goes in front of it
  *   ctrl    per peer, a control frame (sent inline)
  *   pool    receive buffers, NB x FRAME_BYTES */
-#define NB      16384
+#define NB      65536       /* (N-1) x MAXF x the rounds a page is held (was 16384 with MAXF 1024) */
 static uint8_t *region;
 static size_t region_bytes;
 static uint8_t *ring, *hdrs, *pool;
@@ -162,6 +168,7 @@ static uint8_t sound;
 /* ---- records: RX -> CONS ---- */
 struct record {
 	uint64_t round, t5;
+	uint32_t own_first;         /* the proposal-ring entry of our first fragment in the round */
 	cnt_t cnt[MAXN];
 	uint8_t sound;
 	uint32_t buf[MAXN][MAXF];
@@ -179,6 +186,43 @@ static uint64_t free_tail __attribute__((aligned(64)));    /* RX */
 static int halted;                  /* reason: 1 no quorum, 2 transport error, 3 TX fell a round behind */
 static uint64_t halt_round;
 static uint8_t halt_witness;
+
+/* ---- recovery: the dataplane's side (README "Recovery") ----
+ * A halt no longer ends the process: the node fails stop (TX sends nothing,
+ * RX drains and drops) and waits for a Start. halted_run is the run it halted
+ * in: a node is live in a round iff the run in force there is not halted_run
+ * (run ids are never reused within a point). The control thread (CTL) takes a
+ * Start(run, E, members) only for the run it promised; TX and RX each switch
+ * to it at the boundary into E, as ssr_core's activation does: round E-1 sends
+ * no payload (it is never evaluated), E is the new run's first round, its
+ * control frames carry no ack, the sound set restarts as the members. */
+struct act { uint32_t run; uint8_t members; uint64_t E; };
+static struct act pend;                                   /* CTL: the Start accepted last */
+static uint64_t pend_seq __attribute__((aligned(64)));   /* CTL: bumped once pend is written */
+static uint64_t tx_seq_seen, rx_seq_seen;                 /* the Start TX / RX have switched to */
+static uint32_t halted_run;                               /* 0: never halted */
+static uint32_t rx_run;                                   /* RX: the run in force */
+static uint64_t rx_E;                                     /* RX: its first round */
+/* RX: the halt record the recovery rule reads (our row about the halt round,
+ * the set it was compared under), kept until the next halt */
+static struct { uint64_t round, t, last_commit; cnt_t row[MAXN]; uint8_t used, reason; } hrec;
+static uint64_t last_commit;                              /* RX: last round committed (0: none) */
+static uint64_t ev_count __attribute__((aligned(64)));   /* halts + switches: CTL reports on a change */
+/* committed vectors (RX) and own fragments per round (TX), for the decisions */
+#define CH 4096
+static struct { uint64_t round; uint8_t used; cnt_t cnt[MAXN]; } chist[CH];
+static struct { uint64_t round; uint32_t first; uint16_t sent; uint8_t decided; } ohist[CH];
+/* an outage: from the last commit before a halt to the first one after it (a stall before the halt counts) */
+static struct { uint64_t halts, rejoins, switches, outage_ns, t_halt, t_commit, rejoin_pending, own_decided; } srec;
+/* events, printed at the end (EVENT lines) */
+#define EV_N 4096
+static struct { uint64_t t, round; int kind, reason; uint8_t w; } evlog[EV_N];
+static int nev;
+static void ev_add(int kind, int reason, uint64_t round, uint64_t t, uint8_t w)
+{
+	if (nev < EV_N)
+		evlog[nev++] = (typeof(evlog[0])){ t, round, kind, reason, w };
+}
 
 /* ---- counters: one block per thread, each on its own cache lines ---- */
 static struct {
@@ -198,9 +242,12 @@ static struct {
 
 static inline uint64_t now_ns(void) { return ssr_clock_now(); }
 
-/* ---- histograms: 10 ns bins to 4 ms, as ssr-bench ---- */
+/* ---- histograms: 10 ns bins to 20 ms. ssr-bench's 4 ms is not enough
+ * here: SW-SSR commits in ~3.3 ms at its shortest round (1.4 ms) and up to
+ * ~12 ms when its ring fills, so every percentile above 4 ms read as the
+ * max (2026-10-13). 8 MB a histogram. ---- */
 #define HB_NS 10
-#define HB_N  400000
+#define HB_N  2000000
 struct hist { uint64_t n, sum, min, max, over; uint32_t b[HB_N]; };
 enum { H_OWN, H_PEER, H_WAIT_TX, H_HOP, H_TO_DECIDE, H_TO_APP, H_CTRL_HOP, H_N };
 static const char *hname[H_N] = { "commit latency (own)", "peers' total", "  t1->t3 wait for TX", "  t3->t4 hop (poll)",
@@ -344,7 +391,7 @@ static void rq_refill(void)
 }
 
 /* ---- TX ---- */
-static void fill_hdr(uint8_t *h, int peer, uint64_t round, int kind, uint16_t len, uint16_t idx)
+static void fill_hdr(uint8_t *h, int peer, uint32_t run, uint64_t round, int kind, uint16_t len, uint16_t idx)
 {
 	memset(h, 0, HDR_BYTES);
 	if (peer < 0)
@@ -354,7 +401,7 @@ static void fill_hdr(uint8_t *h, int peer, uint64_t round, int kind, uint16_t le
 	memcpy(h + 6, o.mac[o.node], 6);
 	be16w(h + 12, ETHERTYPE);
 	h[OFF_NODE] = o.node;
-	be32w(h + OFF_RUN, o.run_id);
+	be32w(h + OFF_RUN, run);
 	be64w(h + OFF_ROUND, round);
 	be16w(h + OFF_LENGTH, len);
 	h[OFF_KIND] = kind;
@@ -404,28 +451,55 @@ static void pin(int cpu)
 
 static void *tx_thread(void *arg)
 {
+	uint32_t run = o.run_id;        /* the run in force */
+	uint64_t E = start_round;       /* its first round */
 	(void)arg;
 	pin(o.cpu[0]);
 	for (uint64_t R = start_round; R <= stop_round && !stop_flag; R++) {
-		uint64_t b = R * o.round_ns, t, late;
+		uint64_t b = R * o.round_ns, t, late, ps;
 		cnt_t ack[MAXN] = { 0 };
-		int k;
+		int k, quiet = 0, live;
 
 		while ((t = now_ns()) < b + o.tx_start_ns)
 			tx_reap();
 		late = t - (b + o.tx_start_ns);
+		/* a Start for E: E-1 sends no payload, from E on its run is ours */
+		ps = __atomic_load_n(&pend_seq, __ATOMIC_ACQUIRE);
+		if (ps != tx_seq_seen) {
+			if (R >= pend.E) {
+				run = pend.run; E = R;
+				__atomic_store_n(&tx_seq_seen, ps, __ATOMIC_RELEASE);
+			} else if (R + 1 == pend.E)
+				quiet = 1;
+		}
+		live = __atomic_load_n(&halted_run, __ATOMIC_ACQUIRE) != run;
+		ohist[R % CH].round = R;
+		ohist[R % CH].first = (uint32_t)ring_next;
+		ohist[R % CH].sent = 0;
+		ohist[R % CH].decided = 0;
+		if (!live) {                    /* failed stop: nothing leaves us until a Start */
+			self_sent[R % D] = 0;
+			__atomic_store_n(&tx_closed, R, __ATOMIC_RELEASE);
+			if (late > o.round_ns)
+				R = t / o.round_ns - 1; /* stalled while down: skip to now */
+			continue;
+		}
 		if (late > stx.tx_late_max) { stx.tx_late_max = late; stx.tx_late_max_at = t; }
 		if (late > o.guard_ns) stx.tx_late_over_guard++;
 		if (late > o.round_ns) {        /* a whole round lost: we are no longer in step */
-			halted = 3; halt_round = R; stop_flag = 1;
-			break;
+			halted = 3; halt_round = R;
+			__atomic_store_n(&halted_run, run, __ATOMIC_RELEASE);   /* RX records it */
+			self_sent[R % D] = 0;
+			__atomic_store_n(&tx_closed, R, __ATOMIC_RELEASE);
+			R = t / o.round_ns - 1;
+			continue;
 		}
 		/* the counts of R-1 are final once RX's clock has passed R's boundary */
 		while (__atomic_load_n(&rx_round, __ATOMIC_ACQUIRE) < R && !stop_flag)
 			;
 		t = now_ns() - t;
 		if (t > stx.tx_wait_rx_max) stx.tx_wait_rx_max = t;
-		if (R > start_round) {
+		if (R > E) {
 			for (k = 0; k < o.n; k++)
 				ack[k] = k == o.node ? self_sent[(R - 1) % D] : pcount[(R - 1) % D][k];
 		}
@@ -434,7 +508,7 @@ static void *tx_thread(void *arg)
 			uint8_t h[HDR_BYTES];
 			if (k == o.node)
 				continue;
-			fill_hdr(h, k, R, KIND_CTRL, 0, 0);
+			fill_hdr(h, k, run, R, KIND_CTRL, 0, 0);
 			h[OFF_SOUND_SET] = __atomic_load_n(&sound, __ATOMIC_RELAXED);
 			for (int j = 0; j < MAXN; j++)
 				be16w(h + OFF_ACK + 2 * j, ack[j]);
@@ -447,6 +521,11 @@ static void *tx_thread(void *arg)
 		}
 		if (R == stop_round)
 			break;      /* the last control frame carries the last round's ack; no payload */
+		if (quiet) {    /* the round before an activation: never evaluated, so no payload */
+			__atomic_store_n(&tx_closed, R, __ATOMIC_RELEASE);
+			stx.tx_rounds++;
+			continue;
+		}
 
 		/* the payload window: fragments START by the cutoff, one every
 		 * (N-1) frame times: a receiver takes N-1 senders on one port */
@@ -455,9 +534,62 @@ static void *tx_thread(void *arg)
 			t = now_ns();
 			if ((t > t_free ? t : t_free) > b + cutoff || f >= (uint64_t)frags_cap)
 				break;
+			if (__atomic_load_n(&halted_run, __ATOMIC_ACQUIRE) == run)
+				break;      /* RX halted us in this round: stop sending */
 			tx_reap();
 			if (ring_next == __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE))
 				continue;
+			if (!o.unicast && !o.udp) {
+				/* Broadcast: the fragments ready now, up to TX_CHAIN, as one
+				 * chain of work requests - one ibv_post_send, one doorbell, the
+				 * last one signalled (the send queue completes in order, so
+				 * ring_done may jump to it). One post a fragment cost ~465 ns
+				 * on the Xeon hosts with 1-KiB frames (the uncached doorbell
+				 * write, as ssr-bench's), so TX sent ~213 of the 591 a round
+				 * the window holds (2026-10-13). A chain is sent at line rate,
+				 * so it may run at most TX_CHAIN periods ahead of the pacing
+				 * ((N-1) frame times a fragment): unpaced, two senders' whole
+				 * windows (~0.5 MB each at 90 %) met at a receiver's port, the
+				 * switch dropped fragments, an ack disagreed and all three
+				 * halted. The one-post-a-fragment path never needed this: the
+				 * post itself was slower than the pacing. */
+				struct ibv_sge sg[TX_CHAIN][2];
+				struct ibv_send_wr wr[TX_CHAIN], *bad;
+				uint64_t head = __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE);
+				const uint64_t ahead = (uint64_t)TX_CHAIN * (o.n - 1) * t_frame;
+				int c = 0;
+
+				if ((t > t_free ? t : t_free) > t + ahead)
+					continue;           /* ahead of the pacing: wait */
+				while (c < TX_CHAIN && ring_next + c != head && f + c < (uint64_t)frags_cap) {
+					uint64_t start = t > t_free ? t : t_free;
+					uint32_t e = (ring_next + c) & ring_mask;
+					uint8_t *ent = ring + (size_t)e * FRAME_BYTES, *h = hdrs + (size_t)e * MAXN * HDR_BYTES;
+
+					if (start > b + cutoff || start > t + ahead)
+						break;
+					((struct probe *)(ent + HDR_BYTES))->t3 = t;
+					fill_hdr(h, -1, run, R, KIND_PAYLOAD, FRAG_BYTES, (uint16_t)(f + c));
+					sg[c][0] = (struct ibv_sge){ (uintptr_t)h, HDR_BYTES, mr->lkey };
+					sg[c][1] = (struct ibv_sge){ (uintptr_t)(ent + HDR_BYTES), FRAG_BYTES, mr->lkey };
+					wr[c] = (struct ibv_send_wr){ .wr_id = ring_next + c, .sg_list = sg[c], .num_sge = 2,
+								      .opcode = IBV_WR_SEND, .next = &wr[c + 1] };
+					t_free = start + (uint64_t)(o.n - 1) * t_frame;
+					c++;
+				}
+				if (!c)
+					break;              /* the next start would be past the cutoff */
+				wr[c - 1].next = NULL;
+				wr[c - 1].send_flags = IBV_SEND_SIGNALED;
+				if (ibv_post_send(qp, wr, &bad)) {
+					perror("send (fragments)");
+					halted = 2; halt_round = R; stop_flag = 1;
+				}
+				ring_next += c;
+				f += c;
+				stx.frags_sent += c;
+				continue;
+			}
 			uint32_t e = ring_next & ring_mask;
 			uint8_t *ent = ring + (size_t)e * FRAME_BYTES;
 			struct probe *p = (struct probe *)(ent + HDR_BYTES);
@@ -468,7 +600,7 @@ static void *tx_thread(void *arg)
 				if (k == o.node)
 					continue;
 				h = hdrs + ((size_t)e * MAXN + (k < 0 ? 0 : k)) * HDR_BYTES;
-				fill_hdr(h, k, R, KIND_PAYLOAD, FRAG_BYTES, (uint16_t)f);
+				fill_hdr(h, k, run, R, KIND_PAYLOAD, FRAG_BYTES, (uint16_t)f);
 				if (xsend(k < 0 ? 0 : k, h, ent + HDR_BYTES, FRAG_BYTES, ring_next, k < 0 || k == LAST_PEER)) {
 					perror("send (fragment)");
 					halted = 2; halt_round = R; stop_flag = 1;
@@ -480,6 +612,7 @@ static void *tx_thread(void *arg)
 			t_free = start + (uint64_t)(o.n - 1) * t_frame;
 		}
 		self_sent[R % D] = (cnt_t)f;
+		ohist[R % CH].sent = (uint16_t)f;
 		__atomic_store_n(&tx_closed, R, __ATOMIC_RELEASE);
 		stx.tx_rounds++;
 	}
@@ -499,9 +632,18 @@ static uint8_t witness[D];
  * a real miss. */
 static uint8_t pend_ack[D][MAXN][ACK_BYTES], pend_mask[D];   /* the frame's ack bytes */
 static uint32_t pages[D][MAXN][MAXF];
+static uint8_t held[D];     /* the slot's pages are ours until its evaluation hands them on */
 
 static void open_round(uint64_t r)
 {
+	/* a round never evaluated (a halt, the round before an activation): its
+	 * pages go back before the slot is reused */
+	if (held[r % D])
+		for (int k = 0; k < o.n; k++)
+			if (k != o.node)
+				for (int f = 0; f < pcount[r % D][k]; f++)
+					give_back(pages[r % D][k][f]);
+	held[r % D] = 1;
 	memset(pcount[r % D], 0, sizeof pcount[0]);
 	witness[r % D] = 0;
 	pend_mask[r % D] = 0;
@@ -527,6 +669,22 @@ static int own_row(uint64_t r, cnt_t *row)
 	return 1;
 }
 
+/* RX fails stop: the halt record, and from now on nothing of this run is
+ * judged or sent (TX checks halted_run). */
+static void note_halt(int reason, uint64_t r, const cnt_t *row, uint8_t w, uint64_t t)
+{
+	hrec.round = r; hrec.t = t; hrec.reason = reason; hrec.used = sound;
+	hrec.last_commit = last_commit;
+	memcpy(hrec.row, row, sizeof hrec.row);
+	halted = reason; halt_round = r; halt_witness = w;
+	srec.halts++;
+	if (!srec.rejoin_pending) srec.t_halt = srec.t_commit ? srec.t_commit : t;  /* an outage lasts from its first halt */
+	srec.rejoin_pending = 1;
+	ev_add(1, reason, r, t, w);
+	__atomic_store_n(&halted_run, rx_run, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&ev_count, 1, __ATOMIC_RELEASE);
+}
+
 static void evaluate(uint64_t r, uint64_t t)
 {
 	cnt_t row[MAXN];
@@ -539,12 +697,28 @@ static void evaluate(uint64_t r, uint64_t t)
 	w = (witness[r % D] & sound) | (uint8_t)(1u << o.node);
 
 	if (__builtin_popcount(w) < o.quorum) {
-		halted = 1; halt_round = r; halt_witness = w; stop_flag = 1;
+		cnt_t hr[MAXN] = { 0 };
+		for (int k = 0; k < o.n; k++)
+			hr[k] = k == o.node ? self_sent[r % D] : pcount[r % D][k];
+		note_halt(1, r, hr, w, t);
 		return;
 	}
 	uint8_t used = sound;      /* what was compared under: what is committed of whom */
 	__atomic_store_n(&sound, w, __ATOMIC_RELAXED);
 	srx.commits++;
+	held[r % D] = 0;
+	chist[r % CH].used = used;
+	for (int k = 0; k < MAXN; k++)
+		chist[r % CH].cnt[k] = k >= o.n || !(used >> k & 1) ? 0 : k == o.node ? self_sent[r % D] : pcount[r % D][k];
+	chist[r % CH].round = r;
+	__atomic_store_n(&last_commit, r, __ATOMIC_RELEASE);
+	if (srec.rejoin_pending) {      /* the first commit since a halt: the node is back */
+		srec.rejoin_pending = 0;
+		srec.rejoins++;
+		srec.outage_ns += t - srec.t_halt;
+		ev_add(2, 0, r, t, w);
+	}
+	srec.t_commit = t;
 	/* the pages of a node outside it were never part of any comparison */
 	for (int k = 0; k < o.n; k++)
 		if (k != o.node && !(used >> k & 1))
@@ -563,6 +737,7 @@ static void evaluate(uint64_t r, uint64_t t)
 	rec->round = r;
 	rec->t5 = t;
 	rec->sound = w;
+	rec->own_first = ohist[r % CH].round == r ? ohist[r % CH].first : 0;
 	for (int k = 0; k < o.n; k++) {
 		rec->cnt[k] = !(used >> k & 1) ? 0 : k == o.node ? self_sent[r % D] : pcount[r % D][k];
 		if (k != o.node)
@@ -571,14 +746,18 @@ static void evaluate(uint64_t r, uint64_t t)
 	__atomic_store_n(&rec_head, rec_head + 1, __ATOMIC_RELEASE);
 }
 
-static void on_frame(uint32_t b, uint64_t t, uint64_t cur)
+static void on_frame(uint32_t b, uint64_t t, uint64_t cur, int live)
 {
 	uint8_t *fr = pool + (size_t)b * FRAME_BYTES;
 	int k = fr[OFF_NODE], kind = fr[OFF_KIND];
 	uint64_t r = be64r(fr + OFF_ROUND);
 
 	srx.frames++;
-	if (be16r(fr + 12) != ETHERTYPE || be32r(fr + OFF_RUN) != o.run_id || k >= o.n || k == o.node || !(sound & (1u << k))) {
+	if (!live) {                /* failed stop: drained, not judged */
+		give_back(b);
+		return;
+	}
+	if (be16r(fr + 12) != ETHERTYPE || be32r(fr + OFF_RUN) != rx_run || k >= o.n || k == o.node || !(sound & (1u << k))) {
 		srx.wrong_run++;
 		give_back(b);
 		return;
@@ -602,7 +781,7 @@ static void on_frame(uint32_t b, uint64_t t, uint64_t cur)
 	uint64_t b_r = r * o.round_ns;
 	if (r != cur || t > b_r + deadline) {
 		if (r > cur) srx.ctrl_early++; else srx.ctrl_late++;
-	} else if (r > start_round) {
+	} else if (r > rx_E) {      /* the run's first control frames carry no ack */
 		cnt_t row[MAXN];
 		uint64_t hop = t - be64r(fr + OFF_TX_TS);
 		hadd(H[H_CTRL_HOP], (int64_t)hop);
@@ -625,7 +804,9 @@ static void on_frame(uint32_t b, uint64_t t, uint64_t cur)
 static void *rx_thread(void *arg)
 {
 	uint64_t opened = start_round - 1, evaluated = start_round - 1, last = 0;
+	uint64_t end = stop_round * o.round_ns + deadline;    /* stop_round - 1 decided */
 	(void)arg;
+	rx_run = o.run_id; rx_E = start_round;
 	pin(o.cpu[1]);
 	while (!stop_flag) {
 		uint32_t bufs[64];
@@ -666,15 +847,42 @@ static void *rx_thread(void *arg)
 		cur = t / o.round_ns;
 		/* open the rounds our clock has reached before looking at what
 		 * arrived: a frame is judged by the round it arrived in */
-		while (opened < cur && opened < stop_round)
+		while (opened < cur && opened < stop_round) {
+			uint64_t r = opened + 1, ps = __atomic_load_n(&pend_seq, __ATOMIC_ACQUIRE);
+			if (ps != rx_seq_seen && r >= pend.E) {
+				/* the activation: what the old run still owes first (E-2,
+				 * decided at E-1's deadline), then E is the new run's first
+				 * round; E-1 is never evaluated */
+				while (halted_run != rx_run && evaluated + 1 <= r - 2 && t >= (evaluated + 2) * o.round_ns + deadline)
+					evaluate(++evaluated, t);
+				rx_run = pend.run; rx_E = r;
+				__atomic_store_n(&sound, pend.members, __ATOMIC_RELAXED);
+				evaluated = r - 1;
+				srec.switches++;
+				ev_add(3, 0, r, t, pend.members);
+				__atomic_store_n(&rx_seq_seen, ps, __ATOMIC_RELEASE);
+				__atomic_add_fetch(&ev_count, 1, __ATOMIC_RELEASE);
+			}
 			open_round(++opened);
+		}
+		int live = __atomic_load_n(&halted_run, __ATOMIC_ACQUIRE) != rx_run;
+		/* TX halted us (a lost round): the record is ours to write */
+		if (!live && hrec.round < rx_E && halted == 3) {
+			cnt_t hr[MAXN] = { 0 };
+			uint64_t r = evaluated + 1;
+			for (int k = 0; k < o.n; k++)
+				hr[k] = k == o.node ? self_sent[r % D] : pcount[r % D][k];
+			note_halt(3, r, hr, sound, t);
+		}
 		for (i = 0; i < n; i++)
-			on_frame(bufs[i], t, cur);
+			on_frame(bufs[i], t, cur, live);
 		__atomic_store_n(&rx_round, opened, __ATOMIC_RELEASE);
 		/* round r is decided at r+1's deadline */
-		while (evaluated + 1 < stop_round && t >= (evaluated + 2) * o.round_ns + deadline && !stop_flag)
+		while (live && evaluated + 1 < stop_round && t >= (evaluated + 2) * o.round_ns + deadline && !stop_flag) {
 			evaluate(++evaluated, t);
-		if (evaluated + 1 >= stop_round)
+			live = __atomic_load_n(&halted_run, __ATOMIC_ACQUIRE) != rx_run;
+		}
+		if (t >= end)
 			break;
 	}
 	return NULL;
@@ -728,7 +936,6 @@ static void *prod_thread(void *arg)
 
 static void *cons_thread(void *arg)
 {
-	uint64_t own_seq = 0;
 	(void)arg;
 	pin(o.cpu[3]);
 	while (1) {
@@ -741,7 +948,9 @@ static void *cons_thread(void *arg)
 		uint64_t t6 = now_ns();
 		scs.records++;
 		if (t6 - rec->t5 > 50000) scs.seen_late++;
-		for (int i = 0; i < rec->cnt[o.node]; i++, own_seq++) {
+		/* our own entries of the round: ring entries own_first.. (not a running
+		 * count: entries sent in a round that was never committed are skipped) */
+		for (uint32_t i = 0, own_seq = rec->own_first; i < rec->cnt[o.node]; i++, own_seq++) {
 			hadd(H[H_OWN], (int64_t)(t6 - own_t0[own_seq % OWN_N]));
 			scs.committed++;
 		}
@@ -768,6 +977,396 @@ static void *cons_thread(void *arg)
 		__atomic_store_n(&rec_tail, rec_tail + 1, __ATOMIC_RELEASE);
 	}
 	return NULL;
+}
+
+/* ---- recovery: the control plane (README "Recovery") ----
+ *
+ * ssrd's rule, cut to what an experiment needs. One coordinator process
+ * (sw-ssr --coordinator, on the host that runs run.sh) instead of ssrd's
+ * "lowest running node": it never fails, so its decisions live in its memory
+ * and no node keeps a state file. Everything else is ssrd's:
+ *
+ *   - each node's CTL thread sends its status (running or halted, the run in
+ *     force, the run it promised, its round, its last commit, its halt record)
+ *     every STATUS_NS and at once after a halt or a switch;
+ *   - some nodes running with a quorum, others halted: a live rejoin. Prepare
+ *     (run' above every run seen; a node promises only a run above what it
+ *     promised) to the running ones and the halted ones, then Start(run', E,
+ *     members, decisions) once every member promised. E = the furthest round in
+ *     the replies + the time since + the margin + 3 rounds. The running nodes
+ *     keep committing until E-2, E-1 sends no payload, at E all are in run';
+ *   - nobody running and a quorum halted: a restart, the same two phases, with
+ *     the recovery rule (verify/README.md) for the rounds after the last one
+ *     anybody committed;
+ *   - the decisions tell a node, for each round it sent fragments in but did
+ *     not commit, how many of them were committed (by a peer, or by the rule).
+ *     The benchmark counts them (own_decided); nothing else in it has state.
+ *
+ * Left out (README): coordinator failure (ssrd's promises and decisions on
+ * disk, the Paxos layer over run ids), FetchRounds of committed pages, the
+ * watchdog (a host that dies with its NIC running cannot happen here: the NIC
+ * is driven by the process), PTP readiness checks. A node a Start missed stays
+ * in its old run, finds no witnesses and halts: the next attempt brings it
+ * back, as in SSR. */
+#include <netdb.h>
+#define CTL_MAGIC 0x53575243u   /* "SWRC" */
+enum { M_STATUS = 1, M_PREPARE, M_PROMISE, M_START, M_STARTED, M_DONE };
+#define NOPEN 8
+#define NQ 16
+#define STATUS_NS 1000000ULL
+struct own_round { uint64_t round; uint32_t first; uint16_t sent, cnt; };
+struct status {
+	uint32_t node, run, promised, halted;
+	uint64_t cur, last_commit, halts, switches;
+	uint64_t h_round, h_last_commit;            /* the halt record */
+	cnt_t h_row[MAXN]; uint8_t h_used, h_reason, sound, pad;
+	uint32_t nopen; struct own_round open[NOPEN];   /* own fragments in rounds after our last commit */
+};
+struct hist_ent { uint64_t round; uint32_t have, used; cnt_t cnt[MAXN]; };
+struct msg {
+	uint32_t magic, type, run, ok;
+	uint64_t E; uint32_t members, n;
+	struct status st;
+	uint64_t q[NQ];                 /* PREPARE: rounds whose committed vector is asked for */
+	struct hist_ent h[NQ];          /* PROMISE: the answers */
+	struct own_round dec[NOPEN];    /* START: this node's decisions (round, committed count) */
+};
+static int csock = -1;
+static struct sockaddr_in coord_sa;
+static uint32_t promised;
+
+static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ULL + t.tv_nsec; }
+
+static int udp_sock(int port, int timeout_us)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_ANY), .sin_port = htons(port) };
+	struct timeval tv = { 0, timeout_us };
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0 || bind(s, (void *)&a, sizeof a)) die("control socket");
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	return s;
+}
+
+static void fill_status(struct status *s)
+{
+	uint64_t lc = __atomic_load_n(&last_commit, __ATOMIC_ACQUIRE), cur = __atomic_load_n(&rx_round, __ATOMIC_ACQUIRE);
+	memset(s, 0, sizeof *s);
+	s->node = o.node; s->run = rx_run; s->promised = promised;
+	s->halted = __atomic_load_n(&halted_run, __ATOMIC_ACQUIRE) == rx_run;
+	s->cur = cur; s->last_commit = lc; s->halts = srec.halts; s->switches = srec.switches;
+	s->h_round = hrec.round; s->h_last_commit = hrec.last_commit; s->h_used = hrec.used; s->h_reason = hrec.reason;
+	memcpy(s->h_row, hrec.row, sizeof s->h_row);
+	s->sound = sound;
+	if (s->halted)      /* what we sent and never committed: the decisions are about these */
+		for (uint64_t r = lc + 1; r <= cur && r < lc + CH && s->nopen < NOPEN; r++)
+			if (ohist[r % CH].round == r && ohist[r % CH].sent && !ohist[r % CH].decided)
+				s->open[s->nopen++] = (struct own_round){ r, ohist[r % CH].first, ohist[r % CH].sent, 0 };
+}
+
+static void *ctl_thread(void *arg)
+{
+	struct msg m, r;
+	struct sockaddr_in from;
+	uint64_t last_send = 0, seen = 0;
+	(void)arg;
+	promised = o.run_id;
+	while (!stop_flag) {
+		socklen_t fl = sizeof from;
+		/* non-blocking, then a 100-us sleep: SO_RCVTIMEO rounds to the tick
+		 * (4 ms), which sent a status every ~8 ms instead of every 1 ms, and
+		 * the coordinator, which needs a quorum of fresh statuses at once,
+		 * missed halts for seconds (2026-11-28) */
+		ssize_t n = recvfrom(csock, &m, sizeof m, MSG_DONTWAIT, (void *)&from, &fl);
+		if (n < 0) {
+			struct timespec ts = { 0, 100000 };
+			clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+		}
+		if (n == sizeof m && m.magic == CTL_MAGIC && m.type == M_PREPARE) {
+			memset(&r, 0, sizeof r);
+			r.magic = CTL_MAGIC; r.type = M_PROMISE; r.run = m.run;
+			r.ok = m.run > promised && m.run > rx_run;
+			if (r.ok)
+				promised = m.run;      /* in memory only: see the comment above */
+			fill_status(&r.st);
+			for (uint32_t i = 0; i < m.n && i < NQ; i++) {
+				uint64_t q = m.q[i];
+				r.h[i].round = q;
+				r.h[i].have = q && chist[q % CH].round == q && q <= r.st.last_commit;
+				if (r.h[i].have) { r.h[i].used = chist[q % CH].used; memcpy(r.h[i].cnt, chist[q % CH].cnt, sizeof r.h[i].cnt); }
+			}
+			r.n = m.n;
+			sendto(csock, &r, sizeof r, 0, (void *)&from, sizeof from);
+		} else if (n == sizeof m && m.magic == CTL_MAGIC && m.type == M_START) {
+			uint64_t ps = __atomic_load_n(&pend_seq, __ATOMIC_ACQUIRE);
+			memset(&r, 0, sizeof r);
+			r.magic = CTL_MAGIC; r.type = M_STARTED; r.run = m.run;
+			/* only the run we promised last, only while the D rounds before E
+			 * are still ahead, only once the last Start is in force */
+			r.ok = m.run == promised && m.E >= __atomic_load_n(&rx_round, __ATOMIC_ACQUIRE) + 3 &&
+			       __atomic_load_n(&tx_seq_seen, __ATOMIC_ACQUIRE) == ps && __atomic_load_n(&rx_seq_seen, __ATOMIC_ACQUIRE) == ps;
+			if (r.ok) {
+				for (uint32_t i = 0; i < m.n && i < NOPEN; i++) {
+					uint64_t q = m.dec[i].round;
+					if (ohist[q % CH].round == q && !ohist[q % CH].decided) {
+						ohist[q % CH].decided = 1;
+						srec.own_decided += m.dec[i].cnt < ohist[q % CH].sent ? m.dec[i].cnt : ohist[q % CH].sent;
+					}
+				}
+				pend.run = m.run; pend.E = m.E; pend.members = (uint8_t)m.members;
+				__atomic_store_n(&pend_seq, ps + 1, __ATOMIC_RELEASE);
+			}
+			fill_status(&r.st);
+			sendto(csock, &r, sizeof r, 0, (void *)&from, sizeof from);
+		}
+		uint64_t now = mono_ns(), ev = __atomic_load_n(&ev_count, __ATOMIC_ACQUIRE);
+		if (ev != seen || now - last_send > STATUS_NS) {
+			memset(&r, 0, sizeof r);
+			r.magic = CTL_MAGIC; r.type = M_STATUS;
+			fill_status(&r.st);
+			sendto(csock, &r, sizeof r, 0, (void *)&coord_sa, sizeof coord_sa);
+			seen = ev; last_send = now;
+		}
+	}
+	memset(&r, 0, sizeof r);
+	r.magic = CTL_MAGIC; r.type = M_DONE;
+	fill_status(&r.st);
+	for (int i = 0; i < 3; i++)
+		sendto(csock, &r, sizeof r, 0, (void *)&coord_sa, sizeof coord_sa);
+	return NULL;
+}
+
+static void ctl_open(void)
+{
+	char host[256];
+	const char *c = strrchr(o.coord, ':');
+	struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM }, *ai;
+	if (!c) { fprintf(stderr, "--coord HOST:PORT\n"); exit(1); }
+	snprintf(host, sizeof host, "%.*s", (int)(c - o.coord), o.coord);
+	if (getaddrinfo(host, c + 1, &hints, &ai)) { fprintf(stderr, "coordinator %s: cannot resolve\n", o.coord); exit(1); }
+	coord_sa = *(struct sockaddr_in *)ai->ai_addr;
+	freeaddrinfo(ai);
+	csock = udp_sock(0, 100);
+}
+
+/* ---- the coordinator ---- */
+static struct status cst[MAXN];
+static uint64_t cst_t[MAXN];
+static struct sockaddr_in caddr[MAXN];
+static int cknown[MAXN], cdone[MAXN];
+static uint64_t cnstat[MAXN], cgap[MAXN];      /* statuses heard, the longest silence (ns) */
+static uint32_t chighest;
+static int cs;
+static uint64_t c_t0;
+
+static void c_note(const struct msg *m, const struct sockaddr_in *from)
+{
+	uint32_t k = m->st.node;
+	if (k >= (uint32_t)o.n)
+		return;
+	uint64_t now = mono_ns();
+	if (cknown[k] && now - cst_t[k] > cgap[k]) cgap[k] = now - cst_t[k];
+	if (cknown[k] && m->st.halted && !cst[k].halted)
+		printf("%10.3f ms  node %u halted (round %" PRIu64 ", last commit %" PRIu64 ")\n", (now - c_t0) / 1e6, k, m->st.h_round, m->st.last_commit);
+	cst[k] = m->st; cst_t[k] = now; caddr[k] = *from; cknown[k] = 1; cnstat[k]++;
+	if (m->type == M_DONE) cdone[k] = 1;
+	if (m->st.run > chighest) chighest = m->st.run;
+	if (m->st.promised > chighest) chighest = m->st.promised;
+}
+
+/* send m to every member, collect their replies of type `want` (status updates
+ * meanwhile), at most `wait_ns`; returns the members that answered with ok */
+static uint32_t c_round(struct msg *m, uint32_t members, int want, struct msg *rep, uint64_t wait_ns, struct msg *per)
+{
+	uint32_t got = 0, ok = 0;
+	uint64_t until = mono_ns() + wait_ns;
+	for (int k = 0; k < o.n; k++)
+		if (members >> k & 1) {
+			struct msg *x = per ? &per[k] : m;
+			sendto(cs, x, sizeof *x, 0, (void *)&caddr[k], sizeof caddr[k]);
+		}
+	while (got != members && mono_ns() < until) {
+		struct msg r; struct sockaddr_in from; socklen_t fl = sizeof from;
+		if (recvfrom(cs, &r, sizeof r, 0, (void *)&from, &fl) != sizeof r || r.magic != CTL_MAGIC)
+			continue;
+		c_note(&r, &from);
+		if ((int)r.type == want && r.run == m->run && r.st.node < (uint32_t)o.n && (members >> r.st.node & 1)) {
+			got |= 1u << r.st.node;
+			if (r.ok) ok |= 1u << r.st.node;
+			rep[r.st.node] = r;
+		}
+	}
+	return ok;
+}
+
+static double c_ms(void) { return (mono_ns() - c_t0) / 1e6; }
+
+static int coord_main(void)
+{
+	uint64_t busy_until = 0, end = mono_ns() + (uint64_t)((o.seconds + 6) * 1e9);
+	int attempts = 0, rejoins = 0, restarts = 0, aborts = 0, failed = 0;
+	struct msg rep[MAXN], per[MAXN];
+
+	cs = udp_sock(o.coord_port, 50);
+	c_t0 = mono_ns();
+	chighest = o.run_id;
+	printf("coordinator: %d nodes, round %" PRIu64 " ns, margin %" PRIu64 " ns, port %d, first run 0x%08x\n",
+	       o.n, o.round_ns, o.margin_ns, o.coord_port, o.run_id);
+	fflush(stdout);
+	while (mono_ns() < end) {
+		struct msg r; struct sockaddr_in from; socklen_t fl = sizeof from;
+		int ndone = 0;
+		if (recvfrom(cs, &r, sizeof r, 0, (void *)&from, &fl) == sizeof r && r.magic == CTL_MAGIC)
+			c_note(&r, &from);
+		for (int k = 0; k < o.n; k++) ndone += cdone[k];
+		if (ndone == o.n)
+			break;
+		uint64_t now = mono_ns();
+		if (now < busy_until || failed)
+			continue;
+		uint32_t live = 0, down = 0, unsure = 0;
+		uint64_t cur = 0;
+		for (int k = 0; k < o.n; k++) {
+			if (!cknown[k] || cdone[k] || now - cst_t[k] > 20 * STATUS_NS)
+				continue;       /* unreachable */
+			if (now - cst_t[k] > 5 * STATUS_NS) { unsure |= 1u << k; continue; }   /* late, not yet gone */
+			if (cst[k].halted) down |= 1u << k; else live |= 1u << k;
+			if (cst[k].cur > cur) cur = cst[k].cur;
+		}
+		if (!down || cur + 20 >= stop_round)
+			continue;
+		int restart;
+		uint32_t members;
+		if (__builtin_popcount(live) >= o.quorum) { restart = 0; members = live | down; }
+		/* a restart reads every reachable node's halt record: it waits until
+		 * each node is halted or has been silent long enough to be gone */
+		else if (!live && !unsure && __builtin_popcount(down) >= o.quorum) { restart = 1; members = down; }
+		else continue;          /* a minority still running halts by itself within a round */
+
+		/* phase 1: Prepare */
+		struct msg m;
+		memset(&m, 0, sizeof m);
+		m.magic = CTL_MAGIC; m.type = M_PREPARE; m.run = ++chighest; m.members = members;
+		for (int k = 0; k < o.n; k++)
+			if (down >> k & 1)
+				for (uint32_t i = 0; i < cst[k].nopen && m.n < NQ; i++) {
+					uint32_t j;
+					for (j = 0; j < m.n && m.q[j] != cst[k].open[i].round; j++) ;
+					if (j == m.n) m.q[m.n++] = cst[k].open[i].round;
+				}
+		attempts++;
+		uint64_t t_prep = mono_ns();
+		uint32_t ok = c_round(&m, members, M_PROMISE, rep, 3000000, NULL);
+		if (ok != members) {
+			printf("%10.3f ms  %s run 0x%08x members 0x%02x: Prepare promised 0x%02x, abort\n", c_ms(), restart ? "restart" : "rejoin ",
+			       m.run, members, ok);
+			aborts++; busy_until = mono_ns() + STATUS_NS; continue;
+		}
+		uint64_t t_rep = mono_ns(), furthest = 0;
+		int still = 0;
+		for (int k = 0; k < o.n; k++)
+			if (members >> k & 1) {
+				if (rep[k].st.cur > furthest) furthest = rep[k].st.cur;
+				still += !rep[k].st.halted;
+			}
+		/* judged from the replies, not from the statuses before them: nodes
+		 * that looked live may have halted meanwhile */
+		if (!restart && still < o.quorum) {
+			if (still) { printf("%10.3f ms  run 0x%08x: %d of the members still run, wait\n", c_ms(), m.run, still); aborts++; busy_until = mono_ns() + STATUS_NS; continue; }
+			int alln = 1;
+			for (int k = 0; k < o.n; k++) if (!(members >> k & 1) && cknown[k] && !cdone[k] && mono_ns() - cst_t[k] <= 20 * STATUS_NS) alln = 0;
+			/* everybody is down: start over as a restart, whose Prepare asks
+			 * about every member's open rounds (this one asked only about
+			 * the nodes that were halted before it) */
+			(void)alln;
+			printf("%10.3f ms  run 0x%08x: every member is down, a restart instead\n", c_ms(), m.run);
+			aborts++; busy_until = mono_ns() + STATUS_NS; continue;
+		}
+
+		/* the verdict per asked round, oldest first: 1. somebody reachable
+		 * committed it: its vector; 2. (restart only) the rule over the halt
+		 * rows about it: candidates are rows, masked by their set, for which
+		 * some unreachable X in that set has the largest count of X among the
+		 * rows; none: nobody committed it, nor anything after it; one: adopt;
+		 * two or more: stay down. A live rejoin decides only what the running
+		 * nodes committed (the rest stays unsettled in the bench). */
+		int ambiguous = 0, ended = 0, have[NQ] = { 0 };
+		cnt_t verdict[NQ][MAXN];
+		memset(verdict, 0, sizeof verdict);
+		for (uint32_t a = 0; a + 1 < m.n; a++)          /* m.q ascending */
+			for (uint32_t b = a + 1; b < m.n; b++)
+				if (m.q[b] < m.q[a]) { uint64_t x = m.q[a]; m.q[a] = m.q[b]; m.q[b] = x; }
+		/* the replies' h[] follow the order the Prepare carried: re-ask is not
+		 * needed, the sort only reorders m.q, so look the round up by value */
+		for (uint32_t qi = 0; qi < m.n; qi++) {
+			uint64_t q = m.q[qi];
+			for (int i2 = 0; i2 < o.n && !have[qi]; i2++)
+				if (members >> i2 & 1)
+					for (uint32_t j2 = 0; j2 < NQ; j2++)
+						if (rep[i2].h[j2].have && rep[i2].h[j2].round == q) {
+							memcpy(verdict[qi], rep[i2].h[j2].cnt, sizeof verdict[qi]); have[qi] = 1; break;
+						}
+			if (have[qi] || !restart)
+				continue;
+			int ncand = 0;
+			for (int i2 = 0; i2 < o.n && !ended; i2++) {
+				const struct status *w = &rep[i2].st;
+				int cand = 0;
+				if (!(members >> i2 & 1) || w->h_round != q) continue;
+				for (int X = 0; X < o.n; X++) {
+					cnt_t mx = 0;
+					if ((members >> X & 1) || !(w->h_used >> X & 1)) continue;
+					for (int i3 = 0; i3 < o.n; i3++)
+						if (members >> i3 & 1 && rep[i3].st.h_round == q && rep[i3].st.h_row[X] > mx) mx = rep[i3].st.h_row[X];
+					if (w->h_row[X] == mx) cand = 1;
+				}
+				if (!cand) continue;
+				cnt_t mv[MAXN] = { 0 };
+				for (int X = 0; X < o.n; X++) mv[X] = w->h_used >> X & 1 ? w->h_row[X] : 0;
+				if (ncand && memcmp(mv, verdict[qi], sizeof mv)) ambiguous = 1;
+				memcpy(verdict[qi], mv, sizeof mv);
+				ncand++;
+			}
+			if (ncand) have[qi] = 1;
+			else ended = 1;         /* zero vector: nothing of q or later committed */
+			if (ended) memset(verdict[qi], 0, sizeof verdict[qi]), have[qi] = 1;
+		}
+		for (int k = 0; k < o.n; k++) {
+			memset(&per[k], 0, sizeof per[k]);
+			if (!(members >> k & 1)) continue;
+			const struct status *s = &rep[k].st;
+			for (uint32_t i = 0; i < s->nopen; i++)
+				for (uint32_t qi = 0; qi < m.n; qi++)
+					if (m.q[qi] == s->open[i].round && have[qi])
+						per[k].dec[per[k].n++] = (struct own_round){ m.q[qi], s->open[i].first, s->open[i].sent, verdict[qi][k] };
+		}
+		if (ambiguous) {
+			printf("%10.3f ms  restart run 0x%08x: the rule finds two candidates, stay down\n", c_ms(), m.run);
+			failed = 1; continue;
+		}
+		/* phase 2: Start(run', E, decisions) */
+		uint64_t E = furthest + (mono_ns() - t_rep) / o.round_ns + 1 + (o.margin_ns + o.round_ns - 1) / o.round_ns + 3;
+		for (int k = 0; k < o.n; k++) {
+			per[k].magic = CTL_MAGIC; per[k].type = M_START; per[k].run = m.run; per[k].E = E; per[k].members = members;
+		}
+		m.type = M_START;
+		ok = c_round(&m, members, M_STARTED, rep, 3000000, per);
+		printf("%10.3f ms  %s run 0x%08x members 0x%02x E %" PRIu64 " (+%" PRIu64 " rounds): started 0x%02x, Prepare %.0f us",
+		       c_ms(), restart ? "restart" : "rejoin ", m.run, members, E, E - furthest, ok, (t_rep - t_prep) / 1e3);
+		for (int k = 0; k < o.n; k++)
+			for (uint32_t i = 0; i < per[k].n; i++)
+				printf(" d%d:%" PRIu64 "=%u/%u", k, per[k].dec[i].round, per[k].dec[i].cnt, per[k].dec[i].sent);
+		printf("\n");
+		fflush(stdout);
+		if (ok == members) { if (restart) restarts++; else rejoins++; }
+		else aborts++;
+		/* wait for E and two rounds after it before judging again */
+		busy_until = mono_ns() + (E + 2 - furthest) * o.round_ns;
+	}
+	for (int k = 0; k < o.n; k++)
+		printf("node %d: %" PRIu64 " statuses, longest silence %.3f ms\n", k, cnstat[k], cgap[k] / 1e6);
+	printf("COORD attempts=%d rejoins=%d restarts=%d aborts=%d failed=%d\n", attempts, rejoins, restarts, aborts, failed);
+	if (failed) printf("FAILED\n");
+	return failed ? 2 : 0;
 }
 
 /* ---- setup ---- */
@@ -869,8 +1468,9 @@ int main(int argc, char **argv)
 		{ "round-ns", 1, 0, 'T' }, { "tx-start-ns", 1, 0, 'S' }, { "guard-ns", 1, 0, 'g' }, { "prop-ns", 1, 0, 'r' },
 		{ "ctrl-prop-ns", 1, 0, 'c' }, { "frags", 1, 0, 'f' }, { "run-id", 1, 0, 'R' }, { "start-ns", 1, 0, 'a' },
 		{ "seconds", 1, 0, 't' }, { "interval-ns", 1, 0, 'i' }, { "cores", 1, 0, 'C' }, { "ring-log2", 1, 0, 'L' },
-		{ "print-phc", 0, 0, 'Q' }, { "gbps", 1, 0, 'G' }, { "load-pct", 1, 0, 'l' }, { "unicast", 0, 0, 'Y' }, { 0 } };
-	pthread_t th[4], clk;
+		{ "print-phc", 0, 0, 'Q' }, { "gbps", 1, 0, 'G' }, { "load-pct", 1, 0, 'l' }, { "unicast", 0, 0, 'Y' },
+		{ "coord", 1, 0, 'K' }, { "coordinator", 1, 0, 'k' }, { "coord-port", 1, 0, 'O' }, { "margin-us", 1, 0, 'M' }, { 0 } };
+	pthread_t th[4], clk, ctl;
 	int c, i;
 
 	while ((c = getopt_long(argc, argv, "", lo, NULL)) != -1) {
@@ -899,8 +1499,20 @@ int main(int argc, char **argv)
 		case 'G': o.gbps = atof(optarg); break;
 		case 'l': o.load_pct = atof(optarg); break;
 		case 'Y': o.unicast = 1; break;
+		case 'K': o.coord = optarg; break;
+		case 'k': o.coordinator = 1; o.n = atoi(optarg); break;
+		case 'O': o.coord_port = atoi(optarg); break;
+		case 'M': o.margin_ns = (uint64_t)(atof(optarg) * 1000); break;
 		default: usage(argv[0]);
 		}
+	}
+	if (o.coordinator) {    /* --coordinator N: no NIC, no clock: rounds come from the nodes' replies */
+		if (!o.start_ns || o.n < 2 || o.n > MAXN) usage(argv[0]);
+		o.node = 0;
+		derive();
+		start_round = (o.start_ns + o.round_ns - 1) / o.round_ns;
+		stop_round = start_round + (uint64_t)ceil((o.seconds * 1e9 + 100e6) / o.round_ns);
+		return coord_main();
 	}
 	if (o.ssr_dev) ssr_clock_open_for_ssr(o.ssr_dev);
 	else if (o.phc) ssr_clock_open(o.phc);
@@ -980,17 +1592,28 @@ int main(int argc, char **argv)
 	pthread_create(&th[3], NULL, cons_thread, NULL);
 	pthread_create(&th[0], NULL, tx_thread, NULL);
 	pthread_create(&th[2], NULL, prod_thread, NULL);
+	if (o.coord) {
+		ctl_open();
+		pthread_create(&ctl, NULL, ctl_thread, NULL);   /* unpinned, off the four cores */
+	}
 	pthread_join(th[1], NULL);      /* RX ends the run: the last round decided, or a halt */
 	stop_flag = 1;
 	pthread_join(th[0], NULL);
 	pthread_join(th[2], NULL);
 	pthread_join(th[3], NULL);
 	pthread_join(clk, NULL);
+	if (o.coord)
+		pthread_join(ctl, NULL);
 
+	for (i = 0; i < nev; i++)
+		printf("EVENT %s round +%" PRIu64 " at %+.3f ms reason %d set 0x%02x\n",
+		       evlog[i].kind == 1 ? "halt  " : evlog[i].kind == 2 ? "back  " : "switch", evlog[i].round - start_round,
+		       ((double)evlog[i].t - start_round * o.round_ns) / 1e6, evlog[i].reason, evlog[i].w);
 	if (halted)
-		printf("HALTED: reason %d (%s) round %" PRIu64 " (%" PRIu64 " rounds after the start) witness 0x%02x\n",
+		printf("HALTED: %" PRIu64 " times, back %" PRIu64 " times, out %.3f ms; last: reason %d (%s) round %" PRIu64
+		       " (%" PRIu64 " rounds after the start) witness 0x%02x%s\n", srec.halts, srec.rejoins, srec.outage_ns / 1e6,
 		       halted, halted == 1 ? "no quorum" : halted == 2 ? "transport error" : "TX lost a round",
-		       halt_round, halt_round - start_round, halt_witness);
+		       halt_round, halt_round - start_round, halt_witness, srec.rejoin_pending ? ", still down at the end" : "");
 	printf("tx: %" PRIu64 " control frames, %" PRIu64 " fragments, late max %.2f us at %+.1f ms (%" PRIu64 " > guard), waited for rx max %.2f us,"
 	       " loop gap max %.2f us at %+.1f ms\n",
 	       stx.ctrl_sent, stx.frags_sent, stx.tx_late_max / 1e3, ((double)stx.tx_late_max_at - start_round * o.round_ns) / 1e6,
@@ -1013,13 +1636,26 @@ int main(int argc, char **argv)
 		       " sched_lag_max_us=%.1f sched_lag_max_at_s=0 peers=%" PRIu64
 		       " lat_min=%.2f lat_p50=%.2f lat_p90=%.2f lat_p99=%.2f lat_p999=%.2f lat_max=%.2f lat_mean=%.2f"
 		       " halted=%d halt_round_rel=%" PRIu64 " round_ns=%" PRIu64 " frags_cap=%d tx_late_max_us=%.2f rx_gap_max_us=%.2f"
-		       " ctrl_late=%" PRIu64 " pay_late=%" PRIu64 " ack_disagree=%" PRIu64 " hop_max_us=%.2f ctrl_hop_max_us=%.2f tx_gap_max_us=%.2f\n",
+		       " ctrl_late=%" PRIu64 " pay_late=%" PRIu64 " ack_disagree=%" PRIu64 " hop_max_us=%.2f ctrl_hop_max_us=%.2f tx_gap_max_us=%.2f"
+		       " halts=%" PRIu64 " rejoins=%" PRIu64 " outage_ms=%.3f down_at_end=%" PRIu64 " switches=%" PRIu64 " own_decided=%" PRIu64 " own_uncommitted=%" PRId64 "\n",
 		       o.node, o.interval_ns, sec, spr.proposed, spr.rejected, scs.committed, spr.proposed / sec, scs.committed / sec,
 		       scs.records, srx.lost_records, scs.seen_late, spr.sched_late, spr.sched_lag_max / 1e3, scs.peer_reqs,
 		       h->n ? h->min / 1e3 : 0, hpct(h, .5), hpct(h, .9), hpct(h, .99), hpct(h, .999), h->max / 1e3,
 		       h->n ? h->sum / 1e3 / h->n : 0, halted, halted ? halt_round - start_round : 0, o.round_ns, frags_cap,
 		       stx.tx_late_max / 1e3, srx.rx_gap_max / 1e3, srx.ctrl_late, srx.pay_late, srx.ack_disagree,
-		       H[H_HOP]->max / 1e3, srx.ctrl_hop_max / 1e3, stx.tx_gap_max / 1e3);
+		       H[H_HOP]->max / 1e3, srx.ctrl_hop_max / 1e3, stx.tx_gap_max / 1e3,
+		       srec.halts, srec.rejoins, (srec.outage_ns + (srec.rejoin_pending ? stop_round * o.round_ns - srec.t_halt : 0)) / 1e6,
+		       srec.rejoin_pending, srec.switches, srec.own_decided,
+		       (int64_t)(stx.frags_sent - scs.committed - srec.own_decided));
+		/* the whole own-commit histogram, ssr-bench's --hist format, each line
+		 * prefixed "HIST " (run.sh cuts them into <host>_<load>.hist): the
+		 * process runs as root on hosts whose ~/SSR is NFS (root squash), so
+		 * it cannot write the file itself */
+		printf("HIST # latency histogram, ns: bin_lo count (bins of %d ns)\n", HB_NS);
+		for (i = 0; i < HB_N; i++)
+			if (h->b[i])
+				printf("HIST %d %u\n", i * HB_NS, h->b[i]);
+		printf("HIST # over %" PRIu64 " max %" PRIu64 " n %" PRIu64 " below 0\n", h->over, h->max, h->n);
 	}
 	return halted ? 2 : 0;
 }

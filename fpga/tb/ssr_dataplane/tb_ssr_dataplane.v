@@ -95,7 +95,7 @@
  *       a late control frame ........................ E10
  *       payload while halted ........................ H2
  *
- *   ssr_payload_stage.v / ssr_payload_dma_writer.v / ssr_dma_tag_pool.v
+ *   ssr_fragment_stage.v / ssr_fragment_dma_writer.v / ssr_dma_tag_pool.v
  *       a frame becomes one page, header on top ..... C1
  *       host address = base + region + page ......... C1
  *       ... for 280 rounds, across the ring wrap .... I1
@@ -103,12 +103,10 @@
  *       self_index, our own region untouched) ....... the node1 build, every test
  *       the stage holds frames while delivery is off  F1
  *       ... and fills, and the node halts, past it .. H4
- *       a page DMA that returns an error ............ F4
  *
  *   ssr_presence_tracker.v
  *       a peer that sends nothing counts 0 .......... C2
  *       a peer short one fragment: its prefix ....... H1
- *       a failed page withdraws presence ............ F4
  *       no late fragments over a long run ........... I1
  *       a round evicted before its record: stale .... I2
  *
@@ -147,7 +145,7 @@
  *                                                           vectors disagree, the
  *                                                           node halts
  *   ssr_rx_engine: drop the ack rung (hdr_ack_ok = 1)       E14, H1
- *   ssr_payload_dma_writer: drop "+ page_off" from host_addr    95 errors: every page after
+ *   ssr_fragment_dma_writer: drop "+ page_off" from host_addr    95 errors: every page after
  *                                                           frag 0 lands on frag 0
  *   ssr_dataplane: the verdict writer's status valid from   2 errors: I2 - a page's
  *   the data DMA, not the control DMA                       completion ends the record
@@ -174,7 +172,7 @@
  *   ssr_proposal_dma_reader: flush leaves CONSUMER              G3
  *   ssr_dataplane: .i_prop_consumer(32'd0)                  C1
  *   -- the AU200 geometry --
- *   ssr_payload_stage: every beat to segment 0              64 errors: C1, every page
+ *   ssr_fragment_stage: every beat to segment 0              64 errors: C1, every page
  *                                                           wrong from beat 1 on
  *   ssr_proposal_buffer: every beat read from segment 0     B2: the payload is the
  *                                                           wrong beats of the entry
@@ -279,7 +277,7 @@ localparam integer DMA_IMM_WIDTH  = 32;
 localparam integer DMA_LEN_WIDTH  = 16;
 localparam integer DMA_TAG_WIDTH  = 13;
 localparam integer RAM_SEL_WIDTH  = 1;
-localparam integer RAM_ADDR_WIDTH = 19;
+localparam integer RAM_ADDR_WIDTH = 18;
 // A RAM row is two 512-bit segments side by side, so two beats: beat k of a
 // slot is segment k%2 of the slot's row k/2.
 localparam integer RAM_SEG_COUNT  = 2;
@@ -339,6 +337,9 @@ localparam [31:0] RUN_ID_B = 32'h0000_0078;   // the run after the reboot in H3
 localparam [31:0] RUN_ID_C = 32'h0000_0079;   // the run with the latency probe on (K1)
 localparam [31:0] RUN_ID_D = 32'h0000_007A;   // the drop-round run (H5)
 localparam [31:0] RUN_ID_E = 32'h0000_007B;   // the healthy run H5 leaves behind
+localparam [31:0] RUN_ID_F = 32'h0000_007C;   // the set-in-the-vector run (H6)
+localparam [31:0] RUN_ID_G = 32'h0000_007D;   // H6's second run (the example)
+localparam [31:0] RUN_ID_H = 32'h0000_007E;   // the healthy run H6 leaves behind
 
 `include "ssr_packet.vh"
 `include "ssr_verdict.vh"
@@ -450,10 +451,6 @@ localparam [23:0] REG_TX_EMPTY         = 24'h448;
 localparam [23:0] REG_TX_OVERRUN       = 24'h44C;
 localparam [23:0] REG_TX_MISSED        = 24'h450;
 localparam [23:0] REG_TX_HOST_FRAMES   = 24'h454;
-localparam [23:0] REG_TX_CPL_COUNT     = 24'h458;
-localparam [23:0] REG_TX_CPL_TS_0      = 24'h45C;
-localparam [23:0] REG_TX_CPL_TS_1      = 24'h460;
-localparam [23:0] REG_TX_CPL_TS_2      = 24'h464;
 localparam [23:0] REG_RX_FRAMES        = 24'h480;
 localparam [23:0] REG_RX_ACCEPT        = 24'h484;
 localparam [23:0] REG_RX_CTRL          = 24'h488;
@@ -1380,6 +1377,7 @@ reg [15:0] frame_len_reg, frame_idx_reg;
 reg [63:0] last_ctrl_round;
 reg        frame_is_ssr = 1'b0;
 reg        frame_is_ctrl = 1'b0;
+integer    k_sa;
 integer    frags_this_round = 0;       // fragments since the last control frame
 integer    last_round_frags = 0;       // ... as they stood when the next control frame went out
 reg [63:0] last_frags_round = 64'd0;   // ... and the round they belonged to
@@ -1446,10 +1444,9 @@ always @(posedge clk) begin
                 check(seen[SSR_OFF_RESERVED*8 +: (SSR_OFF_PAYLOAD-SSR_OFF_RESERVED)*8] == 0,
                       "header padding must be zero");
                 check(seen[34*8 +: 16] == 16'd0, "the retired frag_count bytes must be zero");
-                // Byte 15: a control frame carries our sound set in force (the
-                // one peers must hold to trust it), a fragment carries zero.
-                check(seen[SSR_OFF_SOUND_SET*8 +: 8] == (frame_is_ctrl ? dut.core_rx_sound_set : 8'd0),
-                      "byte 15 must be our sound set on a control frame and zero on a fragment");
+                // Byte 15 is reserved since rev111 (it carried our sound set):
+                // zero on every frame (count_ack.md section 13).
+                check(seen[SSR_OFF_SOUND_SET*8 +: 8] == 8'd0, "byte 15 is reserved: zero on every frame");
 
                 if (frame_is_ctrl) begin
                     ssr_ctrl_frames = ssr_ctrl_frames + 1;
@@ -1457,11 +1454,27 @@ always @(posedge clk) begin
                     // ack[self] is what we sent in the round before. Checked
                     // only across consecutive rounds: after a halt the round
                     // before was never ours to report.
+                    // (On the wire a member's entry is 1 + the count,
+                    // count_ack.md section 13.)
                     if (ssr_ctrl_frames > 1 && rd64(SSR_OFF_ROUND_ID) == last_ctrl_round + 64'd1)
-                        check(ctrl_ack[NODE_ID*8 +: 8] == frags_this_round[7:0],
+                        check(ctrl_ack[NODE_ID*8 +: 8] == frags_this_round[7:0] + 8'd1,
                               $sformatf("round %0d's control frame says we sent %0d in round %0d; %0d went out",
                                         rd64(SSR_OFF_ROUND_ID), ctrl_ack[NODE_ID*8 +: 8], last_ctrl_round, frags_this_round));
                     check(ctrl_ack[63:NODE_COUNT*8] == 0, "ack bytes past the cluster are zero");
+                    // The set is in the vector (count_ack.md section 13): every
+                    // node outside our sound set in force reads 0 (bottom),
+                    // whatever we counted of it, and every member 1 + its
+                    // count, never 0. H5 counts fragments of a node just
+                    // dropped; the rev110p dataplane sent that count here.
+                    for (k_sa = 0; k_sa < NODE_COUNT; k_sa = k_sa + 1)
+                        if (!dut.core_rx_sound_set[k_sa])
+                            check(ctrl_ack[k_sa*8 +: 8] == 8'd0,
+                                  $sformatf("round %0d's control frame says %0d for node %0d, outside our sound set %02h: it must say 0",
+                                            rd64(SSR_OFF_ROUND_ID), ctrl_ack[k_sa*8 +: 8], k_sa, dut.core_rx_sound_set));
+                        else
+                            check(ctrl_ack[k_sa*8 +: 8] != 8'd0,
+                                  $sformatf("round %0d's control frame says 0 for node %0d, a member of our sound set %02h: a member is never 0",
+                                            rd64(SSR_OFF_ROUND_ID), k_sa, dut.core_rx_sound_set));
                     // The count TX_EMPTY keeps: a round that ended with nothing sent.
                     if (ssr_ctrl_frames > 1 && frags_this_round == 0) ssr_empty_ctrl = ssr_empty_ctrl + 1;
                     last_round_frags = frags_this_round;
@@ -1676,14 +1689,17 @@ begin
 end
 endtask
 
-// A peer's control frame: one beat, carrying its ack vector and its sound
-// set. A healthy peer believes the sound set we believe (both drop whoever
-// failed the same evaluation); peer_sound_xor makes one that does not.
+// A peer's control frame: one beat, carrying its ack vector. A healthy peer
+// believes the sound set we believe (both drop whoever failed the same
+// evaluation); peer_sound_xor makes one that does not, and model_ack zeroes the
+// peer's vector by the set it believes. The peers still write that set into
+// byte 15, which the RTL no longer reads (count_ack.md section 13): every frame
+// of the bench checks that it is ignored.
 task send_peer_ctrl(input integer node, input [63:0] round, input [31:0] run,
                     input [63:0] ack);
 begin
     send_rx_frame(SSR_ETHERTYPE_TB, node[7:0], SSR_KIND_CTRL, ack,
-                  dut.core_rx_sound_set ^ peer_sound_xor[node], run, round,
+                  dut.core_rx_sound_set ^ peer_sound_xor[node] ^ peer_b15_xor[node], run, round,
                   16'd0, 16'd0, 0, 1'b1, 1'b0);
 end
 endtask
@@ -1705,7 +1721,9 @@ reg [7:0] peer_short_mask= 8'd0;          // ... of those, which deliver one few
 integer   peer_frags     = 2;             // fragments per peer per round
 reg [63:0] peer_ack_xor [0:7];            // flipped into a peer's ack: a peer that disagrees
 reg [7:0]  peer_sound_xor [0:7];          // flipped into a peer's sound set: a peer that believes another
+reg [7:0]  peer_b15_xor [0:7];            // flipped into byte 15 only: a peer that names another set there (H6)
 integer   pr_i;
+initial for (pr_i = 0; pr_i < 8; pr_i = pr_i + 1) peer_b15_xor[pr_i] = 8'd0;
 initial for (pr_i = 0; pr_i < 8; pr_i = pr_i + 1) begin peer_ack_xor[pr_i] = 64'd0; peer_sound_xor[pr_i] = 8'd0; end
 
 // ---- the peers' view of each round (docs/count_ack.md) ----
@@ -1720,32 +1738,45 @@ integer   peer_claim [0:127];
 initial for (pr_i = 0; pr_i < 128; pr_i = pr_i + 1) begin peer_deliv[pr_i] = 0; peer_claim[pr_i] = 0; end
 initial for (pr_i = 0; pr_i < 16; pr_i = pr_i + 1) dut_frags[pr_i] = 0;
 
-// Peer j's ack vector about round r: its own claim, what the other peer
-// delivered, and what the port monitor saw us send. Exactly our own vector
-// when nothing was lost - which is what makes a healthy peer a witness.
+// Peer j's ack vector about round r, as it sends it (count_ack.md section 13):
+// 0 for every node outside the sound set j believes (ours, XOR
+// peer_sound_xor[j]), and for a member 1 + the count - its own claim, what the
+// other peer delivered, and what the port monitor saw us send. Exactly the
+// vector we send when nothing was lost and the sets agree - which is what
+// makes a healthy peer a witness.
 function [63:0] model_ack(input integer j, input [63:0] r);
     integer k;
+    reg [7:0] sj;
 begin
     model_ack = 64'd0;
+    sj = dut.core_rx_sound_set ^ peer_sound_xor[j];
     for (k = 0; k < NODE_COUNT; k = k + 1)
-        model_ack[k*8 +: 8] = (k == NODE_ID) ? dut_frags[r % 16]
-                            : (k == j)       ? peer_claim[k*16 + r % 16]
-                            :                  peer_deliv[k*16 + r % 16];
+        model_ack[k*8 +: 8] = !sj[k]         ? 8'd0
+                            : (k == NODE_ID) ? dut_frags[r % 16] + 1
+                            : (k == j)       ? peer_claim[k*16 + r % 16] + 1
+                            :                  peer_deliv[k*16 + r % 16] + 1;
+end
+endfunction
+
+// The vector we send about round r, predicted the same way: 1 + the count for
+// our sound set's members (for a peer what it delivered), 0 outside it.
+function [63:0] model_self_ack(input [63:0] r);
+    integer k;
+begin
+    model_self_ack = 64'd0;
+    for (k = 0; k < NODE_COUNT; k = k + 1)
+        model_self_ack[k*8 +: 8] = !dut.core_rx_sound_set[k] ? 8'd0
+                                 : (k == NODE_ID) ? dut_frags[r % 16] + 1
+                                 :                  peer_deliv[k*16 + r % 16] + 1;
 end
 endfunction
 
 // Whether we will find peer j's ack about round r different from ours - the
 // ack rung's verdict, predicted, for the receive counter model (SECTION 17).
-// The ack is compared only over our sound set's members, and only between
-// equal sound sets (docs/count_ack.md section 11).
+// The whole vectors, as sent, are compared (docs/count_ack.md section 13).
 function peer_disagrees(input integer j, input [63:0] r);
-    integer k;
-    reg [63:0] mask;
 begin
-    for (k = 0; k < 8; k = k + 1) mask[k*8 +: 8] = {8{dut.core_rx_sound_set[k]}};
-    peer_disagrees = (peer_sound_xor[j] != 8'd0)
-                  || ((peer_ack_xor[j] & mask) != 64'd0)
-                  || (dut.core_rx_sound_set[j] && (peer_claim[j*16 + r % 16] != peer_deliv[j*16 + r % 16]));
+    peer_disagrees = ((model_ack(j, r) ^ peer_ack_xor[j]) != model_self_ack(r));
 end
 endfunction
 
@@ -2069,16 +2100,14 @@ begin
 end
 endfunction
 
-integer wr_force_error = 0;       // the next N page descriptors fail
 reg     cpl_hold = 1'b0;          // hold every completion (the fence test)
-integer wr_error_node = -1;       // ... only for pages of this node (-1: any)
-integer wr_error_delay = 0;       // extra cycles before a failed completion
 
-// Park ONE page's completion while everything behind it goes on completing:
-// the way a single TLP can be starved on a real fabric while its neighbours
-// are not. The parked page stays outstanding for the fence until released.
-// (cpl_hold and wr_error_delay both stall the whole queue, which is a
-// different, harsher case - the stage fills and the node halts, H4.)
+// Park ONE page's completion until released. Corundum's write engine
+// (dma_if_pcie_wr) reports completions in the order it took the descriptors
+// and never reports an error, so the pages behind the parked one wait with it;
+// the verdict records, on the control DMA, go on. The parked page stays
+// outstanding for the fence until released. (cpl_hold stalls both queues, the
+// harsher case - the stage fills and the node halts, H4.)
 integer park_req   = 0;           // park the next N page completions ...
 integer park_node  = -1;          // ... of this node (-1: any)
 reg     park_release = 1'b0;      // level: let the parked completion go
@@ -2201,7 +2230,6 @@ endtask
 integer e_slot, e_beats, e_r, e_ridx;
 reg [AXIS_DATA_WIDTH-1:0] e_row;
 reg [63:0] e_addr, e_rec_round;
-reg [3:0]  e_err;
 reg [DMA_TAG_WIDTH-1:0] e_tag;
 
 initial begin : write_dma_engine
@@ -2247,12 +2275,11 @@ initial begin : write_dma_engine
             @(negedge clk);
             cwr_status_valid = 1'b0;
             vq_rd = vq_rd + 1;
-        end else if (!rst && wq_rd != wq_wr) begin
+        end else if (!rst && wq_rd != wq_wr && !parked) begin
             // a page, on the data DMA
             e_addr = wq_addr[wq_rd % WQ];
             e_tag  = wq_tag [wq_rd % WQ];
             e_beats = (wq_len[wq_rd % WQ] + BEAT_BYTES - 1) / BEAT_BYTES;
-            e_err  = 4'd0;
             ram_read_beats(1'b0, wq_ram[wq_rd % WQ] / BEAT_BYTES, e_beats);
             e_slot = pg_next % PG_MAX; pg_next = pg_next + 1;
             pg_key[e_slot]   = e_addr;
@@ -2261,12 +2288,6 @@ initial begin : write_dma_engine
             for (e_r = e_beats; e_r < SLOT_BEATS; e_r = e_r + 1)
                 pg_data[e_slot*SLOT_BEATS + e_r] = {AXIS_DATA_WIDTH{1'b0}};
             pg_valid[e_slot] = 1'b1;
-            if (wr_force_error > 0 && (wr_error_node < 0 || addr_node(e_addr) == wr_error_node)) begin
-                e_err = 4'd2;
-                wr_force_error = wr_force_error - 1;
-                repeat (wr_error_delay) @(posedge clk);
-            end
-
             repeat (dma_latency) @(posedge clk);
             while (cpl_hold) @(posedge clk);
             @(negedge clk);
@@ -2281,11 +2302,9 @@ initial begin : write_dma_engine
                 e_ridx = addr_ridx(e_addr) % 256;
                 out_by_ridx[e_ridx] = out_by_ridx[e_ridx] - 1;
                 wr_status_tag   = e_tag;
-                wr_status_error = e_err;
                 wr_status_valid = 1'b1;
                 @(negedge clk);
                 wr_status_valid = 1'b0;
-                wr_status_error = 4'd0;
             end
             wq_rd = wq_rd + 1;
         end
@@ -2537,8 +2556,6 @@ endtask
 
 integer n, k;
 reg [31:0] rd, rd0, rd1, rd2;
-reg [95:0]             csr_ts;
-reg [PTP_TS_WIDTH-1:0] model_ts;
 integer frames_before, cpl_before, if_cpl_before, mux_dma_before;
 integer descs_before, hostrx_before, entries_armed;
 integer t_node, t_frag, round_guard;
@@ -2558,7 +2575,7 @@ begin
     csr_read(REG_TYPE, rd);
     check(rd == 32'h53535201, $sformatf("TYPE %08h, expected 53535201", rd));
     csr_read(REG_VERSION, rd);
-    check(rd == 32'h00000900, $sformatf("VERSION %08h, expected 00000900", rd));
+    check(rd == 32'h00000A00, $sformatf("VERSION %08h, expected 00000A00", rd));
 
     csr_write(REG_SCRATCH, 32'hA5A5_1234);
     csr_read(REG_SCRATCH, rd);
@@ -2742,26 +2759,13 @@ endtask
 
 task test_B3_completions;
 begin
-    banner("B3  SSR completions are consumed and the transmit timestamp is published");
+    banner("B3  SSR completions are consumed");
 
     check(ssr_cpl_model_count > 0, "the port model never returned an SSR completion");
     check(if_cpl_seen == 0,
           $sformatf("%0d completions reached the interface before any host frame was sent", if_cpl_seen));
-    csr_expect(REG_TX_CPL_COUNT, ssr_cpl_model_count, "TX_CPL_COUNT");
-
-    cpl_before = ssr_cpl_model_count;
-    wait (ssr_cpl_model_count > cpl_before);
-    model_ts = last_ssr_cpl_ts_model;
-    repeat (4) @(posedge clk);
-    csr_read(REG_TX_CPL_TS_0, rd0);
-    csr_read(REG_TX_CPL_TS_1, rd1);
-    csr_read(REG_TX_CPL_TS_2, rd2);
-    // PTP_TS_WIDTH bits, zero-extended to 96: on the AU200 the 48-bit
-    // relative timestamp, so TX_CPL_TS_2 and the top half of _1 read 0.
-    csr_ts = {rd2, rd1, rd0};
-    check(csr_ts == {{(96-PTP_TS_WIDTH){1'b0}}, model_ts},
-          $sformatf("TX_CPL_TS reads %024h, the port reported %024h", csr_ts, model_ts));
-    check(model_ts != {PTP_TS_WIDTH{1'b0}}, "the captured timestamp should not be zero");
+    // (TX_CPL_COUNT / TX_CPL_TS went with RB 0xA00; the stamp's ns reach
+    // TX_MAC_TOD, checked by K1.)
 end
 endtask
 
@@ -2811,7 +2815,6 @@ begin
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "the core must still be running");
     csr_expect(REG_FAULT, 32'd0, "FAULT (TX_LEN_MISMATCH and friends)");
-    csr_expect(REG_TX_CPL_COUNT, ssr_cpl_model_count, "TX_CPL_COUNT");
     check(if_cpl_seen == host_cpl_model_count,
           $sformatf("%0d host completions forwarded, the port returned %0d", if_cpl_seen, host_cpl_model_count));
 end
@@ -3384,71 +3387,6 @@ begin
 end
 endtask
 
-task test_F4_page_write_error;
-begin
-    banner("F4  a page DMA that fails: the slot is released, presence is withdrawn, the host sees the loss");
-
-    // One of node 2's pages fails, and the failure is reported a round late.
-    // The ack reports what arrived on the wire, not what reached the host, so
-    // the cluster commits node 2's pages all the same, and the record says
-    // frag_count[2] > 0 with present_set[2] clear: committed, but this host's
-    // copy is lost - exactly the disagreement the two fields exist to express.
-    csr_read(REG_PAY_ERR,    snap_a);
-    csr_read(REG_PRES_ERR,   snap_b);
-    csr_read(REG_STAGE_FULL, snap_c);
-    goto_midround;
-    @(posedge dut.round_start_pulse);
-    rec_round      = dut.current_round_id;      // the round whose page will fail
-    wr_error_node  = PEER_B;
-    wr_error_delay = ROUND_CYCLES + ROUND_CYCLES/2;
-    wr_force_error = 1;
-    round_guard = 0;
-    while (wr_force_error > 0 && round_guard < 4) begin wait_rounds(1); round_guard = round_guard + 1; end
-    check(wr_force_error == 0, "the engine never consumed the forced error");
-    wr_error_node = -1;
-    wr_error_delay = 0;
-
-    // The round is decided at the control deadline of the round after it, so
-    // its record may already be the latest one by the time the forced error
-    // has been consumed: look at that first, then wait for newer ones.
-    // Its record is fenced behind the failing completion, so it lands late
-    // and the next round's record can land in the same round: scan every
-    // record from here on rather than only the latest.
-    want_addr = rec_round;
-    round_guard = 0;
-    rec_scan = (rec_next > 0) ? rec_next - 1 : 0;
-    rec_round = 0;
-    while (rec_round != want_addr && round_guard < 8) begin
-        while (rec_scan < rec_next && rec_round != want_addr) begin
-            decode_record(rec_scan);
-            rec_scan = rec_scan + 1;
-        end
-        if (rec_round != want_addr) begin
-            wait_verdicts(rec_next + 1, 4);
-            round_guard = round_guard + 1;
-        end
-    end
-    check(rec_round == want_addr, $sformatf("never saw the record for the round with the failed page (%0d)", want_addr));
-    if (rec_round == want_addr) begin
-        check(rec_set[PEER_B] && rec_fc[PEER_B] == peer_frags[15:0],
-              "the ack reports the wire: the peer's pages are committed");
-        check(!rec_pres[PEER_B], "but its page did not reach the host: the peer is not present");
-        check(rec_pres[PEER_A] && rec_pres[NODE_ID], "the other nodes are unaffected");
-    end
-    csr_expect(REG_PAY_ERR,  snap_a + 32'd1, "PAY_ERR");
-    csr_expect(REG_PRES_ERR, snap_b + 32'd1, "PRES_ERR");
-    csr_expect(REG_PRES_ERR_MISS, 32'd0, "PRES_ERR_MISS (the round was still held)");
-    check(verdict_fence_faults == 0, "the fence held across the late failure");
-
-    // The slot was released regardless: the stage keeps taking frames.
-    wait_verdicts(rec_next + 1, 6);
-    decode_last_record;
-    check(rec_pres == 8'b111, $sformatf("present_set %02h on the round after the failure", rec_pres));
-    csr_expect(REG_STAGE_FULL, snap_c, "STAGE_FULL unchanged by a failed page");
-end
-endtask
-
-
 // ============================================================================
 //              GROUP G - DMA FAULTS ON THE PROPOSAL SIDE
 // ============================================================================
@@ -3655,8 +3593,8 @@ task test_I2_stale_record;
 begin
     banner("I2  a page held past the tracker's memory: the record is stale, not wrong");
 
-    // Fewer pages per round, so a slot stuck behind the parked one does not
-    // fill the stage (release is in order: the parked slot pins free_ptr).
+    // Fewer pages per round, so the pages held behind the parked one (the
+    // completions are in order) do not fill the stage.
     // Changed in the quiet half of a round, when the driver is not sending.
     goto_midround;
     saved_frags = peer_frags;
@@ -3990,6 +3928,102 @@ begin
 end
 endtask
 
+task test_H6_the_set_is_in_the_vector;
+    reg [63:0] ex_round;
+    reg [31:0] disagree_before;
+begin
+    banner("H6  the sound set travels in the ack vector: byte 15 is unread, a member's entry is never 0");
+
+    // docs/count_ack.md section 13. On the wire a member's entry is 1 + its
+    // count and a node outside the sender's sound set is 0, so two vectors are
+    // equal exactly when the senders believe the same set and hold the same
+    // counts. Node PEER_B falls silent and both survivors drop it. Then:
+    //  (a) PEER_A names PEER_B in byte 15 but believes what we believe: its
+    //      vector is ours, it is a witness, nothing halts. The rev110p
+    //      dataplane required byte 15 to equal our set and halted here.
+    //  (b) recovery_check's counterexample to a plain 0 for "outside" (V3,
+    //      count_ack.md section 13): PEER_A still believes PEER_B, which sends
+    //      nothing. With 0 for both "outside" and "sent nothing" its vector
+    //      would equal ours and make it a witness of a node whose set differs.
+    //      With 1 + count it says 1 for PEER_B where we say 0: no witness, we
+    //      are alone below the quorum of 2, and halt.
+    //  (c) the example, in a new run: PEER_A believes PEER_B and holds 5 of its
+    //      fragments of round r that never reached us. [k, k, 6] against our
+    //      [k, k, 0]: no witness, halt on r. Our row in the halt record is in
+    //      plain counts: 0 for PEER_B.
+    fresh_run(RUN_ID_F);
+
+    goto_midround;
+    peer_mask[PEER_B] = 1'b0;                           // silent from the next round
+    wait_rounds(3);
+    csr_read(REG_CUR_SOUND_SET, rd);
+    check(rd[NODE_COUNT-1:0] == (ALL_MEMBERS & ~PEER_B_BIT), $sformatf("H6: CURRENT_SOUND_SET %02h after PEER_B fell silent", rd[7:0]));
+
+    // (a)
+    csr_read(REG_RX_ACK_DISAGREE, disagree_before);
+    goto_midround;
+    peer_b15_xor[PEER_A] = PEER_B_BIT;
+    wait_rounds(4);
+    csr_read(REG_CORE_STATUS, rd);
+    check(rd[0] == 1'b0, "H6a: a peer whose byte 15 names another set but whose vector is ours is a witness: no halt");
+    csr_expect(REG_RX_ACK_DISAGREE, disagree_before, "H6a: RX_ACK_DISAGREE (byte 15 is not read)");
+    peer_b15_xor[PEER_A] = 8'd0;
+
+    // (b)
+    goto_midround;
+    peer_sound_xor[PEER_A] = PEER_B_BIT;                // PEER_A believes PEER_B again; PEER_B sends nothing
+    ex_round = dut.current_round_id;                    // its ack about this round, sent in the next, says 1
+    round_guard = 0;
+    csr_read(REG_CORE_STATUS, rd);
+    while (rd[0] == 1'b0 && round_guard < 6) begin
+        wait_rounds(1);
+        csr_read(REG_CORE_STATUS, rd);
+        round_guard = round_guard + 1;
+    end
+    check(rd[0] == 1'b1, "H6b: a peer believing a node that sent nothing says 1 for it, we say 0: no witness, halted");
+    csr_read(REG_HALT_ROUND_LO, rd0);
+    check(rd0 == ex_round[31:0], $sformatf("H6b: HALT_ROUND %0d, expected %0d", rd0, ex_round));
+    csr_read(REG_HALT_WITNESS, rd0);
+    check(rd0[7:0] == SELF_BIT, $sformatf("H6b: HALT_WITNESS %02h: only ourselves", rd0[7:0]));
+    rx_verify("H6b");
+
+    // (c)
+    peer_sound_xor[PEER_A] = 8'd0;
+    fresh_run(RUN_ID_G);
+    goto_midround;
+    peer_mask[PEER_B] = 1'b0;
+    wait_rounds(3);
+    goto_midround;
+    peer_sound_xor[PEER_A] = PEER_B_BIT;
+    // Mid-round q: from here PEER_A believes PEER_B and holds 5 of its
+    // fragments of q; its ack about q, built in q+1, says 6 for PEER_B.
+    ex_round = dut.current_round_id;
+    peer_deliv[PEER_B*16 + ex_round % 16] = 5;
+    round_guard = 0;
+    csr_read(REG_CORE_STATUS, rd);
+    while (rd[0] == 1'b0 && round_guard < 6) begin
+        wait_rounds(1);
+        csr_read(REG_CORE_STATUS, rd);
+        round_guard = round_guard + 1;
+    end
+    check(rd[0] == 1'b1, "H6c: [k,k,6] against our [k,k,0]: no witness, below the quorum, halted");
+    csr_read(REG_HALT_ROUND_LO, rd0);
+    check(rd0 == ex_round[31:0], $sformatf("H6c: HALT_ROUND %0d, expected the example round %0d", rd0, ex_round));
+    csr_read(REG_HALT_SELF_ACK_LO, rd1);
+    check(rd1[PEER_B*8 +: 8] == 8'd0 && rd1[PEER_A*8 +: 8] == peer_frags[7:0],
+          $sformatf("H6c: HALT_SELF_ACK %08h: plain counts, %0d for PEER_A and 0 for PEER_B", rd1, peer_frags));
+    wait_rounds(1);
+    find_event(SSRV_KIND_HALT, 8);
+    check(rec_found && rec_round == ex_round && rec_fc[PEER_B] == 16'd0 && rec_fc[PEER_A] == peer_frags[15:0]
+          && rec_used == (ALL_MEMBERS & ~PEER_B_BIT),
+          $sformatf("H6c: HALT record round %0d, row %0d/%0d, used_set %02h", rec_round, rec_fc[PEER_A], rec_fc[PEER_B], rec_used));
+    rx_verify("H6c");
+
+    peer_sound_xor[PEER_A] = 8'd0;
+    fresh_run(RUN_ID_H);
+end
+endtask
+
 task test_H5_the_drop_round;
     reg [63:0] short_round;
     reg [31:0] sound_drops_before;
@@ -4177,7 +4211,7 @@ begin
     // deliver must not keep promising to; the alternative is a record that
     // commits pages that never reached the host.
     csr_read(REG_STAGE_FULL, snap_a);
-    csr_expect(REG_HALT_COUNT, 32'd1, "HALT_COUNT before (H2's halt)");
+    csr_expect(REG_HALT_COUNT, 32'd3, "HALT_COUNT before (H2's and H6's halts)");
     csr_write(REG_DLV_CONTROL, DLV_CTRL_VERDICT);        // payload off
     round_guard = 0;
     csr_read(REG_CORE_STATUS, rd);
@@ -4193,7 +4227,7 @@ begin
     check(rd[0] == 1'b1, $sformatf("the node was still running %0d rounds after the stage filled", round_guard));
     csr_read(REG_HALT_REASON, rd);
     check(rd == 32'd1, $sformatf("HALT_REASON %0d, expected 1 (no agreed row)", rd));
-    csr_expect(REG_HALT_COUNT, 32'd2, "HALT_COUNT");
+    csr_expect(REG_HALT_COUNT, 32'd4, "HALT_COUNT");
     csr_write(REG_DLV_CONTROL, DLV_CTRL_BOTH);
 end
 endtask
@@ -4277,7 +4311,6 @@ begin
     // (The node is halted by now - H4 - so its own completions are quiet.)
     repeat (ROUND_CYCLES) @(posedge clk);
     csr_expect(REG_TX_HOST_FRAMES,   mux_dma0,            "TX_MUX_DMA_FRAMES");
-    csr_expect(REG_TX_CPL_COUNT, ssr_cpl_model_count, "TX_CPL_COUNT");
 end
 endtask
 
@@ -4360,7 +4393,6 @@ initial begin : main_sequence
     test_F1_payload_delivery_off;
     test_F2_verdict_delivery_off;
     test_F3_the_fence;
-    test_F4_page_write_error;
 
     test_G1_read_error;
     test_G2_recovers_after_the_error;
@@ -4373,6 +4405,7 @@ initial begin : main_sequence
     test_H2_halt;
     test_H3_reboot;
     test_H5_the_drop_round;
+    test_H6_the_set_is_in_the_vector;
     test_K1_the_latency_probe;
     test_H4_host_stops_taking_delivery;
 
@@ -4415,6 +4448,9 @@ initial begin
     $display("  errors   : %0d", errors + 1);
     $finish;
 end
+
+// the equivalence check's transaction trace (+trace; docs/simplify.md 3)
+`include "tb_trace.vh"
 
 endmodule
 

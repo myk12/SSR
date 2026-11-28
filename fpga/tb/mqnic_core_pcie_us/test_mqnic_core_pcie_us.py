@@ -1037,8 +1037,6 @@ async def run_test_ssr_dataplane(dut):
     dt = b.delta(await b.tx_counters(), tx0)
     tb.log.info("tx counters: %s", dt)
     assert dt["tx_pay_frames"] == 3 and dt["tx_overrun"] == 0 and dt["tx_missed"] == 0
-    assert dt["tx_cpl_count"] == dt["tx_ctrl_frames"] + dt["tx_pay_frames"], \
-        "every SSR frame's transmit completion must come back to the mux"
 
     # A peer that proposes nothing is still in, with zero fragments.
     await harness.midround()
@@ -1419,7 +1417,6 @@ async def run_test_ssr_nic_coexist(dut):
     tb.log.info("rx %s\ntx %s", d, dt)
     assert d["rx_host_frames"] == n_rx, "the demux must hand every host-bound frame to the host, and only those"
     assert dt["tx_host_frames"] == n_shared, "the mux must pass every host frame on SSR's interface, and only those"
-    assert dt["tx_cpl_count"] == dt["tx_ctrl_frames"] + dt["tx_pay_frames"], "SSR's completions consumed, the host's not"
     for k in ("rx_malformed", "rx_ctrl_late", "rx_window_drop", "rx_sound_drop", "rx_run_drop",
               "rx_round_drop", "rx_ack_disagree", "rx_member_drop"):
         assert d[k] == 0, f"{k} moved under host traffic: {d}"
@@ -1481,10 +1478,10 @@ async def run_test_ssr_round_offset(dut):
     await b.finish()
 
 
-@cocotb.test(skip=os.environ.get("SSR_PIPELINE") != "1")
+@cocotb.test()
 async def run_test_ssr_pipeline(dut):
     """The pipeline at D = 2 (docs/pipeline.md; needs a dataplane built with
-    `define SSR_PIPELINE, make PIPE=1). The peers' fragments of round R arrive in
+    always built since rev111). The peers' fragments of round R arrive in
     R+1, after R+1's control frames: they are taken (one round back is inside D)
     and counted for R; every node's ack about R goes out in R+2 and R is decided
     at R+2's control deadline, so its record arrives two rounds on. A fragment
@@ -1551,10 +1548,10 @@ async def run_test_ssr_pipeline(dut):
     await dev.close()
 
 
-@cocotb.test(skip=os.environ.get("SSR_PIPELINE") != "1")
+@cocotb.test()
 async def run_test_ssr_ctrl_offset(dut):
     """The control frame at offset x mid-round, D = 1 (docs/pipeline.md "The
-    control-frame offset x"; needs make PIPE=1): the two-stage pipeline send |
+    control-frame offset x"): the two-stage pipeline send |
     flight + ack. With x = 2000 ns the peers' fragments of round R arrive early in
     R+1, before the control frames at x: they are taken for R while its ack is
     still open (until x - settle), every node's ack about R goes out at x in R+1,

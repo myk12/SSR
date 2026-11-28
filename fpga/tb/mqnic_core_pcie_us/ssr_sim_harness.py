@@ -14,7 +14,10 @@ put on the wire and what it saw the RTL node send - so a peer agrees with the
 RTL node exactly when a real one would, and a peer with peer_short set (it
 delivers fewer fragments than it believes it sent) does not. A node in
 `excluded` is one the surviving peers have dropped from their sound set: their
-acks report 0 for it whatever it sends, as a real survivor's would.
+acks report 0 for it whatever it sends, as a real survivor's would - and as
+the RTL's own ack does for every node outside its sound set; a member's entry
+is 1 + its count (docs/count_ack.md section 13). The two agree only if
+`excluded` follows the RTL's set.
 
 The harness does not implement the protocol. It reads the round id and run id
 out of the RTL - a real cluster's clocks are disciplined together, and
@@ -147,20 +150,22 @@ class SSRSimHarness:
 
     # ---- building a round ----
     def ack_for(self, node: int, round_id: int) -> list[int]:
-        """Peer `node`'s ack vector about round_id: its own belief, what every
-        other peer delivered, what the RTL node sent, 0 for anyone excluded."""
+        """Peer `node`'s ack vector about round_id, as the wire carries it
+        (docs/count_ack.md section 13): 0 for anyone excluded, and for a member
+        1 + the count - its own belief, what every other peer delivered, what
+        the RTL node sent."""
         cfg = self._cfg
         log = self._peer_log.get(round_id, {})
         ack = []
         for k in range(cfg.num_nodes):
-            if k == node:
-                ack.append(log.get(k, (0, 0))[0])
-            elif k in self.excluded:
+            if k in self.excluded:
                 ack.append(0)
+            elif k == node:
+                ack.append(1 + log.get(k, (0, 0))[0])
             elif k == cfg.rtl_node_id:
-                ack.append(self._rtl_sent.get(round_id, 0))
+                ack.append(1 + self._rtl_sent.get(round_id, 0))
             else:
-                ack.append(log.get(k, (0, 0))[1])
+                ack.append(1 + log.get(k, (0, 0))[1])
         return ack
 
     def build_round(self, round_id: int, run_id: int, sound_set: int) -> list[bytes]:

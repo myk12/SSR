@@ -98,7 +98,9 @@ SYN_FILES += $(LOCAL_RTL_DIR)/wvr_tx_engine.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_rx_engine.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_rx_demux.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_mcdma.v
-SYN_FILES += $(SSR_RTL_DIR)/ssr_tx_mux.v
+# ssr_tx_mux.v: a frozen copy of SSR's (commit 131b7e8, the version every baseline bitstream was built with;
+# 2026-11-05: SSR's dataplane simplification changed its ports)
+SYN_FILES += $(LOCAL_RTL_DIR)/ssr_tx_mux.v
 INC_FILES += $(LOCAL_RTL_DIR)/wvr_hdr.vh
 INC_FILES += $(LOCAL_RTL_DIR)/wvr_packet.vh
 
@@ -196,6 +198,13 @@ IP_TCL_FILES += $(CORUNDUM_BOARD)/ip/ddr4_0.tcl
 
 # Configuration
 CONFIG_TCL_FILES = $(LOCAL_CONFIG_TCL)
+
+# THE RETRANSMISSION BUFFER'S SIZE (2026-11-07, E14's buffer study): make fpga
+# RETX_KB=4096 BUILD=build_retx4m; the paper's 256 KiB by default. It reaches
+# the RTL as the fileset's verilog_define WVR_RETX_KB (config.tcl reads it from
+# the environment; a `define in Corundum's defines.v never reaches the app block).
+RETX_KB ?= 256
+export WVR_RETX_KB := $(RETX_KB)
 
 include $(CORUNDUM_BOARD)/common/vivado.mk
 

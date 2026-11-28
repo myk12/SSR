@@ -21,15 +21,16 @@
  *         2 APPEND_OK     <term, id, lastLogIndex>
  *         3 APPEND_REJECT <id>
  *         4 RETX_REQ      <id, lastLogIndex> (the retransmission request, 4.4)
+ *         7 REQUEST       <op> a client request, follower -> leader (below)
  *     44  src id                                          1
  *     45  dst id                                          1
- *     46  op length                                       2    APPEND
+ *     46  op length                                       2    APPEND, REQUEST
  *     48  term                                            4
  *     52  prevLogIndex (APPEND) / lastLogIndex (OK, RETX) 6
  *     58  prevLogTerm                                     4    APPEND
  *     62  commitIndex                                     6    APPEND
  *     68  zero                                            60   (log HALT: the fault at 68)
- *     128 the operation                                   op length, APPEND only
+ *     128 the operation                                   op length, APPEND and REQUEST
  *
  *   The Raft fields are little endian (our choice; the host reads them).
  *
@@ -59,9 +60,21 @@
  *     16  ts_ns 4, 20 ts_sec 2 (PHC when the data completed), 22 zero
  *
  * THE HOST'S PROPOSAL ENTRY (the request; ours, shared with SSR)
- *   Requests come from the leader's host (SSR's proposal ring), not from
- *   network clients: one 2 KiB slot, 64 bytes ignored, the operation from
- *   offset 64. Every operation of a run has the same length (CFG_OP_BYTES).
+ *   Every replica's host proposes through SSR's proposal ring, as SSR's do
+ *   (the load is spread over the replicas): one 2 KiB slot, 64 bytes ignored,
+ *   the operation from offset 64. Every operation of a run has the same
+ *   length (CFG_OP_BYTES).
+ *
+ * THE REQUEST (rev 4, ours; the paper's leader takes its requests from the
+ *   network, and so does this one for requests made at a follower)
+ *   A follower's FPGA sends each of its host's requests to the leader as one
+ *   REQUEST frame (unicast, the leader id from NODE[23:16]), the APPEND's
+ *   shape with type 7 and no Raft fields; the leader's receive side files it
+ *   in a request buffer of its own next to the host's, and the generator
+ *   takes the two in turn. A REQUEST that finds the leader's buffer full is
+ *   dropped (counted), as a client's datagram would be. The follower learns
+ *   that its request committed the way Raft's followers do: from the
+ *   commitIndex of a later APPEND (the ENTRY messages in its log).
  */
 
 localparam [15:0] WVR_ETHERTYPE     = 16'h0800;
@@ -74,6 +87,7 @@ localparam [7:0]  WVR_T_REJECT      = 8'd3;
 localparam [7:0]  WVR_T_RETX        = 8'd4;
 localparam [7:0]  WVR_T_COMMIT      = 8'd5;     // log only
 localparam [7:0]  WVR_T_HALT        = 8'd6;     // log only
+localparam [7:0]  WVR_T_REQUEST     = 8'd7;     // follower -> leader
 
 localparam integer WVR_OFF_MAGIC    = 42;
 localparam integer WVR_OFF_TYPE     = 43;

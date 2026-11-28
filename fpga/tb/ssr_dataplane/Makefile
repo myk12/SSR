@@ -37,16 +37,16 @@ tb_ssr_core_timing_SRC = $(RTL_DIR)/ssr_core.v $(RTL_DIR)/ssr_csr.v
 # looks like a peer problem, so it is tested on its own.
 tb_ssr_dma_tag_pool_SRC = $(RTL_DIR)/ssr_dma_tag_pool.v
 
-# ssr_payload_stage: the landing ring for peer payload on its way to host
+# ssr_fragment_stage: the landing ring for peer payload on its way to host
 # memory. Driven by hand because the cases it exists to survive - the ring
 # filling because PCIe fell behind the wire, a frame declared bad after its
 # beats are written - cannot be produced on demand by a three-node loop.
-tb_ssr_payload_stage_SRC = $(RTL_DIR)/ssr_payload_stage.v $(PSDPRAM)
+tb_ssr_fragment_stage_SRC = $(RTL_DIR)/ssr_fragment_stage.v $(PSDPRAM)
 
-# ssr_payload_dma_writer: the stage's head becomes a DMA write descriptor, and
+# ssr_fragment_dma_writer: the stage's head becomes a DMA write descriptor, and
 # the completion becomes the slot release. A small tag pool makes starvation,
 # out-of-order completion and a DMA error all reachable.
-tb_ssr_payload_dma_writer_SRC = $(RTL_DIR)/ssr_payload_dma_writer.v $(RTL_DIR)/ssr_dma_tag_pool.v
+tb_ssr_fragment_dma_writer_SRC = $(RTL_DIR)/ssr_fragment_dma_writer.v $(RTL_DIR)/ssr_dma_tag_pool.v
 
 # ssr_presence_tracker: which nodes delivered every fragment they announced.
 # The row ssr_core broadcasts comes out of here, so a count that is off by one
@@ -82,8 +82,8 @@ tb_ssr_proposal_ring_SRC = $(RTL_DIR)/ssr_proposal_dma_reader.v $(RTL_DIR)/ssr_c
 # event kind and pipeline depth, against sums the bench computes.
 tb_ssr_own_log_SRC = $(RTL_DIR)/ssr_own_log.v
 
-UNIT_BENCHES = tb_ssr_own_log tb_ssr_core_timing tb_ssr_dma_tag_pool tb_ssr_payload_stage \
-               tb_ssr_payload_dma_writer tb_ssr_presence_tracker \
+UNIT_BENCHES = tb_ssr_own_log tb_ssr_core_timing tb_ssr_dma_tag_pool tb_ssr_fragment_stage \
+               tb_ssr_fragment_dma_writer tb_ssr_presence_tracker \
                tb_ssr_verdict_dma_writer tb_ssr_tx_engine tb_ssr_rx_engine \
                tb_ssr_rx_demux tb_ssr_proposal_ring
 
@@ -108,8 +108,8 @@ SSR_DATAPLANE_SRC = $(RTL_DIR)/ssr_dataplane.v \
                     $(RTL_DIR)/ssr_proposal_dma_reader.v \
                     $(RTL_DIR)/ssr_proposal_buffer.v \
                     $(RTL_DIR)/ssr_own_log.v \
-                    $(RTL_DIR)/ssr_payload_stage.v \
-                    $(RTL_DIR)/ssr_payload_dma_writer.v \
+                    $(RTL_DIR)/ssr_fragment_stage.v \
+                    $(RTL_DIR)/ssr_fragment_dma_writer.v \
                     $(RTL_DIR)/ssr_dma_tag_pool.v \
                     $(RTL_DIR)/ssr_presence_tracker.v \
                     $(RTL_DIR)/ssr_probe.v \
@@ -146,7 +146,7 @@ SSR_WAVE ?= +dump
 
 regress: SSR_WAVE :=
 regress: elab tb_ssr_core_timing tb_ssr_core_protocol tb_ssr_dma_tag_pool \
-         tb_ssr_payload_stage tb_ssr_payload_dma_writer tb_ssr_presence_tracker \
+         tb_ssr_fragment_stage tb_ssr_fragment_dma_writer tb_ssr_presence_tracker \
          tb_ssr_verdict_dma_writer tb_ssr_tx_engine tb_ssr_rx_demux tb_ssr_rx_engine \
          tb_ssr_proposal_ring tb_ssr_own_log tb_ssr_dataplane tb_ssr_dataplane_node1
 	@echo "=================================================="

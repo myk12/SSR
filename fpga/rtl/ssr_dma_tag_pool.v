@@ -17,12 +17,16 @@
  *   payload write for the round in slot rsel has completed". The pool does not
  *   care what the number means; it only counts.
  *
+ * THE UNIT OF A DESCRIPTOR
+ *   The low $clog2(UNIT_COUNT) bits of its meta (for the payload path the
+ *   meta is the round id, so the unit is round mod UNIT_COUNT).
+ *
  * THE TAG
  *   Tags handed out are TAG_BASE with the low $clog2(TAG_COUNT) bits replaced by
- *   the descriptor id. A completion is ours when the bits above the id match
- *   TAG_BASE. That lets several pools (payload, verdict, anything else) share
- *   one DMA engine's status stream without a central allocator - give each pool
- *   a distinct TAG_BASE with disjoint id ranges.
+ *   the descriptor id, the lowest free one. The pool owns its DMA port's status
+ *   stream: every completion on it is for a tag it handed out (Corundum's
+ *   dma_if_mux routes a status back to the port that issued its descriptor), so
+ *   only the id bits are looked at.
  *
  * TIMING CONTRACT - read this before wiring it up
  *   - o_alloc_ready / o_alloc_tag are COMBINATIONAL. Assert i_alloc_valid in the
@@ -32,17 +36,16 @@
  *     already allocated and the unit is already non-idle, which is the
  *     conservative direction. The caller must not allocate a second tag for the
  *     same descriptor while waiting for it to fire.
- *   - o_cpl_hit / o_cpl_unit / o_cpl_meta / o_cpl_error are COMBINATIONAL,
- *     valid in the same cycle as i_cpl_valid. The caller uses them to act on the
- *     completion (for the payload path: clear present_set[k] on an error).
+ *   - o_cpl_hit / o_cpl_unit / o_cpl_meta are COMBINATIONAL, valid in the
+ *     same cycle as i_cpl_valid.
  *   - o_unit_idle is REGISTERED, so it reflects a completion from the NEXT
  *     cycle. A fence that samples it in the same cycle as i_cpl_valid sees the
  *     old, still-busy value - which is again the conservative direction.
  *
  * WHAT IT DOES NOT DO
- *   No retry. A descriptor that completes with an error is freed like any other
- *   and its error is reported once, on o_cpl_error. Deciding what an error means
- *   belongs to whoever owns the unit.
+ *   Errors: Corundum's write engine never reports one (dma_if_pcie_wr's status
+ *   error is the constant 0). Until rev110p the pool counted them, and stray
+ *   completions for a tag not out, and kept each tag's unit apart from its meta.
  */
 
 module ssr_dma_tag_pool #
@@ -60,8 +63,8 @@ module ssr_dma_tag_pool #
     // Number of independent fence units. Power of two.
     parameter integer UNIT_COUNT  = 4,
 
-    // Caller payload carried with each tag and handed back on completion.
-    // For the payload path this is {round_id, node_id, stage slot}.
+    // Caller payload carried with each tag and handed back on completion; its
+    // low UNIT_SEL_W bits are the unit. For the payload path the round id.
     parameter integer META_WIDTH  = 8,
 
     // ---- derived; do not override -----------------------------------------
@@ -77,7 +80,6 @@ module ssr_dma_tag_pool #
 
     // ---- allocate ---------------------------------------------------------
     input  wire                         i_alloc_valid,
-    input  wire [UNIT_SEL_W-1:0]        i_alloc_unit,
     input  wire [META_WIDTH-1:0]        i_alloc_meta,
     output wire                         o_alloc_ready,
     output wire [TAG_WIDTH-1:0]         o_alloc_tag,
@@ -85,11 +87,9 @@ module ssr_dma_tag_pool #
     // ---- completion -------------------------------------------------------
     input  wire                         i_cpl_valid,
     input  wire [TAG_WIDTH-1:0]         i_cpl_tag,
-    input  wire [3:0]                   i_cpl_error,
     output wire                         o_cpl_hit,
     output wire [UNIT_SEL_W-1:0]        o_cpl_unit,
     output wire [META_WIDTH-1:0]        o_cpl_meta,
-    output wire                         o_cpl_error,
 
     // ---- the fence --------------------------------------------------------
     output wire [UNIT_COUNT-1:0]        o_unit_idle,
@@ -97,9 +97,6 @@ module ssr_dma_tag_pool #
     // ---- counters ---------------------------------------------------------
     output wire [31:0]                  o_alloc_count,
     output wire [31:0]                  o_cpl_count,
-    output wire [31:0]                  o_err_count,
-    output wire [31:0]                  o_stray_count,   // a completion we never issued
-    output wire [31:0]                  o_starve_count,  // alloc asked for while full
     output wire [TAG_CNT_W-1:0]         o_high_water     // most ever outstanding
 );
 
@@ -121,6 +118,10 @@ initial begin
                TAG_COUNT, ID_W, TAG_WIDTH);
         $finish;
     end
+    if (META_WIDTH < UNIT_SEL_W) begin
+        $error("ssr_dma_tag_pool: META_WIDTH = %0d cannot hold a unit (instance %m)", META_WIDTH);
+        $finish;
+    end
     if ((TAG_BASE[TAG_WIDTH-1:0] & ID_MASK) != 0) begin
         $error("ssr_dma_tag_pool: TAG_BASE = %h has bits set inside the id field (instance %m)", TAG_BASE);
         $finish;
@@ -129,15 +130,11 @@ end
 
 // ---------------------------------------------------------------- state
 reg [TAG_COUNT-1:0]   busy_reg = {TAG_COUNT{1'b0}};
-reg [UNIT_SEL_W-1:0]  unit_tab [0:TAG_COUNT-1];
 reg [META_WIDTH-1:0]  meta_tab [0:TAG_COUNT-1];
 reg [TAG_CNT_W-1:0]   unit_out [0:UNIT_COUNT-1];
 
 reg [31:0] alloc_count_reg  = 32'd0;
 reg [31:0] cpl_count_reg    = 32'd0;
-reg [31:0] err_count_reg    = 32'd0;
-reg [31:0] stray_count_reg  = 32'd0;
-reg [31:0] starve_count_reg = 32'd0;
 reg [TAG_CNT_W-1:0] high_water_reg = {TAG_CNT_W{1'b0}};
 reg [TAG_CNT_W-1:0] live_reg       = {TAG_CNT_W{1'b0}};
 
@@ -147,7 +144,6 @@ reg [TAG_CNT_W-1:0] live_reg       = {TAG_CNT_W{1'b0}};
 integer init_i;
 initial begin
     for (init_i = 0; init_i < TAG_COUNT; init_i = init_i + 1) begin
-        unit_tab[init_i] = {UNIT_SEL_W{1'b0}};
         meta_tab[init_i] = {META_WIDTH{1'b0}};
     end
     for (init_i = 0; init_i < UNIT_COUNT; init_i = init_i + 1)
@@ -186,19 +182,12 @@ assign o_alloc_tag   = BASE_HI | {{(TAG_WIDTH-ID_W){1'b0}}, alloc_id};
 wire alloc_fire = i_alloc_valid && o_alloc_ready;
 
 // ---------------------------------------------------------------- completion
-wire [ID_W-1:0] cpl_id     = i_cpl_tag[ID_W-1:0];
-wire            cpl_is_ours = i_cpl_valid && ((i_cpl_tag & ~ID_MASK) == BASE_HI);
+wire [ID_W-1:0] cpl_id = i_cpl_tag[ID_W-1:0];
 
-assign o_cpl_hit   = cpl_is_ours && busy_reg[cpl_id];
-assign o_cpl_unit  = unit_tab[cpl_id];
-assign o_cpl_meta  = meta_tab[cpl_id];
-assign o_cpl_error = o_cpl_hit && (i_cpl_error != 4'd0);
-
-// A completion carrying our TAG_BASE for an id we do not have outstanding. It
-// means the tag space is being shared with something that does not respect
-// TAG_BASE, or a completion arrived twice. Either is a wiring bug, so it gets a
-// counter rather than being ignored.
-wire cpl_stray = cpl_is_ours && !busy_reg[cpl_id];
+assign o_cpl_hit  = i_cpl_valid;
+assign o_cpl_meta = meta_tab[cpl_id];
+assign o_cpl_unit = o_cpl_meta[UNIT_SEL_W-1:0];
+wire [UNIT_SEL_W-1:0] alloc_unit = i_alloc_meta[UNIT_SEL_W-1:0];
 
 // ---------------------------------------------------------------- the fence
 // A generate of continuous assignments rather than an `always @*` over the
@@ -218,9 +207,6 @@ always @(posedge clk) begin
         busy_reg         <= {TAG_COUNT{1'b0}};
         alloc_count_reg  <= 32'd0;
         cpl_count_reg    <= 32'd0;
-        err_count_reg    <= 32'd0;
-        stray_count_reg  <= 32'd0;
-        starve_count_reg <= 32'd0;
         high_water_reg   <= {TAG_CNT_W{1'b0}};
         live_reg         <= {TAG_CNT_W{1'b0}};
         for (uj = 0; uj < UNIT_COUNT; uj = uj + 1)
@@ -228,28 +214,19 @@ always @(posedge clk) begin
     end else begin
         if (alloc_fire) begin
             busy_reg[alloc_id] <= 1'b1;
-            unit_tab[alloc_id] <= i_alloc_unit;
             meta_tab[alloc_id] <= i_alloc_meta;
             alloc_count_reg    <= alloc_count_reg + 32'd1;
         end
 
-        if (i_alloc_valid && !o_alloc_ready)
-            starve_count_reg <= starve_count_reg + 32'd1;
-
         if (o_cpl_hit) begin
             busy_reg[cpl_id] <= 1'b0;
             cpl_count_reg    <= cpl_count_reg + 32'd1;
-            if (o_cpl_error)
-                err_count_reg <= err_count_reg + 32'd1;
         end
-
-        if (cpl_stray)
-            stray_count_reg <= stray_count_reg + 32'd1;
 
         // Per-unit outstanding counts. Allocation and completion can land on the
         // same unit in the same cycle; then the count must not move.
         for (uj = 0; uj < UNIT_COUNT; uj = uj + 1) begin
-            case ({alloc_fire && (i_alloc_unit == uj[UNIT_SEL_W-1:0]),
+            case ({alloc_fire && (alloc_unit == uj[UNIT_SEL_W-1:0]),
                    o_cpl_hit  && (o_cpl_unit   == uj[UNIT_SEL_W-1:0])})
                 2'b10:   unit_out[uj] <= unit_out[uj] + 1'b1;
                 2'b01:   unit_out[uj] <= unit_out[uj] - 1'b1;
@@ -271,9 +248,6 @@ end
 
 assign o_alloc_count  = alloc_count_reg;
 assign o_cpl_count    = cpl_count_reg;
-assign o_err_count    = err_count_reg;
-assign o_stray_count  = stray_count_reg;
-assign o_starve_count = starve_count_reg;
 assign o_high_water   = high_water_reg;
 
 endmodule

@@ -18,7 +18,7 @@
  *   would have the host read a page that is still on its way. PCIe keeps
  *   writes from one requester in order only within a stream; two descriptors
  *   are two streams. So the ordering is made here, not assumed: the record's
- *   descriptor is not issued until ssr_payload_dma_writer's tag pool reports the
+ *   descriptor is not issued until ssr_fragment_dma_writer's tag pool reports the
  *   round's unit idle - every descriptor tagged for R mod UNIT_COUNT has
  *   completed. That is the fence, and it is the only reason this module has a
  *   state machine at all.
@@ -54,7 +54,16 @@
  * WHERE THE RECORD GOES
  *   ring_base + (seq mod D) * 64, D = 2^P_HOST_DEPTH_LOG2. seq is this
  *   module's record counter, in the record as well, so the host can tell a
- *   fresh entry from the one it read last time round the ring.
+ *   fresh entry from the one it read last time round the ring. The driver
+ *   aligns the ring to its size (kernel/ssr_rings.c), so the sum is the base's
+ *   high bits next to seq's low ones: no adder (until rev110p a 64-bit add).
+ *
+ * COMPLETIONS
+ *   This module is the only client of the control DMA's write port, so every
+ *   status on it is the record in flight's, and Corundum's write engine never
+ *   reports an error (dma_if_pcie_wr's status error is the constant 0). So a
+ *   status completes the record, with no tag compare and no error count (until
+ *   rev110p VERDICT_ERR and a test of the tag; the register reads 0).
  */
 
 module ssr_verdict_dma_writer #
@@ -75,12 +84,15 @@ module ssr_verdict_dma_writer #
     // stream, where nothing else of ours reports.
     parameter [DMA_TAG_WIDTH-1:0] P_TAG   = 0,
 
-    // ssr_payload_dma_writer's UNIT_COUNT: the fence is per R mod UNIT_COUNT.
+    // ssr_fragment_dma_writer's UNIT_COUNT: the fence is per R mod UNIT_COUNT.
     parameter integer UNIT_COUNT         = 4,
     // log2 of the host's verdict ring, in records.
     parameter integer P_HOST_DEPTH_LOG2  = 8,
     // Verdicts waiting for their turn. Power of two.
     parameter integer QUEUE_DEPTH        = 4,
+    // 0 in the product build (ssr_dataplane SSR_PRODUCT): decide_ts and
+    // last_ctrl_ts read 0, so the queue's two stamp columns have no reader and go.
+    parameter integer P_STAMPS           = 1,
 
     parameter integer UNIT_SEL_W         = (UNIT_COUNT > 1) ? $clog2(UNIT_COUNT) : 1
 )
@@ -111,11 +123,13 @@ module ssr_verdict_dma_writer #
     input  wire                             i_commit_valid,
     input  wire [63:0]                      i_commit_round_id,
     input  wire [7:0]                       i_commit_set,
-    // The sound set the decision compared under (ssr_core o_commit_used_set):
-    // the record's frag_count[k] is the tracker's count only for k in it, 0
-    // for a node dropped before this round. Its fragments that arrived anyway
-    // were left out of every comparison (ssr_rx_engine) and so out of the
-    // commit, at every committer alike.
+    // The sound set the decision was taken under (ssr_core o_commit_used_set),
+    // the one our ack vector about the round was zeroed by before it was sent
+    // (ssr_dataplane's sent_ack): the record's frag_count[k] is the tracker's
+    // count only for k in it, 0 for a node dropped before this round. So what
+    // is committed is exactly the vector we sent, which every witness sent too,
+    // in plain counts (the wire's count + 1 / bottom, docs/count_ack.md
+    // section 13, is not the host's business).
     input  wire [7:0]                       i_commit_used_set,
     input  wire [31:0]                      i_commit_last_ctrl_ts,   // ssr_core's last_ctrl_ts, a stamp
     /*
@@ -149,7 +163,7 @@ module ssr_verdict_dma_writer #
     output wire                             o_hold,
 
     /*
-     * The fence, from ssr_payload_dma_writer.
+     * The fence, from ssr_fragment_dma_writer.
      */
     input  wire [UNIT_COUNT-1:0]            i_unit_idle,
 
@@ -162,7 +176,7 @@ module ssr_verdict_dma_writer #
     input  wire [7:0]                       i_q_present,
     input  wire [8*16-1:0]                  i_q_frag_count,
     input  wire [31:0]                      i_q_last_frag_ts,   // the tracker's last_frag_ts for it
-    // ssr_payload_dma_writer's landed_ts for the same round: complete when
+    // ssr_fragment_dma_writer's landed_ts for the same round: complete when
     // the fence is open, which is when it is read.
     input  wire [31:0]                      i_q_landed_ts,
 
@@ -177,8 +191,6 @@ module ssr_verdict_dma_writer #
     output wire                             m_axis_dma_write_desc_valid,
     input  wire                             m_axis_dma_write_desc_ready,
 
-    input  wire [DMA_TAG_WIDTH-1:0]         s_axis_dma_write_desc_status_tag,
-    input  wire [3:0]                       s_axis_dma_write_desc_status_error,
     input  wire                             s_axis_dma_write_desc_status_valid,
 
     /*
@@ -192,8 +204,7 @@ module ssr_verdict_dma_writer #
     input  wire [RAM_SEG_COUNT-1:0]                     dma_ram_rd_resp_ready,
 
     output wire [63:0]                      o_seq,             // records written so far
-    output wire [31:0]                      o_record_count,    // completions, good or bad
-    output wire [31:0]                      o_err_count,       // of which the engine reported an error
+    output wire [31:0]                      o_record_count,    // completions
     output wire [31:0]                      o_overflow_count,  // verdicts dropped, queue full
     output wire [31:0]                      o_stale_count      // rounds ssr_presence_tracker no longer held
 );
@@ -309,14 +320,15 @@ always @* begin
     record_next[SSRV_OFF_NODE_COUNT*8  +: 8]  = i_cfg_node_count;
     record_next[SSRV_OFF_SELF_INDEX*8  +: 8]  = i_cfg_node_id;
     record_next[SSRV_OFF_OWN_FIRST*8    +: 32] = be32(head_event ? i_event_own_first : head_own);
-    record_next[SSRV_OFF_DECIDE_TS*8    +: 32] = be32({2'b10, head_tod[29:0]});
+    record_next[SSRV_OFF_DECIDE_TS*8    +: 32] = P_STAMPS ? be32({2'b10, head_tod[29:0]}) : 32'd0;
     // an event's 48..51: sent(U) .. sent(U+3), one byte each (ssr_verdict.vh)
     record_next[SSRV_OFF_LANDED_TS*8    +: 32] = head_event ? be32(i_event_own_counts) : be32(i_q_landed_ts);
     record_next[SSRV_OFF_LAST_FRAG_TS*8 +: 32] = (!head_event && i_q_hit) ? be32(i_q_last_frag_ts) : 32'd0;
-    record_next[SSRV_OFF_LAST_CTRL_TS*8 +: 32] = head_event ? 32'd0 : be32(head_ctrl);
-    // A commit's counts are the tracker's, masked by the set it compared
-    // under; a halt's are its own row, as frozen (the control plane's
-    // recovery reads it); other events have none.
+    record_next[SSRV_OFF_LAST_CTRL_TS*8 +: 32] = (head_event || !P_STAMPS) ? 32'd0 : be32(head_ctrl);
+    // A commit's counts are the tracker's, zeroed outside the set it was
+    // decided under: the vector we sent, in plain counts. A halt's are its own
+    // row the same way (self_row, frozen by ssr_core; the control plane's recovery reads it);
+    // other events have none.
     for (rk = 0; rk < SSRV_MAX_NODES; rk = rk + 1)
         record_next[(SSRV_OFF_FRAG_COUNTS + 2*rk)*8 +: 16] =
             head_event ? ((head_kind == 2'd1) ? be16({8'd0, head_row[rk*8 +: 8]}) : 16'd0)
@@ -336,16 +348,13 @@ assign m_axis_dma_write_desc_valid    = desc_valid_reg;
 
 wire desc_taken = desc_valid_reg && m_axis_dma_write_desc_ready;
 
-wire cpl_hit = s_axis_dma_write_desc_status_valid
-            && (s_axis_dma_write_desc_status_tag == P_TAG);
-wire cpl_err = cpl_hit && (s_axis_dma_write_desc_status_error != 4'd0);
+wire cpl_hit = s_axis_dma_write_desc_status_valid;
 
-wire [DMA_ADDR_WIDTH-1:0] ring_offset =
-    {{(DMA_ADDR_WIDTH-P_HOST_DEPTH_LOG2-6){1'b0}}, seq_reg[P_HOST_DEPTH_LOG2-1:0], 6'd0};
+wire [DMA_ADDR_WIDTH-1:0] ring_addr =
+    {i_ring_base[DMA_ADDR_WIDTH-1:P_HOST_DEPTH_LOG2+6], seq_reg[P_HOST_DEPTH_LOG2-1:0], 6'd0};
 
 // ---------------------------------------------------------------- counters
-reg [31:0] record_count_reg   = 32'd0;
-reg [31:0] err_count_reg      = 32'd0;
+// (VERDICT_RECORDS is seq's low word: the two counted the same completions.)
 reg [31:0] overflow_count_reg = 32'd0;
 reg [31:0] stale_count_reg    = 32'd0;
 
@@ -379,7 +388,7 @@ always @(posedge clk) begin
             if (settle_reg != 4'd0) settle_reg <= settle_reg - 4'd1;
             if (fence_open) begin
                 record_reg     <= record_next;
-                desc_addr_reg  <= i_ring_base + ring_offset;
+                desc_addr_reg  <= ring_addr;
                 desc_valid_reg <= 1'b1;
                 if (!head_event && !i_q_hit) stale_count_reg <= stale_count_reg + 32'd1;
                 state_reg <= S_DESC;
@@ -396,8 +405,6 @@ always @(posedge clk) begin
 
         S_WAIT: begin
             if (cpl_hit) begin
-                record_count_reg <= record_count_reg + 32'd1;
-                if (cpl_err) err_count_reg <= err_count_reg + 32'd1;
                 seq_reg  <= seq_reg + 64'd1;
                 q_rd_reg <= q_rd_reg + 1;
                 state_reg <= S_IDLE;
@@ -413,44 +420,39 @@ always @(posedge clk) begin
         state_reg          <= S_IDLE;
         seq_reg            <= 64'd0;
         desc_valid_reg     <= 1'b0;
-        record_count_reg   <= 32'd0;
-        err_count_reg      <= 32'd0;
         overflow_count_reg <= 32'd0;
         stale_count_reg    <= 32'd0;
     end
 end
 
 // ---------------------------------------------------------------- read port
-// One response register per segment. A command is accepted when the register
-// is free or being drained this cycle; the address is not looked at.
+// One response valid per segment. A command is accepted when it is free or
+// being drained this cycle; the address is not looked at. The data is
+// record_reg itself: it is written only when the fence opens (S_FENCE), and the
+// engine reads only between taking that record's descriptor and completing it
+// (S_DESC, S_WAIT), so it cannot change under a read. Until rev110p each
+// segment kept its own 512-bit copy of it, latched at the command (~900 FF).
 genvar gs;
 generate
     for (gs = 0; gs < RAM_SEG_COUNT; gs = gs + 1) begin : g_seg
-        reg                          resp_valid_reg = 1'b0;
-        reg [RAM_SEG_DATA_WIDTH-1:0] resp_data_reg  = {RAM_SEG_DATA_WIDTH{1'b0}};
-
+        reg  resp_valid_reg = 1'b0;
         wire cmd_ready = !resp_valid_reg || dma_ram_rd_resp_ready[gs];
         wire cmd_fire  = dma_ram_rd_cmd_valid[gs] && cmd_ready;
 
         always @(posedge clk) begin
-            if (cmd_fire) begin
-                resp_valid_reg <= 1'b1;
-                resp_data_reg  <= record_reg;
-            end else if (dma_ram_rd_resp_ready[gs]) begin
-                resp_valid_reg <= 1'b0;
-            end
+            if (cmd_fire)                         resp_valid_reg <= 1'b1;
+            else if (dma_ram_rd_resp_ready[gs])   resp_valid_reg <= 1'b0;
             if (rst) resp_valid_reg <= 1'b0;
         end
 
         assign dma_ram_rd_cmd_ready[gs]  = cmd_ready;
         assign dma_ram_rd_resp_valid[gs] = resp_valid_reg;
-        assign dma_ram_rd_resp_data[gs*RAM_SEG_DATA_WIDTH +: RAM_SEG_DATA_WIDTH] = resp_data_reg;
+        assign dma_ram_rd_resp_data[gs*RAM_SEG_DATA_WIDTH +: RAM_SEG_DATA_WIDTH] = record_reg;
     end
 endgenerate
 
 assign o_seq            = seq_reg;
-assign o_record_count   = record_count_reg;
-assign o_err_count      = err_count_reg;
+assign o_record_count   = seq_reg[31:0];
 assign o_overflow_count = overflow_count_reg;
 assign o_stale_count    = stale_count_reg;
 

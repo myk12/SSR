@@ -42,6 +42,8 @@ ap.add_argument("run")
 ap.add_argument("--part", default="e2e", choices=PARTS)
 ap.add_argument("--loads", help="comma-separated subset of the run's loads")
 ap.add_argument("--xmax", type=float, help="CCDF x axis limit, us")
+ap.add_argument("--size", default="s1_ccdf", help="figstyle size (m_selfint: Section 2's row of four)")
+ap.add_argument("--name", help="output name instead of s1_<tag>_<part>_ccdf")
 a = ap.parse_args()
 OUT = os.path.join(RESULTS, "s1_selfint")
 
@@ -114,7 +116,7 @@ with open(table, "w") as f:
 # shaded break): a curve with loss runs flat at the lost fraction to that
 # column and drops there, so every delivered latency keeps its place on the
 # axis and the loss is still counted in the CCDF.
-fig, ax = fs.figure("s1_ccdf")
+fig, ax = fs.figure(a.size)
 n_all = max(dist(ld, a.part)[1].sum() + dist(ld, a.part)[2] for ld in loads)
 floor = 0.5 / n_all
 xmax = max(dist(ld, a.part)[0][-1] for ld in loads)
@@ -137,14 +139,18 @@ ax.set_xlim(1, x_lost * 1.5)
 ax.axvspan(x_cap * 1.25, x_lost / 1.25, color=fs.GRID, alpha=0.35, linewidth=0, zorder=0)
 decades = [10.0 ** k for k in range(0, int(np.log10(x_cap)) + 1)]
 ax.set_xticks(decades + [x_lost])
-ax.set_xticklabels([f"$10^{{{k}}}$" for k in range(len(decades))] + ["lost"])
+labels = [f"$10^{{{k}}}$" for k in range(len(decades))]
+if a.size != "s1_ccdf":
+    labels[-1] = ""            # a quarter-width panel: the last decade's label runs into "lost"
+ax.set_xticklabels(labels + ["lost"])
 ax.xaxis.set_minor_locator(__import__("matplotlib").ticker.LogLocator(subs="auto", numticks=20))
 ax.set_xlabel("Latency (µs)")
 ax.set_ylabel("CCDF")
-ax.legend(loc="upper right", ncol=2, fontsize=6, handlelength=1.4, columnspacing=0.6, handletextpad=0.3,
+ax.legend(loc="upper right", ncol=2, fontsize=6 if a.size == "s1_ccdf" else 5, handlelength=1.4, columnspacing=0.6, handletextpad=0.3,
           borderaxespad=0.2)   # the empty corner: past 10 us every curve is below 1e-2
 name = f"s1_{tag}_{a.part}"
-fs.save(fig, OUT, name + "_ccdf")
+out_name = a.name or name + "_ccdf"
+fs.save(fig, OUT, out_name)
 
-print("wrote", os.path.join(OUT, name + "_ccdf.pdf"), "and", table)
+print("wrote", os.path.join(OUT, out_name + ".pdf"), "and", table)
 print(open(table).read())

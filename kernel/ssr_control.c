@@ -97,7 +97,7 @@ static int ssr_ioc_configure(struct mqnic_app_ssr *ssr, void __user *uarg)
 
 	if (copy_from_user(&c, uarg, sizeof(c)))
 		return -EFAULT;
-	if (c.node_count < 1 || c.node_count > SSR_VERDICT_MAX_NODES ||
+	if (c.node_count < 1 || c.node_count > inf->node_count_max ||
 	    c.region_shift < SSR_PAGE_SHIFT || c.region_shift > inf->region_shift_max ||
 	    c.pay_depth_log2 > inf->pay_depth_log2_max ||
 	    (((u64)c.node_count << c.region_shift) << c.pay_depth_log2) > inf->pay_ring_bytes ||
@@ -244,11 +244,12 @@ static int ssr_ioc_get_status(struct mqnic_app_ssr *ssr, void __user *uarg)
 	s.prop_consumer = ssr_readl(ssr, SSR_REG_PROP_CONSUMER);
 	s.dlv_status = ssr_readl(ssr, SSR_REG_DLV_STATUS);
 	s.seq = ssr_readq_pair(ssr, SSR_REG_SEQ_LO);
-	s.tx_ctrl_tod = ssr_readq_pair(ssr, SSR_REG_TX_CTRL_TOD_LO);
-	s.tx_mac_tod = ssr_readq_pair(ssr, SSR_REG_TX_MAC_TOD_LO);
+	/* the probes are ns only since RB 0xA00 (no HI word): sec reads as 0 */
+	s.tx_ctrl_tod = ssr_readl(ssr, SSR_REG_TX_CTRL_TOD_LO);
+	s.tx_mac_tod = ssr_readl(ssr, SSR_REG_TX_MAC_TOD_LO);
 	for (k = 0; k < 8; k++) {
-		s.rx_mac_tod[k] = ssr_readq_pair(ssr, SSR_REG_RX_MAC_TOD_LO(k));
-		s.rx_ladder_tod[k] = ssr_readq_pair(ssr, SSR_REG_RX_LADDER_TOD_LO(k));
+		s.rx_mac_tod[k] = ssr_readl(ssr, SSR_REG_RX_MAC_TOD_LO(k));
+		s.rx_ladder_tod[k] = ssr_readl(ssr, SSR_REG_RX_LADDER_TOD_LO(k));
 	}
 	mutex_unlock(&ssr->lock);
 	return copy_to_user(uarg, &s, sizeof(s)) ? -EFAULT : 0;

@@ -194,6 +194,15 @@ int ssr_rings_alloc(struct mqnic_app_ssr *ssr)
 		dev_err(ssr->dev, "cannot map the rings for DMA\n");
 		goto fail_map;
 	}
+	/* The NIC forms a record's address as the base's high bits next to the
+	 * record index, no adder (ssr_verdict_dma_writer, rev111): the ring must be
+	 * aligned to its size. A buddy block of order k is aligned to 2^k pages,
+	 * and with no IOMMU the bus address is the physical one. */
+	if (ssr->ver_dma & (inf->ver_ring_bytes - 1)) {
+		dev_err(ssr->dev, "the verdict ring at %pad is not aligned to its %llu bytes\n",
+			&ssr->ver_dma, inf->ver_ring_bytes);
+		goto fail_map;
+	}
 	ssr->rings_mapped = true;
 
 	// get the CPU pointers to the pages
@@ -216,6 +225,8 @@ fail_map:
 		dma_unmap_page(ssr->dma_dev, ssr->prop_dma, PAGE_ALIGN(inf->prop_ring_bytes), DMA_BIDIRECTIONAL);
 	if (ssr->pay_dma && !dma_mapping_error(ssr->dma_dev, ssr->pay_dma))
 		dma_unmap_page(ssr->dma_dev, ssr->pay_dma, PAGE_ALIGN(inf->pay_ring_bytes), DMA_BIDIRECTIONAL);
+	if (ssr->ver_dma && !dma_mapping_error(ssr->dma_dev, ssr->ver_dma))
+		dma_unmap_page(ssr->dma_dev, ssr->ver_dma, PAGE_ALIGN(inf->ver_ring_bytes), DMA_BIDIRECTIONAL);
 	ssr->prop_dma = ssr->pay_dma = ssr->ver_dma = 0;
 fail_pages:
 	/* free the pages */

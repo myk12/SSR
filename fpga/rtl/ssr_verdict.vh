@@ -4,7 +4,7 @@
 // WHAT A VERDICT RECORD IS
 //   Under speculative delivery the host does not receive a round's payload
 //   when the round is decided. It receives it as it ARRIVES: every fragment is
-//   DMA'd into the host's payload ring the moment it lands (ssr_payload_dma_writer),
+//   DMA'd into the host's payload ring the moment it lands (ssr_fragment_dma_writer),
 //   up to D rounds and a control period before anyone knows whether the round will
 //   commit. What
 //   arrives at decision time is this record - 64 bytes that say which of those
@@ -80,10 +80,11 @@
 //                                          round); commit_set = the sound set
 //                                          it produced; present_set = the
 //                                          witnesses; frag_count[k] = our ack
-//                                          byte for node k (our row; about
+//                                          byte for node k as sent (our row,
+//                                          0 outside used_set; about
 //                                          round_id - D for a time fault);
 //                                          reason = HALT_REASON; used_set =
-//                                          the set it compared under
+//                                          the set it was decided under
 //                                 2 LEAVE  the run ended at a boundary;
 //                                          round_id = the first round we are
 //                                          silent in; commit_set = the set in
@@ -103,9 +104,12 @@
 //                               the last round that sent. The control plane
 //                               settles them (ssr_own_log, docs/local_delivery.md).
 //       61     1  reason        see kind; 0 on a commit
-//       62     1  used_set      the sound set the decision compared under
-//                               (commit and halt): node k's pages count only
-//                               for k in it
+//       62     1  used_set      the sound set the decision was taken under
+//                               (commit and halt): the set our ack vector
+//                               about round_id was zeroed by when it was sent
+//                               (count_ack.md section 13), so frag_count[k] is
+//                               0 for k outside it and node k's pages count
+//                               only for k in it
 //       63     1  zero.
 //
 // WHERE THE PAGES ARE

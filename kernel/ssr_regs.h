@@ -4,7 +4,11 @@
 
 #define SSR_APP_ID 0x53535201
 #define SSR_RB_TYPE 0x53535201
-#define SSR_RB_VERSION 0x00000900   /* local delivery: own_first in the record, the events' sent
+#define SSR_RB_VERSION 0x00000A00   /* the simplification (docs/simplify.md batch 3): the CFG
+                                     * widths, LIMITS2[31:24], the probes in ns only, TX_CPL_* gone,
+                                     * the verdict ring aligned to its size, and the sound set in
+                                     * the ack vector, byte 15 reserved (docs/count_ack.md 13);
+                                     * 0x900: local delivery: own_first in the record, the events' sent
                                      * counts, PROP_NEXT (docs/local_delivery.md);
                                      * 0x800: CFG_ROUND_OFFSET (docs/run_timebase.md 6);
                                      * 0x700: the control frame at any offset, CFG_PAY_PRE_END_NS (rtl/ssr_csr.v,
@@ -42,12 +46,13 @@
 #define SSR_BUILD_CLK_MHZ(b)          (((b) >> 16) & 0xff)
 #define SSR_BUILD_LINE_RATE_GBPS(b)   (((b) >> 24) & 0xff)
 /* What the configuration must stay within. */
-#define SSR_LIMITS_STAGE_SLOTS(l)     ((l) & 0xffff)        /* (N-1) x frags x the rounds still arriving (D, +1 with x past the settle) must fit */
+#define SSR_LIMITS_STAGE_SLOTS(l)     ((l) & 0xffff)        /* receive stage slots: a frame holds one until its DMA write completes */
 #define SSR_LIMITS_PROP_SLOTS(l)      (((l) >> 16) & 0xff)
 #define SSR_LIMITS_MAX_FRAGS(l)       (((l) >> 24) & 0xff)  /* the ceiling on CFG_FRAGS_PER_ROUND */
 #define SSR_LIMITS2_REGION_SHIFT_MAX(l)  ((l) & 0xff)       /* the largest region CFG_PAY_GEOMETRY may name */
 #define SSR_LIMITS2_PAY_DEPTH_MAX(l)     (((l) >> 8) & 0xff)  /* the deepest payload ring, log2 rounds */
-#define SSR_LIMITS2_PIPE_MAX(l)          (((l) >> 16) & 0xff) /* the deepest pipeline CFG_PIPE_DEPTH may name (1: none) */
+#define SSR_LIMITS2_PIPE_MAX(l)          (((l) >> 16) & 0xff) /* the deepest pipeline CFG_PIPE_DEPTH may name (3) */
+#define SSR_LIMITS2_NODE_MAX(l)          (((l) >> 24) & 0xff) /* the most nodes CFG_NODE's count may name */
 
 /*
  * The cluster and the round (rtl/ssr_csr.v, 0x040). The FPGA derives nothing:
@@ -59,17 +64,19 @@
 #define SSR_REG_CFG_QUORUM          0x044   /* [3:0] witnesses needed to commit */
 #define SSR_REG_CFG_SRC_MAC_LO      0x048   /* bytes 2..5 of our MAC */
 #define SSR_REG_CFG_SRC_MAC_HI      0x04c   /* [15:0] bytes 0..1 */
-#define SSR_REG_CFG_ROUND_NS        0x050
-#define SSR_REG_CFG_ROUNDS_PER_SEC  0x054   /* 1e9 / round_ns, must divide */
-#define SSR_REG_CFG_TX_START_NS     0x058   /* our control frame leaves here */
-#define SSR_REG_CFG_CTRL_DEADLINE_NS 0x05c  /* peers' control frames in by; R is decided here in R+D (CFG_PIPE_DEPTH) */
-#define SSR_REG_CFG_PAY_CUTOFF_NS   0x060   /* no fragment starts at or after */
-#define SSR_REG_CFG_PACE_PERIOD     0x064   /* [15:0] cycles from one fragment's start to the next (the rate cap) */
-#define SSR_REG_CFG_PAY_GAP         0x068   /* [15:0] cycles from our control frame to our first fragment */
+/* (the widths, RB 0xA00: every instant in the round [14:0], so round_ns <= 32767;
+ * the rounds a second [18:0], so round_ns >= 1908; the cycle counts [7:0]) */
+#define SSR_REG_CFG_ROUND_NS        0x050   /* [14:0] */
+#define SSR_REG_CFG_ROUNDS_PER_SEC  0x054   /* [18:0] 1e9 / round_ns, must divide */
+#define SSR_REG_CFG_TX_START_NS     0x058   /* [14:0] our control frame leaves here */
+#define SSR_REG_CFG_CTRL_DEADLINE_NS 0x05c  /* [14:0] peers' control frames in by; R is decided here in R+D (CFG_PIPE_DEPTH) */
+#define SSR_REG_CFG_PAY_CUTOFF_NS   0x060   /* [14:0] no fragment starts at or after */
+#define SSR_REG_CFG_PACE_PERIOD     0x064   /* [7:0] cycles from one fragment's start to the next (the rate cap) */
+#define SSR_REG_CFG_PAY_GAP         0x068   /* [7:0] cycles from our control frame to our first fragment */
 #define SSR_REG_CFG_FRAGS_PER_ROUND 0x06c   /* [7:0] <= the region's pages */
 #define SSR_REG_CFG_PROBE           0x070   /* bit 0: stamp the latency probe into every fragment */
 #define SSR_REG_CFG_PIPE_DEPTH      0x078   /* [1:0] D, the pipeline depth: R decided at R+D's deadline (docs/pipeline.md) */
-#define SSR_REG_CFG_PAY_PRE_END_NS  0x07C   /* fragments may also start in [16, this) before our control frame; 0 = off */
+#define SSR_REG_CFG_PAY_PRE_END_NS  0x07C   /* [14:0] fragments may also start in [16, this) before our control frame; 0 = off */
 #define SSR_REG_CFG_ROUND_OFFSET_LO 0x080   /* O: round_id = PHC ns / round_ns + O; 0 = the absolute mapping */
 #define SSR_REG_CFG_ROUND_OFFSET_HI 0x084   /* (docs/run_timebase.md 6; ssrd keeps it per log) */
 #define SSR_REG_CFG_PAY_GEOMETRY    0x074   /* [4:0] region shift, [12:8] payload ring depth log2; written
@@ -78,7 +85,8 @@
 #define SSR_NODE_ID(n)          ((n) & 0xff)
 #define SSR_NODE_COUNT(n)       (((n) >> 8) & 0xff)
 
-/* Events a correct design never produces; a set bit is a bug to find. */
+/* Events a correct design never produces; a set bit is a bug to find.
+ * TX_LEN_MISMATCH, TX_OVERSIZE and PAY_STRAY cannot be set since rev111. */
 #define SSR_FAULT_RX_FOREIGN          (1u << 0)
 #define SSR_FAULT_TX_LEN_MISMATCH     (1u << 1)
 #define SSR_FAULT_TX_OVERSIZE         (1u << 2)
@@ -101,13 +109,13 @@
 #define SSR_REG_CUR_MEMBERSHIP  0x128
 #define SSR_REG_CORE_WATCHDOG   0x12c   /* [23:0] rounds without a kick before a running node leaves; 0 off */
 #define SSR_REG_CORE_KICK       0x130   /* W: any write restarts the watchdog */
-#define SSR_REG_HALT_REASON     0x140
+#define SSR_REG_HALT_REASON     0x140   /* 1 no agreed row, 6 time fault (2..5 retired) */
 #define SSR_REG_HALT_ROUND_LO   0x144
 #define SSR_REG_HALT_ROUND_HI   0x148
 #define SSR_REG_HALT_WITNESS    0x14c   /* who agreed with us in that evaluation */
 #define SSR_REG_HALT_MEMBERSHIP 0x150
 #define SSR_REG_HALT_SOUND_SET  0x154   /* [7:0] produced, [15:8] held before (compared under) */
-#define SSR_REG_HALT_SELF_ACK_LO 0x158  /* our ack vector at the halt (about HALT_ROUND, or HALT_ROUND - D for a time fault), node k at [8k +: 8], k = 0..3 */
+#define SSR_REG_HALT_SELF_ACK_LO 0x158  /* our ack vector at the halt in plain counts (0 outside HALT_SOUND_SET[15:8]; the wire has count + 1; about HALT_ROUND, or HALT_ROUND - D for a time fault), node k at [8k +: 8], k = 0..3 */
 #define SSR_REG_HALT_SELF_ACK_HI 0x15c  /* k = 4..7 */
 
 #define SSR_CORE_CTRL_ENABLE    (1u << 0)   /* a level */
@@ -208,10 +216,7 @@
 #define SSR_REG_TX_OVERRUN          0x44c
 #define SSR_REG_TX_MISSED           0x450
 #define SSR_REG_TX_HOST_FRAMES      0x454
-#define SSR_REG_TX_CPL_COUNT        0x458
-#define SSR_REG_TX_CPL_TS_0         0x45c   /* the last SSR frame's completion timestamp, */
-#define SSR_REG_TX_CPL_TS_1         0x460   /* zero-extended to 96 bits, low word first   */
-#define SSR_REG_TX_CPL_TS_2         0x464
+/* (0x458..0x464, TX_CPL_COUNT / TX_CPL_TS: gone in 0xA00) */
 
 #define SSR_REG_RX_FRAMES           0x480
 #define SSR_REG_RX_ACCEPT           0x484
@@ -234,7 +239,7 @@
 #define SSR_REG_STAGE_FULL          0x504
 #define SSR_REG_PAY_DESC            0x508
 #define SSR_REG_PAY_CPL             0x50c
-#define SSR_REG_PAY_ERR             0x510
+#define SSR_REG_PAY_ERR             0x510   /* PAY_ERR, PRES_ERR(_MISS), VERDICT_ERR read 0 since rev111 */
 #define SSR_REG_PAY_STARVE          0x514
 #define SSR_REG_PRES_LATE           0x51c   /* a fragment for a round no longer counting (past the boundary into R+D, or x - settle into it): not counted */
 #define SSR_REG_PRES_ERR            0x520
@@ -245,22 +250,19 @@
 #define SSR_REG_VERDICT_STALE       0x534
 
 /*
- * Latency probes (rtl/ssr_probe.v), read-only. Every value is a ToD of the
- * PHC as {sec[15:0], ns[31:0]}: LO word = ns, HI word = sec. Control frames
- * only; the per-peer block is 16 bytes per peer.
+ * Latency probes (rtl/ssr_probe.v), read-only. Every value is the ns field of
+ * a ToD of the PHC (RB 0xA00; until then also the seconds in a HI word at +4,
+ * those addresses are gone). Control frames only; the per-peer block is 16
+ * bytes per peer.
  *   Corundum tx = TX_MAC - TX_CTRL (read on the sender)
  *   fabric      = RX_MAC_k (here) - TX_MAC (on k), modulo the round length
  *   Corundum rx = RX_LADDER_k - RX_MAC_k
  */
 #define SSR_REG_TX_CTRL_TOD_LO      0x540   /* our last control frame left ssr_tx_engine */
-#define SSR_REG_TX_CTRL_TOD_HI      0x544
 #define SSR_REG_TX_MAC_TOD_LO       0x548   /* the MAC finished sending our last SSR frame */
-#define SSR_REG_TX_MAC_TOD_HI       0x54c
 #define SSR_REG_RX_PROBE_BASE       0x550   /* + 16 * k, k = 0..7 */
 #define SSR_REG_RX_MAC_TOD_LO(k)    (SSR_REG_RX_PROBE_BASE + 16 * (k))       /* the MAC finished receiving k's last control frame */
-#define SSR_REG_RX_MAC_TOD_HI(k)    (SSR_REG_RX_PROBE_BASE + 16 * (k) + 4)
 #define SSR_REG_RX_LADDER_TOD_LO(k) (SSR_REG_RX_PROBE_BASE + 16 * (k) + 8)   /* it reached the ladder */
-#define SSR_REG_RX_LADDER_TOD_HI(k) (SSR_REG_RX_PROBE_BASE + 16 * (k) + 12)
 
 #define SSR_GEOM_NODE_COUNT(g)     ((g) & 0xff)
 #define SSR_GEOM_REGION_SHIFT(g)   (((g) >> 8) & 0xff)

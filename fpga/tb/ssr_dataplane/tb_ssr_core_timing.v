@@ -181,7 +181,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_prop_consumer('0), .i_prop_fetch('0), .i_prop_inflight('0), .i_prop_next('0), .i_prop_reads('0),
         .i_prop_read_errors('0), .i_unit_idle('0), .i_tag_high_water('0), .i_verdict_seq('0),
         .i_tx_ctrl_frames('0), .i_tx_pay_frames('0), .i_tx_empty('0), .i_tx_overrun('0),
-        .i_tx_missed('0), .i_tx_host_frames('0), .i_tx_cpl_count('0), .i_tx_cpl_ts('0), .i_rx_frames('0),
+        .i_tx_missed('0), .i_tx_host_frames('0), .i_rx_frames('0),
         .i_rx_accept('0), .i_rx_ctrl('0), .i_rx_malformed('0), .i_rx_ctrl_late('0),
         .i_rx_window_drop('0), .i_rx_member_drop('0), .i_rx_sound_drop('0), .i_rx_run_drop('0),
         .i_rx_round_drop('0), .i_rx_stall('0), .i_rx_host_frames('0), .i_rx_ack_disagree('0), .i_stage_push('0),
@@ -400,7 +400,7 @@ initial begin
     check(csr_last_acked && csr_read_value == 32'h53535201,
           $sformatf("TYPE = %08h, expected 53535201", csr_read_value));
     csr_read(REG_VERSION);
-    check(csr_last_acked && csr_read_value == 32'h00000900,
+    check(csr_last_acked && csr_read_value == 32'h00000A00,
           $sformatf("VERSION = %08h", csr_read_value));
     csr_read(REG_ROUND_LENGTH_NS);
     check(csr_last_acked && csr_read_value == ROUND_LENGTH_NS,

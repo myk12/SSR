@@ -16,13 +16,20 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 NB=$(realpath -m "$HERE/../../build/nopaxos")      # NOPaxos's products: bench/build/nopaxos
 CONF=$HERE/cluster.conf
+# N (default 3, 2026-10-23: the scalability runs): the first N replicas of REPLICAS below. For N > 3 the
+# config (f = (N-1)/2) and a copy of ssr-topo.yaml whose nopaxos.replicas name those N cards (the switch's
+# multicast group) are generated into bench/build/nopaxos/; the clients stay on the first three hosts.
+N=${N:-3}
 BIN=$NB/NOPaxos/bench/replica
 LIB=$NB/compat-lib
 ME=$(hostname)
 
 # BUSY=1 (default) runs the replicas busy-polling (env NOPAXOS_BUSY_POLL,
 # lib/udptransport.h); BUSY=0 the original epoll loop.
-# Before the replicas start: every replica NIC delivers into ONE receive queue
+# Before the replicas start: the group address goes on the replica's p1 (a local address, so the replica
+# can bind it) and the client's p2 gets a permanent neighbour for it at ff:ff:ff:ff:ff:ff (the switch
+# sequences and multicasts by IP and port; set by hand until 2026-10-15, lost whenever the netns step
+# rebuilt the namespaces); every replica NIC delivers into ONE receive queue
 # (RSS indirection all to queue 0), so requests reach the replica in the order
 # the switch sequenced them (with 32-48 queues, requests of three clients were
 # spread over cores and the replicas crashed together, 2026-10-07); and the
@@ -32,15 +39,42 @@ BUSY=${BUSY:-1}
 # SYNC_MS: the leader's sync interval (nopaxos/replica.h SYNC_TIMEOUT); 10 instead of the
 # original 1000 spreads the followers' execution into short pauses.
 SYNC_MS=${SYNC_MS:-10}
+# KV=1 (2026-11-03, docs/kvstore.md): every replica runs SSR's key-value store (NOPAXOS_KV, bench/replica.cc's
+# KVApp) with KV_PARTS / KV_KEYS / KV_ZIPF / KV_READ (the clients' too: openloop_point.sh), its apply threads on
+# the host's cores below the replica's and the clients' (KV_CORES); stop prints its KVSUMMARY into replica<i>.log
+# and writes /var/tmp/$USER/nopaxos/kv.<i>.digest
+KV=${KV:-0}
+KVENV="NOPAXOS_KV=$KV NOPAXOS_KV_PARTS=${KV_PARTS:-8} NOPAXOS_KV_KEYS=${KV_KEYS:-10000000} NOPAXOS_KV_ZIPF=${KV_ZIPF:-0.99} NOPAXOS_KV_READ=${KV_READ:-50} NOPAXOS_KV_OUT=/var/tmp/$USER/nopaxos/kv"
+KV_CORES=${KV_CORES:-17,19,21,23,25,27,29,37}
 FABRIC=${NCS_FABRIC:-$HOME/ncs-fabric}          # the switch tooling (ops.tofino_setup) stays in ncs-fabric
 
-# replica index -> host, p1 namespace, core (the NIC's NUMA node on -14; any
-# quiet core on the single-node GPU servers)
-REPLICAS=(
-  "inet-p4lab-14     fpga5_p1 43"
-  "inet-p4lab-gpu-01 fpga7_p1 13"
-  "inet-p4lab-gpu-02 fpga8_p1 13"
+# replica index -> host, p1 namespace, core: SSR's three hosts and cards since 2026-10-15 (were -14 /
+# gpu-01 / gpu-02); the core is the first of the host's bench cores (bench/scripts/isolate_cores.sh: on the
+# NIC's NUMA node, no interrupt on it), the clients take the next two
+# (the six cards in SSR's manifest6.yaml order; the GPU servers' bench core is 8)
+ALL_REPLICAS=(
+  "inet-p4lab-12 fpga2_p1 31"
+  "inet-p4lab-13 fpga3_p1 39"
+  "inet-p4lab-11 fpga1_p1 31"
+  "inet-p4lab-gpu-01 fpga5_p1 8"
+  "inet-p4lab-gpu-02 fpga6_p1 8"
+  "inet-p4lab-14 fpga4_p1 31"
 )
+REPLICAS=("${ALL_REPLICAS[@]:0:$N}")
+TOPO=ssr-topo.yaml
+if [ "$N" != 3 ]; then
+	CONF=$NB/cluster_n$N.conf TOPO=$NB/ssr-topo_n$N.yaml
+	{ echo "f $(( (N - 1) / 2 ))"
+	  for r in "${REPLICAS[@]}"; do read -r host ns core <<< "$r"; c=${ns%_p1}; echo "replica 177.0.${c#fpga}.1:12000"; done
+	  echo "multicast 177.0.0.255:12000"; } > "$CONF"
+	python3 - "$FABRIC/ssr-topo.yaml" "$TOPO" "${REPLICAS[@]}" <<'PY'
+import sys, yaml
+src, dst, reps = sys.argv[1], sys.argv[2], sys.argv[3:]
+t = yaml.safe_load(open(src))
+t["nopaxos"]["replicas"] = [{"id": "replica%d" % i, "endpoint": r.split()[1][:-3], "iface": "p1"} for i, r in enumerate(reps)]
+yaml.safe_dump(t, open(dst, "w"), sort_keys=False)
+PY
+fi
 
 on() {   # host command
 	if [ "$1" = "$ME" ]; then bash -c "$2"; else ssh -o BatchMode=yes "$1" "$2"; fi
@@ -62,13 +96,16 @@ stop_all() {
 case "${1:-status}" in
 start)
 	stop_all || exit 1
-	(cd "$FABRIC" && .venv/bin/python -m ops.tofino_setup --p4-prog nopaxos_tofino --mode nopaxos_flat 2>&1 | grep -E "cleared|ERROR") || { echo "switch reset failed"; exit 1; }
+	(cd "$FABRIC" && .venv/bin/python -m ops.tofino_setup --topo "$TOPO" --p4-prog nopaxos_tofino --mode nopaxos_flat 2>&1 | grep -E "cleared|ERROR") || { echo "switch reset failed"; exit 1; }
 	for i in "${!REPLICAS[@]}"; do
 		read -r host ns core <<< "${REPLICAS[$i]}"
 		W=/var/tmp/$USER/nopaxos
 		on "$host" "mkdir -p $W/lib && cp $BIN $W/replica && cp $CONF $W/cluster.conf && cp $LIB/*.so* $W/lib/ || exit 1;
 			IF=\$(sudo -n ip netns exec $ns ip -br link | awk '\$1 != \"lo\" {print \$1}' | head -1); sudo -n ip netns exec $ns ethtool -X \$IF equal 1 || exit 1;
-			sudo -n ip netns exec $ns env LD_LIBRARY_PATH=$W/lib NOPAXOS_BUSY_POLL=$BUSY NOPAXOS_SYNC_MS=$SYNC_MS taskset -c $core $W/replica -c $W/cluster.conf -i $i -m nopaxos \
+			sudo -n ip netns exec $ns ip addr replace 177.0.0.255/32 dev \$IF || exit 1;
+			cns=${ns%_p1}_p2; CIF=\$(sudo -n ip netns exec \$cns ip -br link | awk '\$1 != \"lo\" {print \$1}' | head -1);
+			sudo -n ip netns exec \$cns ip neigh replace 177.0.0.255 lladdr ff:ff:ff:ff:ff:ff dev \$CIF nud permanent || exit 1;
+			sudo -n ip netns exec $ns env LD_LIBRARY_PATH=$W/lib NOPAXOS_BUSY_POLL=$BUSY NOPAXOS_SYNC_MS=$SYNC_MS $KVENV NOPAXOS_KV_CORES=$KV_CORES taskset -c $core $W/replica -c $W/cluster.conf -i $i -m nopaxos \
 				> /var/tmp/$USER/nopaxos/replica$i.log 2>&1 < /dev/null & disown; sleep 0.5;
 			pgrep -x replica > /dev/null && echo '$host: replica $i started (core $core)' || { echo '$host: replica $i FAILED'; tail -5 /var/tmp/$USER/nopaxos/replica$i.log; }"
 	done ;;

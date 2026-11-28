@@ -75,7 +75,6 @@ reg         start_pulse = 1'b0;
 reg [63:0]  round_id   = 64'd0;
 reg [31:0]  run_id     = 32'd7;
 reg [63:0]  ack        = 64'h0000_0000_0003_0207;
-reg  [7:0]  sound = 8'b0000_0101;   // our sound set in force: node 1 dropped, say   // node 0: 7, node 1: 2, node 2: 3
 reg         pay_open   = 1'b0;
 reg         round_open = 1'b0;     // the boundary (ssr_core's o_round_start_pulse)
 reg         pre_open   = 1'b0;     // the pre-window (ssr_core's o_tx_pay_pre_open)
@@ -89,7 +88,6 @@ wire [DW-1:0] buf_data;
 wire          buf_valid;
 wire          buf_ready;
 wire          buf_last;
-reg  [15:0]   buf_len   = SSR_FRAG_BYTES;
 
 wire [DW-1:0] m_tdata;
 wire [KW-1:0] m_tkeep;
@@ -102,26 +100,24 @@ wire          lo_sent;
 wire [63:0]   lo_sent_round;
 
 wire [31:0] n_ctrl_frames, n_pay_frames, n_missed;
-wire [31:0] n_empty, n_overrun, n_lenmis, n_oversize;
+wire [31:0] n_empty, n_overrun;
+assign n_missed = n_overrun;   // one counter since rev111 (TX_MISSED reads TX_OVERRUN)
 
 ssr_tx_engine #(
-    .P_MAX_PAYLOAD_BYTES(SSR_FRAG_BYTES),
     .AXIS_DATA_WIDTH(DW), .AXIS_USER_WIDTH(UW)
 ) dut (
     .clk(clk), .rst(rst),
     .i_cfg_node_id(NODE_ID), .i_cfg_src_mac(48'h02_00_00_00_00_00),
     .i_cfg_frags_per_round(FRAGS_MAX), .i_cfg_pay_gap(PAY_GAP), .i_cfg_pace_period(PACE_PERIOD),
-    .i_cfg_probe(probe_on), .i_ptp_tod(ptp_tod), .o_tx_ctrl_tod(), .i_buf_tx_tod(slot_tod),
+    .i_cfg_probe(probe_on), .i_ptp_tod(ptp_tod), .o_tx_ctrl_ns(), .i_buf_tx_tod(slot_tod),
     .i_buf_tx_db(slot_db), .i_buf_tx_issue(slot_issue),
     .i_tx_start_pulse(start_pulse),
     .i_tx_round_id(round_id), .i_tx_run_id(run_id), .i_tx_pay_open(pay_open),
     .i_round_open(round_open), .i_tx_pay_pre_open(pre_open),
     .i_tx_ack(ack),
-    .i_tx_sound_set(sound),
 
     .i_buf_rd_data(buf_data), .i_buf_rd_valid(buf_valid),
     .o_buf_rd_ready(buf_ready), .i_buf_tx_last(buf_last),
-    .i_buf_tx_len(buf_len),
 
     .m_axis_tdata(m_tdata), .m_axis_tkeep(m_tkeep), .m_axis_tvalid(m_tvalid),
     .m_axis_tready(m_tready), .m_axis_tlast(m_tlast), .m_axis_tuser(m_tuser),
@@ -129,9 +125,7 @@ ssr_tx_engine #(
     .o_local_sent(lo_sent), .o_local_sent_round(lo_sent_round),
 
     .o_ctrl_frame_count(n_ctrl_frames), .o_pay_frame_count(n_pay_frames),
-    .o_missed_count(n_missed),
-    .o_empty_count(n_empty), .o_overrun_count(n_overrun),
-    .o_len_mismatch_count(n_lenmis), .o_oversize_count(n_oversize)
+    .o_empty_count(n_empty), .o_overrun_count(n_overrun)
 );
 
 // ---------------------------------------------------------------- bookkeeping
@@ -344,8 +338,10 @@ initial begin : main
     check(log_kind[base_f+2] == SSR_KIND_PAYLOAD && log_frag[base_f+2] == 16'd1, "fragment 1 wrong");
     check(log_kind[base_f+3] == SSR_KIND_PAYLOAD && log_frag[base_f+3] == 16'd2, "fragment 2 wrong");
     check(log_ack[base_f+1] == 64'd0 && log_ack[base_f+3] == 64'd0, "a payload frame must not carry the ack");
-    check(log_sound[base_f+0] == sound,          "the control frame does not carry our sound set");
-    check(log_sound[base_f+1] == 8'd0 && log_sound[base_f+3] == 8'd0, "a payload frame must not carry the sound set");
+    // Byte 15 carried our sound set until rev111; it is reserved now, zero on
+    // every frame (the set is in the ack, count_ack.md section 13).
+    check(log_sound[base_f+0] == 8'd0 && log_sound[base_f+1] == 8'd0 && log_sound[base_f+3] == 8'd0,
+          "byte 15 is reserved: zero on the control frame and on fragments");
     check(log_round[base_f+3] == 64'd100,       "a fragment carries a different round id");
     check(f_beats == FRAG_BEATS + 1,            "a fragment must be exactly one page of beats: header + 63");
     check(sent_count == 3 && last_sent_round == 64'd100, "o_local_sent: three pulses naming round 100");
@@ -447,7 +443,6 @@ initial begin : main
     m_tready = 1'b1;
     settle(PAY_GAP + FRAG_BEATS + 40);
     end_round;
-    check(n_lenmis == 32'd0 && n_oversize == 32'd0, "no geometry errors anywhere in the run");
 
     // ------------------------------------------------------------------ R7
     banner("R7  the skew gap: the payload waits P_PAY_GAP_CYCLES after the control frame");
@@ -566,8 +561,8 @@ initial begin : main
     $display("");
     $display("================================================================");
     $display("  tb_ssr_tx_engine: %0d checks, %0d failures", checks, errors);
-    $display("  ctrl=%0d pay=%0d missed=%0d empty=%0d overrun=%0d len_mismatch=%0d",
-             n_ctrl_frames, n_pay_frames, n_missed, n_empty, n_overrun, n_lenmis);
+    $display("  ctrl=%0d pay=%0d missed=%0d empty=%0d overrun=%0d",
+             n_ctrl_frames, n_pay_frames, n_missed, n_empty, n_overrun);
     if (errors == 0) $display("  \033[32mPASS\033[0m");
     else             $display("  \033[31mFAIL\033[0m");
     $display("================================================================");
