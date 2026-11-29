@@ -6,8 +6,8 @@
  * scar_req_buffer - a process's pending requests (Alg. 4's "pending"),
  * between the host's proposal ring and the consensus engine.
  *
- * A copy of the Waverunner baseline's wvr_req_buffer, which is SSR's
- * ssr_proposal_buffer (fpga/rtl: RAM layout, out-of-order DMA
+ * A copy of the Waverunner baseline's wvr_req_buffer, which is Synsus's
+ * synsus_proposal_buffer (fpga/rtl: RAM layout, out-of-order DMA
  * completions, the reader-side pointers), so that the request intake is the
  * same code in all three systems. i_rd_start with i_rd_slot and i_rd_beats
  * streams beats 1 .. i_rd_beats of a slot (beat 0 is the 64 bytes the host

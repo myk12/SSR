@@ -8,7 +8,7 @@ Each RUN_DIR is a nicmeas host run (nicmeas/run_host.sh) analysed by nicmeas/hos
 Every part of every run is one frame's path through one host and one card: the application sends a UDP frame
 through the kernel out of fpga4 p1, the switch takes it to fpga4 p2, the kernel hands it to the application
 (nicmeas/DESIGN.md section 11). Host, PCIe/DMA and Switch on a log axis in us (they span decades), NIC linear in ns.
-Writes $SSR_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
+Writes $SYNSUS_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
 """
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

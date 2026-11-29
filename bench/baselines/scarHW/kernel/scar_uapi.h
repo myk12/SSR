@@ -7,7 +7,7 @@
  * and maps them, with the register page, into whoever opens the device.
  * Everything else - configuration (the record ring's depth depends on N and
  * the value size), enabling, proposing, reading decisions - is user space
- * writing registers and memory directly, as SSR's zero-copy path does
+ * writing registers and memory directly, as Synsus's zero-copy path does
  * (control/scar_dev.c).
  */
 #ifndef SCAR_UAPI_H

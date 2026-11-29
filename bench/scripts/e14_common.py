@@ -3,10 +3,10 @@ the trace's time, the latency histograms. Used by e14_1h.py (every burst
 of the 1-h runs) and the 1-h runs' plots, e14_mu.py and ptp_incast.py.
 
 Trace time: every run replays the same trace from its senders' start (`started at PHC S` in meta.txt, the senders' RDMA
-PTP domain), so burst k is at the same offset in every run. A system's own clock is its cards' PHC (SSR's PTP domain,
+PTP domain), so burst k is at the same offset in every run. A system's own clock is its cards' PHC (Synsus's PTP domain,
 or the Waverunner cards' own ptp4l), which drifts against the RDMA domain by ~1 ppm (2026-10-25: 8.9 ms in 2 h): the
-offset card - RDMA is measured on -13, which has a card in each domain, and interpolated linearly in time between
-the measurements a run has (meta.txt: `phc_offset_start_card_minus_rdma_ns` before, `phc_offset_ssr_minus_rdma_ns` after;
+offset card - RDMA is measured on S3, which has a card in each domain, and interpolated linearly in time between
+the measurements a run has (meta.txt: `phc_offset_start_card_minus_rdma_ns` before, `phc_offset_synsus_minus_rdma_ns` after;
 for runs longer than a few minutes also an OFFSETS file of `unix_s offset_ns bracket_ns` lines sampled during it).
 """
 import glob, os, re
@@ -47,9 +47,9 @@ class Offset:
         t, o = [], []
         secs = float(re.search(r"^command\s+(?:sweep\.sh \S+ |raft_sweep\.sh \S+ \S+ [\d.]+:)(\d+)", mt, re.M).group(1))
         m0 = re.search(r"phc_offset_start_card_minus_rdma_ns (-?\d+)", mt)
-        m1 = re.search(r"phc_offset_ssr_minus_rdma_ns (-?\d+)", mt)
+        m1 = re.search(r"phc_offset_synsus_minus_rdma_ns (-?\d+)", mt)
         if offsets_file and os.path.exists(offsets_file):
-            # sampled every 2 min by the night's script, unix seconds; the RDMA PHC runs ~0.6 s behind unix time on -13,
+            # sampled every 2 min by the night's script, unix seconds; the RDMA PHC runs ~0.6 s behind unix time on S3,
             # which at ~1 ppm is a ns: unix seconds stand for the PHC
             for line in open(offsets_file):
                 w = line.split()
@@ -88,8 +88,8 @@ class Offset:
         return np.where(x > self.t[-1], self.o[-1] + s1 * (x - self.t[-1]), y)
 
 
-def ssr_node(d, host, load, offsets_file=None, chunk=20_000_000):
-    """HOST's --series of an SSR run, onto trace time:
+def synsus_node(d, host, load, offsets_file=None, chunk=20_000_000):
+    """HOST's --series of a Synsus run, onto trace time:
          bins  requests committed (all nodes') per trace ms, NaN before the series starts
          out   (start_ms, end_ms) of every run of rounds without a record at HOST (it was out), round precision
          T, halts"""

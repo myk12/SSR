@@ -5,13 +5,13 @@
 /*
  * wvr_dataplane - the Waverunner baseline (NSDI'23) inside Corundum's
  * mqnic_app_block, built as the paper describes it (Figure 3, 4.1-4.4) on the
- * same shell as SSR: same Corundum, same interface tap (the app block's `if`
+ * same shell as Synsus: same Corundum, same interface tap (the app block's `if`
  * streams), same DMA engines.
  *
  *   wvr_csr                 the CSRs: the Raft variables of Figure 14, ACC_ENABLE, MACs
  *   leader
  *     wvr_proposal_dma_reader + wvr_req_buffer
- *                           requests from the host (SSR's proposal ring; every replica's host
+ *                           requests from the host (Synsus's proposal ring; every replica's host
  *                           proposes, see wvr_packet.vh); a follower's are forwarded to the leader
  *     wvr_req_buffer (net)  the leader's requests from the followers (REQUEST frames, rev 4)
  *     wvr_leader            FPGA-AppendEntry and FPGA-ReceiveAppendAck (Figure 4), the packet generator;
@@ -21,7 +21,7 @@
  *     wvr_rx_demux          the packet parser: Raft's UDP frames out of the receive stream
  *     wvr_rx_engine         FPGA-ReceiveAppend (Figure 4); the replies the leader receives
  *   both
- *     wvr_tx_engine         APPENDs from the buffer, replies, onto ssr_tx_mux
+ *     wvr_tx_engine         APPENDs from the buffer, replies, onto synsus_tx_mux
  *     wvr_mcdma             the user-space log: messages, batching, completion descriptors (4.3)
  *
  * Everything here follows the paper where it says something and is the plain
@@ -201,18 +201,18 @@ module wvr_dataplane #
 `include "wvr_packet.vh"
 
 // ---------------------------------------------------------------- sizes
-localparam integer REQ_SLOTS     = 32;              // requests between the proposal ring and the generator (SSR's 32)
+localparam integer REQ_SLOTS     = 32;              // requests between the proposal ring and the generator (Synsus's 32)
 localparam integer REQ_PTR_W     = 5;
 localparam integer NREQ_SLOTS    = 128;             // the leader's REQUESTs from the followers: 256 KiB
 localparam integer NREQ_PTR_W    = 7;
 localparam integer NREQ_ADDR_W   = 18;
 localparam integer NREQ_SEG_ADDR_W = NREQ_ADDR_W - 7;
-localparam integer PROP_INFLIGHT = 16;              // SSR's reader, as in SSR
+localparam integer PROP_INFLIGHT = 16;              // Synsus's reader, as in Synsus
 localparam integer NCNT          = 24;
 localparam [DMA_TAG_WIDTH-1:0] TAG_PROP = 0;        // data DMA reads: TAG_PROP | request slot
 localparam [DMA_TAG_WIDTH-1:0] TAG_LOG  = 0;        // data DMA writes: log messages
 localparam [DMA_TAG_WIDTH-1:0] TAG_CPL  = 1;        // control DMA writes: completion descriptors
-localparam [15:0] P_TX_TAG = 16'h4000;              // ssr_tx_mux tells our completions by it
+localparam [15:0] P_TX_TAG = 16'h4000;              // synsus_tx_mux tells our completions by it
 
 initial begin
     if (AXIS_IF_DATA_WIDTH != 512 || RAM_SEG_COUNT != 2 || RAM_SEG_DATA_WIDTH != 512) begin
@@ -221,7 +221,7 @@ initial begin
     end
 end
 
-// ---------------------------------------------------------------- the clock (one register stage, as in ssr_dataplane)
+// ---------------------------------------------------------------- the clock (one register stage, as in synsus_dataplane)
 reg [95:0] ptp_tod_q = 96'd0;
 always @(posedge clk) ptp_tod_q <= ptp_sync_ts_tod;
 wire [47:0] tod48 = {ptp_tod_q[63:48], ptp_tod_q[47:16]};    // {sec[15:0], ns}
@@ -803,14 +803,14 @@ assign m_axis_ctrl_dma_write_desc_imm    = {DMA_IMM_WIDTH{1'b0}};
 assign m_axis_ctrl_dma_write_desc_imm_en = 1'b0;
 
 // ================================================================ the interfaces
-// Interface WVR_IF_INDEX: ssr_tx_mux merges our frames into the host's
+// Interface WVR_IF_INDEX: synsus_tx_mux merges our frames into the host's
 // transmit stream (and keeps their completions from the driver), and
 // wvr_rx_demux (the paper's packet parser) takes Raft's UDP frames out of
 // the receive stream. Every other interface passes through untouched.
 genvar n;
 generate for (n = 0; n < IF_COUNT; n = n + 1) begin : g_if
     if (n == WVR_IF_INDEX) begin : g_wvr
-        ssr_tx_mux #(
+        synsus_tx_mux #(
             .AXIS_DATA_WIDTH(AXIS_IF_DATA_WIDTH),
             .AXIS_KEEP_WIDTH(AXIS_IF_KEEP_WIDTH),
             .AXIS_ID_WIDTH(AXIS_IF_TX_ID_WIDTH),
@@ -818,18 +818,18 @@ generate for (n = 0; n < IF_COUNT; n = n + 1) begin : g_if
             .TX_TAG_WIDTH(TX_TAG_WIDTH),
             .AXIS_USER_WIDTH(AXIS_IF_TX_USER_WIDTH),
             .PTP_TS_WIDTH(PTP_TS_WIDTH),
-            .P_SSR_TAG(P_TX_TAG)
+            .P_SYNSUS_TAG(P_TX_TAG)
         ) tx_mux_inst (
             .clk(clk),
             .rst(rst),
-            .s_axis_ssr_tdata(wtx_tdata),
-            .s_axis_ssr_tkeep(wtx_tkeep),
-            .s_axis_ssr_tvalid(wtx_tvalid),
-            .s_axis_ssr_tready(wtx_tready),
-            .s_axis_ssr_tlast(wtx_tlast),
-            .s_axis_ssr_tuser(wtx_tuser),
-            .s_axis_ssr_tid({AXIS_IF_TX_ID_WIDTH{1'b0}}),
-            .s_axis_ssr_tdest({AXIS_IF_TX_DEST_WIDTH{1'b0}}),
+            .s_axis_synsus_tdata(wtx_tdata),
+            .s_axis_synsus_tkeep(wtx_tkeep),
+            .s_axis_synsus_tvalid(wtx_tvalid),
+            .s_axis_synsus_tready(wtx_tready),
+            .s_axis_synsus_tlast(wtx_tlast),
+            .s_axis_synsus_tuser(wtx_tuser),
+            .s_axis_synsus_tid({AXIS_IF_TX_ID_WIDTH{1'b0}}),
+            .s_axis_synsus_tdest({AXIS_IF_TX_DEST_WIDTH{1'b0}}),
             .s_axis_dma_tdata(s_axis_if_tx_tdata[n*AXIS_IF_DATA_WIDTH +: AXIS_IF_DATA_WIDTH]),
             .s_axis_dma_tkeep(s_axis_if_tx_tkeep[n*AXIS_IF_KEEP_WIDTH +: AXIS_IF_KEEP_WIDTH]),
             .s_axis_dma_tvalid(s_axis_if_tx_tvalid[n]),
@@ -854,12 +854,12 @@ generate for (n = 0; n < IF_COUNT; n = n + 1) begin : g_if
             .m_axis_tx_cpl_tag(m_axis_if_tx_cpl_tag[n*TX_TAG_WIDTH +: TX_TAG_WIDTH]),
             .m_axis_tx_cpl_valid(m_axis_if_tx_cpl_valid[n]),
             .m_axis_tx_cpl_ready(m_axis_if_tx_cpl_ready[n]),
-            .o_ssr_cpl_ts(),
-            .o_ssr_cpl_pulse(),
-            .o_ssr_cpl_count(),
-            .o_ssr_cpl_overrun(),
-            .i_ssr_cpl_ack(1'b0),
-            .o_ssr_frame_count(),
+            .o_synsus_cpl_ts(),
+            .o_synsus_cpl_pulse(),
+            .o_synsus_cpl_count(),
+            .o_synsus_cpl_overrun(),
+            .i_synsus_cpl_ack(1'b0),
+            .o_synsus_frame_count(),
             .o_dma_frame_count()
         );
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """faults.py - the failure experiments (EVALUATION.md, C6: F1-F6).
 
-ssr-bench runs on every node at a fixed load; at --at seconds one fault is
+synsus-bench runs on every node at a fixed load; at --at seconds one fault is
 injected; nothing is done about it by hand (except where the scenario is a
-planned leave or a repair - a link brought back, ssrd restarted): ssrd's
+planned leave or a repair - a link brought back, synsusd restarted): synsusd's
 coordinator brings the cluster back (docs/recovery.md). What is measured
 comes from the record stream, in rounds (round ids are PHC time, the same on
 every node, so no host clock enters):
@@ -13,27 +13,27 @@ every node, so no host clock enters):
           victim, its outage = detection + bring-back + the activation's
           quiet round.
   EVENT   the HALT / LEAVE / JOIN records, with their rounds.
-  ssrd    what the coordinators did (bring back, restart, decisions).
+  synsusd    what the coordinators did (bring back, restart, decisions).
 
 Scenarios (N, M: node ids):
-  crash N        F1  the NIC stops at once (SSR_IOC_REBOOT: the core stops
-                     mid-round and sends nothing more), its ssrd lives on
+  crash N        F1  the NIC stops at once (SYNSUS_IOC_REBOOT: the core stops
+                     mid-round and sends nothing more), its synsusd lives on
   crash N,M      F4  two at once: the third loses its quorum and halts;
                      nothing runs, the coordinator restarts through the
                      recovery rule's decisions
-  watchdog N     F1w ssrd on N dies (kill -9): nobody kicks the watchdog,
+  watchdog N     F1w synsusd on N dies (kill -9): nobody kicks the watchdog,
                      the core leaves at a round boundary by itself;
-                     ssrd is started again after --out seconds
-  link N         F2  N's SSR port down for --out seconds, then up
-  leave N        F3  ssrctl leave N, ssrctl rejoin N after --out seconds
+                     synsusd is started again after --out seconds
+  link N         F2  N's Synsus port down for --out seconds, then up
+  leave N        F3  synsusctl leave N, synsusctl rejoin N after --out seconds
   clock N        F5  N's PHC stepped by --step-ns (phc_ctl adj): the core
                      sees the step as a time fault and halts; ptp4l
                      slews it back, then the coordinator brings it back
 
   faults.py SCENARIO [--seconds 20] [--at 5] [--out 2] [--load 50] [--step-ns 1000] [--tag TAG]
 
-Writes $SSR_RESULTS/e5_failures/<stamp>_<tag>/ (runs.py): one bench log per host, the
-ssrd log lines of the run per host, meta.txt, summary.txt (printed too).
+Writes $SYNSUS_RESULTS/e5_failures/<stamp>_<tag>/ (runs.py): one bench log per host, the
+synsusd log lines of the run per host, meta.txt, summary.txt (printed too).
 Rule (CLAUDE.md): nothing else may propose on these cards while it runs.
 """
 import argparse
@@ -51,13 +51,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent                   # the repository
 sys.path.insert(0, str(HERE))
 from runs import RESULTS  # noqa: E402
-BENCH = ROOT / "bench" / "bin" / "ssr-bench"
-SSRD = ROOT / "build" / "control" / "ssrd"
-SSRCTL = ROOT / "build" / "control" / "ssrctl"
-CFG = Path(os.environ.get("SSR_CFG", ROOT / "bench" / "cfg" / "ssr.cfg"))   # SSR_CFG: another round configuration, as sweep.sh
-UAPI = ROOT / "kernel" / "ssr_uapi.h"
-LOGDIR = "/var/tmp/$USER/ssr"
-DEV = os.environ.get("SSR_DEV", "/dev/ssr0")
+BENCH = ROOT / "bench" / "bin" / "synsus-bench"
+SYNSUSD = ROOT / "build" / "control" / "synsusd"
+SYNSUSCTL = ROOT / "build" / "control" / "synsusctl"
+CFG = Path(os.environ.get("SYNSUS_CFG", ROOT / "bench" / "cfg" / "synsus.cfg"))   # SYNSUS_CFG: another round configuration, as sweep.sh
+UAPI = ROOT / "kernel" / "synsus_uapi.h"
+LOGDIR = "/var/tmp/$USER/synsus"
+DEV = os.environ.get("SYNSUS_DEV", "/dev/synsus0")
 ME = socket.gethostname()
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -65,7 +65,7 @@ ap.add_argument("scenario", choices=["crash", "watchdog", "link", "leave", "cloc
 ap.add_argument("nodes", help="victim node id(s), comma separated")
 ap.add_argument("--seconds", type=float, default=20)
 ap.add_argument("--at", type=float, default=5, help="seconds into the bench run")
-ap.add_argument("--out", type=float, default=2, help="link down / out of the cluster / ssrd dead, seconds")
+ap.add_argument("--out", type=float, default=2, help="link down / out of the cluster / synsusd dead, seconds")
 ap.add_argument("--load", type=float, default=50, help="percent of a node's capacity, Poisson")
 ap.add_argument("--step-ns", type=int, default=1000)
 ap.add_argument("--tag", default="")
@@ -104,24 +104,24 @@ def sh(host, cmd, check=True, timeout=120):
     return cp.stdout
 
 
-def ssrctl(cmd):
+def synsusctl(cmd):
     here = next((n for n in nodes if n["host"] == ME), nodes[0])
-    return sh(here["host"], f"printf '%s\\nquit\\n' '{cmd}' | sudo -n ip netns exec {here['ctl_netns']} {SSRCTL} --cfg {CFG}",
+    return sh(here["host"], f"printf '%s\\nquit\\n' '{cmd}' | sudo -n ip netns exec {here['ctl_netns']} {SYNSUSCTL} --cfg {CFG}",
               check=False)
 
 
 def ioctl_nr(name):
     t = UAPI.read_text()
-    magic = re.search(r"#define SSR_IOC_MAGIC\s+'(.)'", t).group(1)
-    nr = re.search(rf"#define {name}\s+_IO\(SSR_IOC_MAGIC,\s*(0x[0-9a-fA-F]+)\)", t).group(1)
+    magic = re.search(r"#define SYNSUS_IOC_MAGIC\s+'(.)'", t).group(1)
+    nr = re.search(rf"#define {name}\s+_IO\(SYNSUS_IOC_MAGIC,\s*(0x[0-9a-fA-F]+)\)", t).group(1)
     return (ord(magic) << 8) | int(nr, 16)
 
 
 def counter_names():
-    """offset -> name for the counter block (ssr_regs.h, 0x400 + 4 x SSR_COUNTERS_WORDS)."""
-    words = int(re.search(r"#define SSR_COUNTERS_WORDS\s+(\d+)", UAPI.read_text()).group(1))
+    """offset -> name for the counter block (synsus_regs.h, 0x400 + 4 x SYNSUS_COUNTERS_WORDS)."""
+    words = int(re.search(r"#define SYNSUS_COUNTERS_WORDS\s+(\d+)", UAPI.read_text()).group(1))
     names = {}
-    for m in re.finditer(r"#define SSR_REG_(\w+)\s+(0x[0-9a-fA-F]+)", (ROOT / "kernel" / "ssr_regs.h").read_text()):
+    for m in re.finditer(r"#define SYNSUS_REG_(\w+)\s+(0x[0-9a-fA-F]+)", (ROOT / "kernel" / "synsus_regs.h").read_text()):
         off = int(m.group(2), 16)
         if 0x400 <= off < 0x400 + 4 * words and not re.search(r"_(TS|TOD)", m.group(1)):
             names[off] = m.group(1).lower()
@@ -132,7 +132,7 @@ CNT_WORDS, CNT_NAMES = counter_names()
 
 
 def counters(n):
-    """The node's counter block (SSR_IOC_GET_COUNTERS) by name; a _HI word folds into its _LO."""
+    """The node's counter block (SYNSUS_IOC_GET_COUNTERS) by name; a _HI word folds into its _LO."""
     nr = (2 << 30) | ((4 * CNT_WORDS) << 16) | (ord("S") << 8) | 0x06
     out = sh(n["host"], "sudo -n python3 -c 'import os,fcntl,struct; b=bytearray(%d); fcntl.ioctl(os.open(\"%s\", os.O_RDWR), %d, b); "
                         "print(*struct.unpack(\"<%dI\", b))'" % (4 * CNT_WORDS, DEV, nr, CNT_WORDS))
@@ -148,9 +148,9 @@ def counters(n):
 
 
 def cluster_line():
-    """node id -> (status, run, sound) from ssrctl status."""
+    """node id -> (status, run, sound) from synsusctl status."""
     out = {}
-    for m in re.finditer(r"^(?:ssr> )*node (\d+) @ \S+: status (0x[0-9a-f]+) run (0x[0-9a-f]+) sound (0x[0-9a-f]+)", ssrctl("status"), re.M):
+    for m in re.finditer(r"^(?:synsus> )*node (\d+) @ \S+: status (0x[0-9a-f]+) run (0x[0-9a-f]+) sound (0x[0-9a-f]+)", synsusctl("status"), re.M):
         out[int(m.group(1))] = (int(m.group(2), 16), m.group(3), int(m.group(4), 16))
     return out
 
@@ -177,7 +177,7 @@ def crash(vs):
     stdin; one newline to all of them fires the ioctls within well under a
     millisecond of each other (ssh one after the other was 0.3 s apart, and
     the coordinator had brought the first victim back before the second fell)."""
-    nr = ioctl_nr("SSR_IOC_REBOOT")
+    nr = ioctl_nr("SYNSUS_IOC_REBOOT")
     ps = []
     for v in vs:
         n = node(v)
@@ -196,25 +196,25 @@ def crash(vs):
 
 
 def leave(vs, back):
-    """ssrctl leave / rejoin from this host; the round from this host's PHC."""
+    """synsusctl leave / rejoin from this host; the round from this host's PHC."""
     here = next((n for n in nodes if n["host"] == ME), nodes[0])
     for v in vs:
-        ssrctl(f"{'rejoin' if back else 'leave'} {v}")
+        synsusctl(f"{'rejoin' if back else 'leave'} {v}")
     return act(here, "true")
 
 
-def kill_ssrd(n):
-    out = sh(n["host"], f"sudo -n python3 {HELPER} kill {DEV} {round_ns} ssrd")
+def kill_synsusd(n):
+    out = sh(n["host"], f"sudo -n python3 {HELPER} kill {DEV} {round_ns} synsusd")
     return int(re.search(r"ROUND (\d+)", out).group(1))
 
 
-def start_ssrd(n):
-    return act(n, f"mkdir -p {LOGDIR}; sudo -n ip netns exec {n['ctl_netns']} setsid nohup {SSRD} --cfg {CFG} "
-                  f">> {LOGDIR}/ssrd.log 2>&1 < /dev/null & sleep 1; pgrep -x ssrd >/dev/null")
+def start_synsusd(n):
+    return act(n, f"mkdir -p {LOGDIR}; sudo -n ip netns exec {n['ctl_netns']} setsid nohup {SYNSUSD} --cfg {CFG} "
+                  f">> {LOGDIR}/synsusd.log 2>&1 < /dev/null & sleep 1; pgrep -x synsusd >/dev/null")
 
 
 def link(n, up):
-    return act(n, f"sudo -n ip -n {n['ssr_netns']} link set {n['ssr_iface']} {'up' if up else 'down'}")
+    return act(n, f"sudo -n ip -n {n['synsus_netns']} link set {n['synsus_iface']} {'up' if up else 'down'}")
 
 
 def phc_step(n):
@@ -224,7 +224,7 @@ def phc_step(n):
 
 SCEN = {
     "crash": (crash, None),
-    "watchdog": (lambda vs: min(kill_ssrd(node(v)) for v in vs), lambda vs: min(start_ssrd(node(v)) for v in vs)),
+    "watchdog": (lambda vs: min(kill_synsusd(node(v)) for v in vs), lambda vs: min(start_synsusd(node(v)) for v in vs)),
     "link": (lambda vs: min(link(node(v), False) for v in vs), lambda vs: min(link(node(v), True) for v in vs)),
     "leave": (lambda vs: leave(vs, False), lambda vs: leave(vs, True)),
     "clock": (lambda vs: min(phc_step(node(v)) for v in vs), None),
@@ -234,21 +234,21 @@ SCEN = {
 
 state = cluster_line()
 if len(state) != len(nodes) or len({s[1] for s in state.values()}) != 1 or any(s[2] != (1 << len(nodes)) - 1 for s in state.values()):
-    sys.exit(f"the cluster is not whole and in one run: {state} (ssrtb up first)")
-busy = [n["host"] for n in nodes if sh(n["host"], "pgrep -x ssr-bench >/dev/null && echo busy", check=False).strip()]
+    sys.exit(f"the cluster is not whole and in one run: {state} (synsustb up first)")
+busy = [n["host"] for n in nodes if sh(n["host"], "pgrep -x synsus-bench >/dev/null && echo busy", check=False).strip()]
 if busy:
-    sys.exit(f"an ssr-bench already runs on {busy}: nothing else may propose on those cards")
+    sys.exit(f"a synsus-bench already runs on {busy}: nothing else may propose on those cards")
 
 tag = a.tag or f"{a.scenario}{a.nodes.replace(',', '_')}"
 out = Path(RESULTS) / "e5_failures" / f"{datetime.datetime.now():%Y%m%d_%H%M%S}_{tag}"
 out.mkdir(parents=True)
-(out / "ssr.cfg").write_text(CFG.read_text())
+(out / "synsus.cfg").write_text(CFG.read_text())
 (out / "meta.txt").write_text(
     f"started  {datetime.datetime.now().isoformat(timespec='seconds')}\ncommand  faults.py {' '.join(sys.argv[1:])}\n"
     f"nodes    {' '.join(n['host'] for n in nodes)}\nscenario {a.scenario} on node(s) {victims}, at {a.at} s, out {a.out} s\n"
     f"load     {a.load} % of {cap:.0f} req/s per node, Poisson (interval {interval_ns} ns), {a.seconds} s\n"
     f"round    {round_ns} ns, {frags} frags\ncluster  {state}\n")
-ssrd_lines = {n["host"]: int(sh(n["host"], f"wc -l < {LOGDIR}/ssrd.log", check=False).strip() or 0) for n in nodes}
+synsusd_lines = {n["host"]: int(sh(n["host"], f"wc -l < {LOGDIR}/synsusd.log", check=False).strip() or 0) for n in nodes}
 
 cnt0 = {n["host"]: counters(n) for n in nodes}
 procs = {}
@@ -276,8 +276,8 @@ after = cluster_line()
 cnt1 = {n["host"]: counters(n) for n in nodes}
 
 for n in nodes:
-    lines = sh(n["host"], f"tail -n +{ssrd_lines[n['host']] + 1} {LOGDIR}/ssrd.log | grep -av '^ptp4l\\|^phc2sys'", check=False)
-    (out / f"{n['host']}_ssrd.log").write_text(lines)
+    lines = sh(n["host"], f"tail -n +{synsusd_lines[n['host']] + 1} {LOGDIR}/synsusd.log | grep -av '^ptp4l\\|^phc2sys'", check=False)
+    (out / f"{n['host']}_synsusd.log").write_text(lines)
     # the per-round series, from the host's local disk (root cannot write the NFS tree)
     argv = ["bash", "-c", f"cat {series}"] if n["host"] == ME else ["ssh", "-o", "BatchMode=yes", n["host"], f"cat {series}"]
     with open(out / f"{n['host']}_series.bin", "wb") as f:
@@ -302,9 +302,9 @@ for n in nodes:
     rep.append("    counters: " + " ".join(f"{k}={v}" for k, v in d.items() if v and k not in skip))
     for line in re.findall(r"^(?:EVENT|GAP) .*$", log, re.M):
         rep.append("    " + line)
-    for line in (out / f"{n['host']}_ssrd.log").read_text().splitlines():
+    for line in (out / f"{n['host']}_synsusd.log").read_text().splitlines():
         if re.match(r"(coordinator|prepare|start|event|decisions|ready)", line):
-            rep.append("    ssrd: " + line)
+            rep.append("    synsusd: " + line)
 rep += ["", f"after: {after}"]
 (out / "summary.txt").write_text("\n".join(rep) + "\n")
 print("\n".join(rep))

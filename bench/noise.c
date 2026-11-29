@@ -1,10 +1,10 @@
 /*
- * noise.c - ssr-noise: controlled host interference for the noise experiment (2026-10-20). One thread per core
+ * noise.c - synsus-noise: controlled host interference for the noise experiment (2026-10-20). One thread per core
  * named in --cpus, each pinned there, for --seconds, then a NOISE summary line per thread and one in all.
  *
- *   ssr-noise --mode cpu --cpus LIST --burst-us B --rate HZ [--poisson] [--burst-exp] [--policy fifo|other]
+ *   synsus-noise --mode cpu --cpus LIST --burst-us B --rate HZ [--poisson] [--burst-exp] [--policy fifo|other]
  *             [--prio P] [--seconds S] [--delay D] [--seed N] [--pidfile F]
- *   ssr-noise --mode mem --cpus LIST [--op copy|read|write] [--gbps G] [--buf-mib M] [--on-ms A --off-ms B]
+ *   synsus-noise --mode mem --cpus LIST [--op copy|read|write] [--gbps G] [--buf-mib M] [--on-ms A --off-ms B]
  *             [--seconds S] [--delay D] [--pidfile F]
  *
  * cpu: a stall of B us on the core, HZ times a second (periodic, or Poisson with --poisson; B fixed, or exponential
@@ -91,7 +91,7 @@ static void pin(struct th *w)
 	CPU_ZERO(&c);
 	CPU_SET(w->cpu, &c);
 	if (pthread_setaffinity_np(pthread_self(), sizeof c, &c))
-		fprintf(stderr, "ssr-noise: cannot pin to cpu %d\n", w->cpu), exit(1);
+		fprintf(stderr, "synsus-noise: cannot pin to cpu %d\n", w->cpu), exit(1);
 }
 
 static void *cpu_thread(void *arg)
@@ -101,7 +101,7 @@ static void *cpu_thread(void *arg)
 	if (o.fifo) {
 		struct sched_param p = { .sched_priority = o.prio };
 		if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &p))
-			fprintf(stderr, "ssr-noise: SCHED_FIFO refused (root?)\n"), exit(1);
+			fprintf(stderr, "synsus-noise: SCHED_FIFO refused (root?)\n"), exit(1);
 	}
 	sleep_until(t_go);
 	uint64_t seed = o.seed * 0x9E3779B97F4A7C15ull + (uint64_t)w->idx + 1;
@@ -132,7 +132,7 @@ static void *mem_thread(void *arg)
 	pin(w);
 	size_t sz = o.buf_mib << 20, chunk = 1 << 20;
 	char *buf = aligned_alloc(4096, sz);
-	if (!buf) fprintf(stderr, "ssr-noise: no memory\n"), exit(1);
+	if (!buf) fprintf(stderr, "synsus-noise: no memory\n"), exit(1);
 	memset(buf, 1, sz);                                     /* first touch on this core's node */
 	sleep_until(t_go);
 	size_t half = sz / 2, off = 0;
@@ -264,7 +264,7 @@ int main(int argc, char **argv)
 	if (o.pidfile) unlink(o.pidfile);
 	return 0;
 usage:
-	fprintf(stderr, "usage: ssr-noise --mode cpu|mem --cpus LIST [cpu: --burst-us B --rate HZ [--poisson] [--burst-exp]"
+	fprintf(stderr, "usage: synsus-noise --mode cpu|mem --cpus LIST [cpu: --burst-us B --rate HZ [--poisson] [--burst-exp]"
 		" [--policy fifo|other] [--prio P]] [mem: --op copy|read|write --gbps G --buf-mib M [--on-ms A --off-ms B]]"
 		" [--seconds S] [--delay D] [--seed N] [--pidfile F]\n");
 	return 2;

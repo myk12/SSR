@@ -14,8 +14,8 @@ Each system is a list of runs, one per N; a run's peak is the highest log throug
 any of its load points reached (runs.sweep_points' "frag": a replica's own commits +
 the peers' requests it delivered, the nodes' mean; for a leader the leader's),
 saturated points included: past saturation the rate is still delivered, only the
-latency is the producer's backlog. Load distribution as each system has it: SSR,
-SW-SSR, scarHW: every replica proposes the same share (open loop, Poisson); Waverunner
+latency is the producer's backlog. Load distribution as each system has it: Synsus,
+SW-Synsus, scarHW: every replica proposes the same share (open loop, Poisson); Waverunner
 and Mu: every request goes to the leader directly (no forwarding: the most favourable
 case for them). The dashed line is the port-saturation bound (runs.port_saturation_bound).
 
@@ -27,7 +27,7 @@ from runs import exp_dir, run_dir, sweep_points, frag_bytes, port_saturation_bou
 import figstyle as fs
 
 DEFAULT = [
-    "SSR=" + ",".join("%d:ssr_n%d" % (n, n) for n in range(3, 7)),
+    "Synsus=" + ",".join("%d:synsus_n%d" % (n, n) for n in range(3, 7)),
     "Waverunner=" + ",".join("%d:wvr_n%d" % (n, n) for n in range(3, 7)),
     "scarHW=" + ",".join("%d:scarhw_n%d" % (n, n) for n in range(3, 7)),
     "NOPaxos=" + ",".join("%d:nopaxos_n%d" % (n, n) for n in range(3, 7)),

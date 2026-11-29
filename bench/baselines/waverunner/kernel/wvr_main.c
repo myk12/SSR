@@ -6,11 +6,11 @@
  * APP_ID 0x57565201 ("WVR"); this binds to it, finds the register block,
  * allocates the three rings, programs their bases and depths, and creates
  * /dev/wvrN. That is all it does: user space maps the rings and the register
- * page (wvr_uapi.h) and runs the protocol's host side itself, as SSR's
+ * page (wvr_uapi.h) and runs the protocol's host side itself, as Synsus's
  * zero-copy path does - so both systems are measured through the same kind
  * of host interface.
  *
- * Rings are pages (alloc_pages + dma_map_page, as SSR's ssr_rings.c, on the
+ * Rings are pages (alloc_pages + dma_map_page, as Synsus's synsus_rings.c, on the
  * NIC's NUMA node), not coherent allocations, so a ring can outlive the
  * device: remove() unmaps them from the device and the pages are freed at
  * the last close, after every user mapping is gone.
@@ -266,7 +266,7 @@ static int wvr_probe(struct auxiliary_device *adev, const struct auxiliary_devic
 	w->id = -1;
 	dev_set_drvdata(dev, w);
 
-	/* the proposal reads as 512-byte requests: see ssr_main.c, MaxReadReq 4096 */
+	/* the proposal reads as 512-byte requests: see synsus_main.c, MaxReadReq 4096 */
 	pcie_set_readrq(mdev->pdev, 512);
 
 	w->rb_list = mqnic_enumerate_reg_block_list(mdev->app_hw_addr, 0, mdev->app_hw_regs_size);
@@ -386,5 +386,5 @@ static struct auxiliary_driver wvr_driver = {
 module_auxiliary_driver(wvr_driver);
 
 MODULE_DESCRIPTION("Waverunner baseline on mqnic: rings and register mapping");
-MODULE_AUTHOR("SSR prototype");
+MODULE_AUTHOR("Synsus prototype");
 MODULE_LICENSE("Dual BSD/GPL");

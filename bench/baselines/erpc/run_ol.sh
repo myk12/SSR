@@ -1,17 +1,17 @@
 #!/bin/bash
 # run_ol.sh TAG SECONDS CAPACITY LOAD% ... - eRPC's Raft (apps/smr + erpc.patch) under an open-loop load for the
-# SSR evaluation's E1: the same ladder and output as SSR's, Mu's and Waverunner's sweeps. Replica 0 (the leader,
-# where the requests are made, as Mu's leader) on inet-p4lab-14 mlx5_1 (rdma2, 177.2.2.1), 1 on inet-p4lab-gpu-01
-# (rdma3), 2 on inet-p4lab-gpu-02 (rdma4); N=4 adds inet-p4lab-13 (rdma1) as replica 3 (Raft wants an odd count:
+# Synsus evaluation's E1: the same ladder and output as Synsus's, Mu's and Waverunner's sweeps. Replica 0 (the leader,
+# where the requests are made, as Mu's leader) on replica-s4 mlx5_1 (rdma2, 177.2.2.1), 1 on replica-s5
+# (rdma3), 2 on replica-s6 (rdma4); N=4 adds replica-s3 (rdma1) as replica 3 (Raft wants an odd count:
 # N=4 is a cluster of four, a majority of three). The leader is made replica 0 by a shorter election timeout
 # (300 ms against 3000); a point where another replica led is reported and kept out of sweep.tsv.
 # A point offers LOAD% of CAPACITY requests/s of 960 B (15 64-B commands) for SECONDS, Poisson, into a queue of
 # 256 that rejects when full; latency from the scheduled time to the commit at the leader.
 # Needs on every host: the eRPC tree built (bench/build/erpc/eRPC, README.md), 2-MB hugepages on the NIC's node
 # (set here to 1536 if fewer; given back with ERPC_HUGE_RELEASE=1 after the run).
-# Output: $SSR_RESULTS/EXP (default e1_comparison)/<stamp>_TAG/ with meta.txt, per point <host>_<load>.log, the
-# leader's <host>_<load>.hist, and sweep.tsv in ssr-bench's columns.
-# KV=1 (2026-11-03, docs/kvstore.md): SSR's key-value store (smr --kv): CAPACITY is then in 64-B COMMANDS/s and
+# Output: $SYNSUS_RESULTS/EXP (default e1_comparison)/<stamp>_TAG/ with meta.txt, per point <host>_<load>.log, the
+# leader's <host>_<load>.hist, and sweep.tsv in synsus-bench's columns.
+# KV=1 (2026-11-03, docs/kvstore.md): Synsus's key-value store (smr --kv): CAPACITY is then in 64-B COMMANDS/s and
 # LOAD% of it is offered as YCSB commands, batched into 960-B pieces under the piece budget (KV_PIECE_RATE,
 # default 54 k = 50 % of the measured 108 k requests/s: the budget sweep's best, docs/kvstore.md 7c); KV_PARTS (8) / KV_KEYS (10000000) / KV_ZIPF (0.99) / KV_READ (50);
 # every replica applies; per point also <host>_<load>.kvhist (the leader's commands) and .digest, and kv_sweep.tsv
@@ -21,10 +21,10 @@ TAG=$1 SECS=$2 CAP=$3; shift 3
 N=${N:-3} EXP=${EXP:-e1_comparison}
 HERE=$(cd "$(dirname "$0")" && pwd)
 E=$(realpath -m "$HERE/../../build/erpc/eRPC")
-RES=${SSR_RESULTS:-$HOME/ssr-results}/$EXP
+RES=${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP
 OUT=$RES/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
-HOSTS=(inet-p4lab-14 inet-p4lab-gpu-01 inet-p4lab-gpu-02 inet-p4lab-13)
+HOSTS=(replica-s4 replica-s5 replica-s6 replica-s3)
 IPS=(177.2.2.1 177.2.3.1 177.2.4.1 177.2.1.1)
 PORT=(0 1 1 0)          # eRPC's index among ACTIVE ports: the GPU servers' NCCL port (mlx5_0) is up and counts first
 CORE=(40 10 10 40)      # the worker's core: on the NIC's NUMA node, off the hosts' interrupt cores
@@ -37,7 +37,7 @@ cat > "$OUT/meta.txt" <<META
 started  $(date -Iseconds)
 by       $USER@$(hostname)
 command  run_ol.sh $TAG $SECS $CAP $*
-system   eRPC Raft (NSDI'19, erpc-io/eRPC de83dab3 apps/smr + SSR bench/baselines/erpc/erpc.patch), RoCE (IPv4 RoCE v2
+system   eRPC Raft (NSDI'19, erpc-io/eRPC de83dab3 apps/smr + Synsus bench/baselines/erpc/erpc.patch), RoCE (IPv4 RoCE v2
          GID), $N replicas ${HOSTS[*]:0:$N}, replica 0 leading and making the requests (one entry in flight at the leader)
 capacity $CAP requests/s; a request is 960 B = 15 64-B commands; queue 256, full rejects
 mode     erpc
@@ -49,7 +49,7 @@ printf 'load_pct\thost\tnode\tmode\tarrivals\tinterval_ns\tseconds\tproposed\tre
 # shared over NFS, so one file serves every host, and every process runs from the tree's top
 for i in $(seq 0 $((N - 1))); do echo "${IPS[$i]} 31850 0"; done > "$E/scripts/autorun_process_file"
 cp "$E/scripts/autorun_process_file" "$OUT/process_file"
-for i in $(seq 0 $((N - 1))); do   # 2-MB hugepages on node 0 (the ConnectX's node on -14 and the one-node GPU servers)
+for i in $(seq 0 $((N - 1))); do   # 2-MB hugepages on node 0 (the ConnectX's node on S4 and the one-node GPU servers)
   h=${HOSTS[$i]}
   on $h 'f=/sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages; [ $(cat $f) -ge 1536 ] || echo 1536 | sudo -n tee $f >/dev/null; echo "$(hostname): node0 hugepages $(cat $f)"' | tee -a "$OUT/meta.txt"
 done

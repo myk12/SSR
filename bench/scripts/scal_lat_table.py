@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""scal_lat_table.py - the appendix's scalability latency table (2026-11-28): SSR's commit latency
+"""scal_lat_table.py - the appendix's scalability latency table (2026-11-28): Synsus's commit latency
 for N = 3..6 at the same fraction of each N's own capacity, from the runs Fig. e1-scal plots.
 
-    scal_lat_table.py [--exp e6_scal_cmp] [--tag ssr] [--loads 10 50 90 95] [--out PAPER_TABLE]
+    scal_lat_table.py [--exp e6_scal_cmp] [--tag synsus] [--loads 10 50 90 95] [--out PAPER_TABLE]
 
 Replaces scal_plot.py's e4_scal_latency table (the 2026-10-13 rev107p runs at the same load PER
 REPLICA, 5..25 Mops/s: at 30 N = 6 already queued, so that table only covered the bottom of N = 3's
@@ -14,9 +14,9 @@ from runs import exp_dir
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--exp", default="e6_scal_cmp")
-ap.add_argument("--tag", default="ssr")
+ap.add_argument("--tag", default="synsus")
 ap.add_argument("--loads", type=int, nargs="+", default=[10, 50, 90, 95])
-ap.add_argument("--out", default=os.path.expanduser("~/SSR/paper/tables/e4_scal_latency.tex"))
+ap.add_argument("--out", default=os.path.expanduser("~/Synsus/paper/tables/e4_scal_latency.tex"))
 a = ap.parse_args()
 
 out = exp_dir(a.exp)

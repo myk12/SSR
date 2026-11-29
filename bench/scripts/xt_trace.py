@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """xt_trace.py - one incast trace, drawn once, replayed for every system (2026-10-25, the author: the same trace for
-SSR and Waverunner, so the cross traffic is not a variable between them).
+Synsus and Waverunner, so the cross traffic is not a variable between them).
 
     xt_trace.py OUT [--seconds 330] [--seed 7] [--qcap 1999500] [--ports N]
 

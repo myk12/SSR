@@ -6,13 +6,13 @@ index b8ef8493..c566db55 100644
  
  if(APP STREQUAL "smr")
    include_directories(mica/src)
-+  # SSR's key-value store (bench/kv.c, docs/kvstore.md), the same code on every system of the comparison;
-+  # SSR_BENCH: SSR's bench/ (default: this tree is bench/build/erpc/eRPC)
-+  if(NOT SSR_BENCH)
-+    set(SSR_BENCH ${CMAKE_SOURCE_DIR}/../../..)
++  # Synsus's key-value store (bench/kv.c, docs/kvstore.md), the same code on every system of the comparison;
++  # SYNSUS_BENCH: Synsus's bench/ (default: this tree is bench/build/erpc/eRPC)
++  if(NOT SYNSUS_BENCH)
++    set(SYNSUS_BENCH ${CMAKE_SOURCE_DIR}/../../..)
 +  endif()
-+  include_directories(${SSR_BENCH})
-+  set(APP_ADDITIONAL_SOURCES ${APP_ADDITIONAL_SOURCES} ${SSR_BENCH}/kv.c)
++  include_directories(${SYNSUS_BENCH})
++  set(APP_ADDITIONAL_SOURCES ${APP_ADDITIONAL_SOURCES} ${SYNSUS_BENCH}/kv.c)
    add_subdirectory(${CMAKE_SOURCE_DIR}/apps/smr/willemt_raft)
    include_directories(SYSTEM ${CMAKE_SOURCE_DIR}/apps/smr/willemt_raft/include)
    if (WIN32)
@@ -24,7 +24,7 @@ index 62c473f4..f97ee30d 100644
  static int smr_raft_applylog_cb(raft_server_t *, void *udata, raft_entry_t *ety,
                                  raft_index_t) {
    assert(!raft_entry_is_cfg_change(ety));
-+  if (FLAGS_kv) {                                  // SSR's key-value store: the entry is one of its pieces
++  if (FLAGS_kv) {                                  // Synsus's key-value store: the entry is one of its pieces
 +    kv_apply_entry(ety->data.buf, ety->data.len);
 +    return 0;
 +  }
@@ -49,7 +49,7 @@ index 31180fb8..2101363e 100644
    }
  }
  
-+// SSR's baseline patch: the open-loop source at the leader (FLAGS_ol_rate > 0; flags in smr.h). Requests are
++// Synsus's baseline patch: the open-loop source at the leader (FLAGS_ol_rate > 0; flags in smr.h). Requests are
 +// scheduled by a Poisson process, wait in a queue of FLAGS_ol_queue (full: rejected), and enter Raft one at a
 +// time exactly as a client's request does upstream (the leader keeps one entry in flight). Latency runs from the
 +// scheduled time to the commit at the leader, where the application would see it.
@@ -283,7 +283,7 @@ index 9bda7c01..5858b0f9 100644
    signal(SIGINT, ctrl_c_handler);
 -  erpc::rt_assert(FLAGS_num_raft_servers > 0 &&
 -                  FLAGS_num_raft_servers % 2 == 1);
-+  // SSR: any count (was: odd only). willemt/raft's majority is n / 2 + 1 for
++  // Synsus: any count (was: odd only). willemt/raft's majority is n / 2 + 1 for
 +  // any n, so four servers are a cluster of four with a majority of three - the
 +  // scalability comparison's N = 4, as Mu's (2026-10-23).
 +  erpc::rt_assert(FLAGS_num_raft_servers > 0);
@@ -295,7 +295,7 @@ index 9bda7c01..5858b0f9 100644
      auto thread =
          std::thread(is_raft_server() ? server_func : client_func, &nexus, &c);
 -    erpc::bind_to_core(thread, FLAGS_numa_node, 2);
-+    if (FLAGS_core >= 0) {  // SSR's baseline patch: the host's clean core, like every system's bench
++    if (FLAGS_core >= 0) {  // Synsus's baseline patch: the host's clean core, like every system's bench
 +      cpu_set_t cs;
 +      CPU_ZERO(&cs);
 +      CPU_SET(static_cast<size_t>(FLAGS_core), &cs);
@@ -328,7 +328,7 @@ index ba319440..f14c1cf0 100644
  
  /// Size of values in the replicated key-value store, in bytes
 -static constexpr size_t kAppValueSize = 32;
-+// SSR's baseline patch: a request is 960 B like every system of the comparison (8-B key + 952-B value)
++// Synsus's baseline patch: a request is 960 B like every system of the comparison (8-B key + 952-B value)
 +static constexpr size_t kAppValueSize = 952;
  static_assert(kAppValueSize % sizeof(size_t) == 0, "");
  
@@ -345,7 +345,7 @@ index ba319440..f14c1cf0 100644
  // We run FLAGS_num_processes processes in the cluster, of which the first
  // FLAGS_num_raft_servers are Raft servers, and the remaining are Raft clients.
  DEFINE_uint64(num_raft_servers, 0, "Number of Raft servers");
-+// SSR's baseline patch: the open-loop source in the leader (as Mu's main-ol): Poisson arrivals at ol_rate/s for
++// Synsus's baseline patch: the open-loop source in the leader (as Mu's main-ol): Poisson arrivals at ol_rate/s for
 +// ol_seconds after ol_leadin_ms, a queue of ol_queue requests that rejects when full, latency from the scheduled
 +// time to the commit at the leader, a 10-ns histogram in OL_OUT.hist and a SUMMARY line; core = the absolute CPU
 +// of the worker thread (0: eRPC's choice).
@@ -356,7 +356,7 @@ index ba319440..f14c1cf0 100644
 +DEFINE_uint64(ol_seed, 1, "seed of the arrival process");
 +DEFINE_string(ol_out, "/tmp/erpc_smr", "prefix of the histogram file");
 +DEFINE_int64(core, -1, "absolute CPU for the worker thread");
-+// SSR's key-value store (2026-11-03, docs/kvstore.md): with --kv a request is one piece of the store (960 B, the
++// Synsus's key-value store (2026-11-03, docs/kvstore.md): with --kv a request is one piece of the store (960 B, the
 +// same as without), made by kv_client_poll at the open-loop rate (--ol_rate = commands/s, Poisson), applied by
 +// every replica's apply threads in log order; the leader's commands complete when its apply thread applies them.
 +DEFINE_bool(kv, false, "the replicated key-value store instead of the synthetic requests");
@@ -380,7 +380,7 @@ index 46a75fee..b12d8b23 100644
  //  * On VM clusters (AWS/KVM), gid_index = 0 does not work, gid_index = 1 works
  //  * Mellanox's `show_gids` script lists all GIDs on all NICs
 -static constexpr size_t kDefaultGIDIndex = 1;
-+// SSR's baseline patch: ERPC_GID_INDEX selects the GID (our cards: 3 = the port's IPv4 RoCE v2 GID, the one
++// Synsus's baseline patch: ERPC_GID_INDEX selects the GID (our cards: 3 = the port's IPv4 RoCE v2 GID, the one
 +// Mu uses; the default 1 is the link-local RoCE v2 GID).
 +static size_t gid_index() {
 +  static const size_t i = getenv("ERPC_GID_INDEX") ? strtoul(getenv("ERPC_GID_INDEX"), nullptr, 0) : 1;

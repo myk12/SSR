@@ -5,13 +5,13 @@
 /*
  * scar_dataplane - the scarHW baseline (arXiv 2608.24622, "scarHW vanilla",
  * Fig. 2a) inside Corundum's mqnic_app_block, built as the paper describes it
- * on the same shell as SSR: same Corundum, same interface tap (the app
+ * on the same shell as Synsus: same Corundum, same interface tap (the app
  * block's `if` streams), same DMA engines.
  *
  *   scar_csr                 the hardware settings (scarHW-server's, 3.1)
  *   scar_proposal_dma_reader + scar_req_buffer
  *                            the proposal buffer (MM2S): requests from the host's proposal
- *                            ring, SSR's intake; the engine's pending requests
+ *                            ring, Synsus's intake; the engine's pending requests
  *   scar_engine              the consensus engine (POPUC, Alg. 2, back to back as POPTOB,
  *                            Alg. 4), the round timer, the bootstrapper (sync-start, Alg. 3)
  *   scar_tx                  the packet broadcaster: one unicast UDP frame per destination
@@ -198,9 +198,9 @@ module scar_dataplane #
 `include "scar_packet.vh"
 
 // ---------------------------------------------------------------- sizes
-localparam integer REQ_SLOTS     = 32;              // pending requests on chip (SSR's 32)
+localparam integer REQ_SLOTS     = 32;              // pending requests on chip (Synsus's 32)
 localparam integer REQ_PTR_W     = 5;
-localparam integer PROP_INFLIGHT = 16;              // SSR's reader, as in SSR
+localparam integer PROP_INFLIGHT = 16;              // Synsus's reader, as in Synsus
 localparam integer NCNT          = 16;
 // the replication units built (scarHW pipelined, Fig. 2b); ENGINES chooses how
 // many are used. 8 would fill a 100G port with 1 KiB values at N = 3 (each unit's
@@ -213,7 +213,7 @@ localparam integer UNITS         = 4;
 localparam [DMA_TAG_WIDTH-1:0] TAG_PROP = 0;        // data DMA reads: TAG_PROP | request slot
 localparam [DMA_TAG_WIDTH-1:0] TAG_REC  = 0;        // data DMA writes: decision records
 localparam [DMA_TAG_WIDTH-1:0] TAG_CPL  = 1;        // control DMA writes: completion descriptors
-localparam [15:0] P_TX_TAG = 16'h4000;              // ssr_tx_mux tells our completions by it
+localparam [15:0] P_TX_TAG = 16'h4000;              // synsus_tx_mux tells our completions by it
 
 initial begin
     if (AXIS_IF_DATA_WIDTH != 512 || RAM_SEG_COUNT != 2 || RAM_SEG_DATA_WIDTH != 512) begin
@@ -222,7 +222,7 @@ initial begin
     end
 end
 
-// ---------------------------------------------------------------- the clock (one register stage, as in ssr_dataplane)
+// ---------------------------------------------------------------- the clock (one register stage, as in synsus_dataplane)
 reg [95:0] ptp_tod_q = 96'd0;
 reg [47:0] ptp_rel_q = 48'd0;
 always @(posedge clk) begin
@@ -925,14 +925,14 @@ assign m_axis_ctrl_dma_write_desc_imm    = {DMA_IMM_WIDTH{1'b0}};
 assign m_axis_ctrl_dma_write_desc_imm_en = 1'b0;
 
 // ================================================================ the interfaces
-// Interface SCAR_IF_INDEX: ssr_tx_mux merges our frames into the host's
+// Interface SCAR_IF_INDEX: synsus_tx_mux merges our frames into the host's
 // transmit stream (and keeps their completions from the driver), and
 // scar_rx_demux (the parser's front) takes scarHW's UDP frames out of
 // the receive stream. Every other interface passes through untouched.
 genvar n;
 generate for (n = 0; n < IF_COUNT; n = n + 1) begin : g_if
     if (n == SCAR_IF_INDEX) begin : g_scar
-        ssr_tx_mux #(
+        synsus_tx_mux #(
             .AXIS_DATA_WIDTH(AXIS_IF_DATA_WIDTH),
             .AXIS_KEEP_WIDTH(AXIS_IF_KEEP_WIDTH),
             .AXIS_ID_WIDTH(AXIS_IF_TX_ID_WIDTH),
@@ -940,18 +940,18 @@ generate for (n = 0; n < IF_COUNT; n = n + 1) begin : g_if
             .TX_TAG_WIDTH(TX_TAG_WIDTH),
             .AXIS_USER_WIDTH(AXIS_IF_TX_USER_WIDTH),
             .PTP_TS_WIDTH(PTP_TS_WIDTH),
-            .P_SSR_TAG(P_TX_TAG)
+            .P_SYNSUS_TAG(P_TX_TAG)
         ) tx_mux_inst (
             .clk(clk),
             .rst(rst),
-            .s_axis_ssr_tdata(stx_tdata),
-            .s_axis_ssr_tkeep(stx_tkeep),
-            .s_axis_ssr_tvalid(stx_tvalid),
-            .s_axis_ssr_tready(stx_tready),
-            .s_axis_ssr_tlast(stx_tlast),
-            .s_axis_ssr_tuser(stx_tuser),
-            .s_axis_ssr_tid({AXIS_IF_TX_ID_WIDTH{1'b0}}),
-            .s_axis_ssr_tdest({AXIS_IF_TX_DEST_WIDTH{1'b0}}),
+            .s_axis_synsus_tdata(stx_tdata),
+            .s_axis_synsus_tkeep(stx_tkeep),
+            .s_axis_synsus_tvalid(stx_tvalid),
+            .s_axis_synsus_tready(stx_tready),
+            .s_axis_synsus_tlast(stx_tlast),
+            .s_axis_synsus_tuser(stx_tuser),
+            .s_axis_synsus_tid({AXIS_IF_TX_ID_WIDTH{1'b0}}),
+            .s_axis_synsus_tdest({AXIS_IF_TX_DEST_WIDTH{1'b0}}),
             .s_axis_dma_tdata(s_axis_if_tx_tdata[n*AXIS_IF_DATA_WIDTH +: AXIS_IF_DATA_WIDTH]),
             .s_axis_dma_tkeep(s_axis_if_tx_tkeep[n*AXIS_IF_KEEP_WIDTH +: AXIS_IF_KEEP_WIDTH]),
             .s_axis_dma_tvalid(s_axis_if_tx_tvalid[n]),
@@ -976,12 +976,12 @@ generate for (n = 0; n < IF_COUNT; n = n + 1) begin : g_if
             .m_axis_tx_cpl_tag(m_axis_if_tx_cpl_tag[n*TX_TAG_WIDTH +: TX_TAG_WIDTH]),
             .m_axis_tx_cpl_valid(m_axis_if_tx_cpl_valid[n]),
             .m_axis_tx_cpl_ready(m_axis_if_tx_cpl_ready[n]),
-            .o_ssr_cpl_ts(),
-            .o_ssr_cpl_pulse(),
-            .o_ssr_cpl_count(),
-            .o_ssr_cpl_overrun(),
-            .i_ssr_cpl_ack(1'b0),
-            .o_ssr_frame_count(),
+            .o_synsus_cpl_ts(),
+            .o_synsus_cpl_pulse(),
+            .o_synsus_cpl_count(),
+            .o_synsus_cpl_overrun(),
+            .i_synsus_cpl_ack(1'b0),
+            .o_synsus_frame_count(),
             .o_dma_frame_count()
         );
 

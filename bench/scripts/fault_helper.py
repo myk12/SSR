@@ -6,7 +6,7 @@
                                              round it happened in (one process: the stamp is
                                              microseconds from the kill, not a tool's start-up)
   fault_helper.py reboot DEV ROUND_NS NR     open the device, print "armed", wait for a
-                                             line on stdin, then SSR_IOC_REBOOT (ioctl
+                                             line on stdin, then SYNSUS_IOC_REBOOT (ioctl
                                              number NR) and print the round it fired in
 
 Round ids are the PHC's time / the round length on every node (what the core
@@ -22,8 +22,8 @@ import time
 
 
 def phc_fd(dev):
-    """The PHC on the same card as dev (ssr_clock.c's rule)."""
-    pci = os.path.realpath(f"/sys/class/ssr/{os.path.basename(dev)}/device/..")
+    """The PHC on the same card as dev (synsus_clock.c's rule)."""
+    pci = os.path.realpath(f"/sys/class/synsus/{os.path.basename(dev)}/device/..")
     for p in glob.glob("/sys/class/ptp/ptp*"):
         if os.path.realpath(p + "/device") == pci:
             return os.open("/dev/" + os.path.basename(p), os.O_RDONLY)

@@ -1,19 +1,19 @@
 #!/bin/bash
-# kv_sweep.sh EXPERIMENT/TAG [SECONDS] [LOAD% ...] - the replicated key-value store (docs/kvstore.md, bench/ssr_kv.c)
-# on every node of the SSR cluster at once, a load ladder, YCSB clients on every replica.
+# kv_sweep.sh EXPERIMENT/TAG [SECONDS] [LOAD% ...] - the replicated key-value store (docs/kvstore.md, bench/synsus_kv.c)
+# on every node of the Synsus cluster at once, a load ladder, YCSB clients on every replica.
 #
 # LOAD % is of KV_CAP commands/s per node (default: the configuration's capacity, frags_per_round x 15 commands x
-# rounds/s); each node offers that rate open loop, Poisson. The cluster must be up (ssrtb up) on SSR_CFG.
+# rounds/s); each node offers that rate open loop, Poisson. The cluster must be up (synsustb up) on SYNSUS_CFG.
 #   KV_PARTS (8)        partitions = apply threads
 #   KV_KEYS (10000000)  keys, preloaded on every replica
 #   KV_ZIPF (0.99)      0 = uniform
 #   KV_READ (50)        GETs among the commands: YCSB-A 50, B 95, C 100
 #   KV_CPUS "host=C .." producer C, consumer C+2, apply threads C+4, C+6, ... (default 17 everywhere: 17..35 on
-#                       the NIC's node of the Xeons, below the cores SSR's benches use)
+#                       the NIC's node of the Xeons, below the cores Synsus's benches use)
 #   DIGEST=1            every node's state digests (<host>_<load>.digest); kv_digest_cmp.py RUN compares them
 #   KV_START_S (8)      every node's clients start, and its store applies the log, from one round: node 0's round
 #                       now + this many seconds (loading 10 M keys and the ssh starts must fit; start_late=1 if not)
-# Output: $SSR_RESULTS/EXPERIMENT/<stamp>_TAG/ with <host>_<load>.log / .hist, sweep.tsv (one row a node and
+# Output: $SYNSUS_RESULTS/EXPERIMENT/<stamp>_TAG/ with <host>_<load>.log / .hist, sweep.tsv (one row a node and
 # point, the SUMMARY's fields), meta.txt.
 set -u
 ARGS="$*"
@@ -21,12 +21,12 @@ NAME=${1:?usage: kv_sweep.sh EXPERIMENT/TAG [SECONDS] [LOAD% ...]}; shift
 SECONDS_PER_POINT=${1:-20}; [ $# -gt 0 ] && shift
 LOADS=${*:-"10 30 50 70 90 95 110"}
 HERE=$(cd "$(dirname "$0")" && pwd)
-BENCH=$(cd "$HERE/../bin" && pwd)/ssr-kv
-CFG=${SSR_CFG:-$(cd "$HERE/../cfg" && pwd)/ssr.cfg}
-DEV=${SSR_DEV:-/dev/ssr0}
+BENCH=$(cd "$HERE/../bin" && pwd)/synsus-kv
+CFG=${SYNSUS_CFG:-$(cd "$HERE/../cfg" && pwd)/synsus.cfg}
+DEV=${SYNSUS_DEV:-/dev/synsus0}
 ME=$(hostname)
 KV_PARTS=${KV_PARTS:-8} KV_KEYS=${KV_KEYS:-10000000} KV_ZIPF=${KV_ZIPF:-0.99} KV_READ=${KV_READ:-50}
-KV_CPUS=${KV_CPUS-"inet-p4lab-11=17 inet-p4lab-12=17 inet-p4lab-13=17 inet-p4lab-14=17"}
+KV_CPUS=${KV_CPUS-"replica-s2=17 replica-s1=17 replica-s3=17 replica-s4=17"}
 
 round_ns=$(sed -n 's/^round_ns *= *\([0-9]*\).*/\1/p' "$CFG")
 frags=$(sed -n 's/^frags_per_round *= *\([0-9]*\).*/\1/p' "$CFG")
@@ -34,7 +34,7 @@ hosts=$(sed -n 's/^host *= *\([^ #]*\).*/\1/p' "$CFG")
 cap=${KV_CAP:-$(( frags * 15 * 1000000000 / round_ns ))}
 . "$HERE/run_dir.sh"
 {
-	echo "app      kv: $KV_PARTS partitions, $KV_KEYS keys, zipf $KV_ZIPF, $KV_READ % reads; ssr-kv $(md5sum "$BENCH" | cut -c1-12)"
+	echo "app      kv: $KV_PARTS partitions, $KV_KEYS keys, zipf $KV_ZIPF, $KV_READ % reads; synsus-kv $(md5sum "$BENCH" | cut -c1-12)"
 	echo "cap      $cap commands/s per node = load 100${KV_CAP:+ (KV_CAP)}"
 	echo "cpus     $KV_CPUS (producer C, consumer C+2, apply C+4 ..)"
 } >> "$OUT/meta.txt"

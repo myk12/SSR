@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""e1_plot.py - E1: SSR against the baselines, latency against throughput over the load ladder (EVALUATION.md E1).
+"""e1_plot.py - E1: Synsus against the baselines, latency against throughput over the load ladder (EVALUATION.md E1).
 
     e1_plot.py [--system NAME=[EXP/]TAG[@STAMP] ...] [--tail p999|p99] [--log] [--cmd-bytes N] [--label TEXT]
 
-THE CLAIM: SSR is at least as fast as the baselines in latency and throughput
+THE CLAIM: Synsus is at least as fast as the baselines in latency and throughput
 and, above all, DETERMINISTIC under varying load: its mean, its tail and its
 maximum stay where they are from 10 % to past saturation, while a baseline's
 tail and maximum climb with the load. Hence one figure of three panels side by
@@ -22,18 +22,18 @@ its proposer (t6 - t0). Every load point is one marker; the ladder is
 so the last two show what happens at and past saturation. A point where a
 node's open-loop producer could not keep its schedule is left out
 (runs.sweep_points: then the latency is the producer's backlog, not the
-system's). Past 100 % SSR rejects what does not fit (the proposal ring is
+system's). Past 100 % Synsus rejects what does not fit (the proposal ring is
 bounded) instead of queueing it: its latency stays bounded and the rejection
 rate (in the table) is the overload signal.
 
 Every system is a run tagged with its name in results/e1_comparison (sweep.sh
-e1_comparison/ssr ...). --system adds one: NAME a figstyle.SYSTEMS name (its
+e1_comparison/synsus ...). --system adds one: NAME a figstyle.SYSTEMS name (its
 colour and marker), TAG its runs' tag (EXP/TAG: in another experiment, e.g.
-SSR's 4 us sweep from E2), STAMP a run other than the newest. A
+Synsus's 4 us sweep from E2), STAMP a run other than the newest. A
 baseline's run needs a sweep.tsv with the same columns (load_pct, host,
 committed_rps, peers, seconds, lost, own_synced, own_unmatched, committed,
 sched_lag_max_us, rejected, proposed, lat_mean, lat_p50, lat_p99, lat_p999,
-lat_max, lat_min). Default: SSR=ssr.
+lat_max, lat_min). Default: Synsus=synsus.
 
 Writes e1.pdf / e1.png and e1_table.tsv into results/e1_comparison/ (figstyle
 SIZES["e1"]).
@@ -50,10 +50,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--system", action="append", default=[], metavar="NAME=TAG[@STAMP]")
 ap.add_argument("--tail", choices=("p999", "p99"), default="p999")
 ap.add_argument("--host", action="append", default=[], metavar="NAME:HOST",
-                help="that system's latency from HOST alone (runs.sweep_points host=): SSR on -11, where Waverunner's leader is")
+                help="that system's latency from HOST alone (runs.sweep_points host=): Synsus on S2, where Waverunner's leader is")
 ap.add_argument("--log", action="store_true", help="log latency axes (for baselines whose max runs away)")
 ap.add_argument("--xlog", action="store_true",
-                help="log throughput axes (NOPaxos at ~0.16 Mops/s against SSR's 185: three decades)")
+                help="log throughput axes (NOPaxos at ~0.16 Mops/s against Synsus's 185: three decades)")
 ap.add_argument("--cmd-bytes", type=int, default=64)
 ap.add_argument("--min-load", type=int, default=0, help="draw load points from this %% up (the table keeps all)")
 ap.add_argument("--loads", help="draw only these load points, e.g. 10,30,50,70,90,95 (2026-11-01, the author: every "
@@ -65,10 +65,10 @@ ap.add_argument("--ymax-max", type=float, help="the max panel's latency limit (u
 ap.add_argument("--label", default="")
 ap.add_argument("--skip", action="append", default=[], metavar="NAME:LOAD",
                 help="leave this system's load point out of the figure (the table keeps it): scarHW-P's 40 and 50 %% "
-                     "points of 2026-10-14, where -12's engine halted in all three attempts")
+                     "points of 2026-10-14, where S1's engine halted in all three attempts")
 ap.add_argument("--sat-lag", action="append", default=[], metavar="NAME:US",
-                help="this system's saturation rule at US of producer lag instead of runs.SATURATED_LAG_US: SW-SSR's "
-                     "gpu-02 producer stalls once a run for 0.9-1.2 ms (host noise, its schedule is kept otherwise)")
+                help="this system's saturation rule at US of producer lag instead of runs.SATURATED_LAG_US: SW-Synsus's "
+                     "S6 producer stalls once a run for 0.9-1.2 ms (host noise, its schedule is kept otherwise)")
 ap.add_argument("--to-top", action="append", default=[], metavar="NAME",
                 help="a system that saturates before its nominal capacity (it halts, or cannot keep up): its curve "
                      "goes on from its last drawn point straight up to the top of the axes (2026-10-15, the author)")
@@ -97,7 +97,7 @@ ap.add_argument("--inset", type=float, metavar="XMAX",
                 help="linear throughput axis only: a zoom of 0..XMAX Mops/s in the empty upper right of the mean panel, "
                      "where the low-throughput systems (Mu, NOPaxos, scarHW) are a few pixels wide otherwise")
 ap.add_argument("--inset-skip", action="append", default=[], metavar="NAME",
-                help="leave this system out of the inset (SW-SSR: one lone point at 13 Mops/s, its curve is the main panel's)")
+                help="leave this system out of the inset (SW-Synsus: one lone point at 13 Mops/s, its curve is the main panel's)")
 ap.add_argument("--inset-ymax", type=float, help="the inset's latency limit (us), below the main panel's (e1_cmp_lin: 1e2)")
 ap.add_argument("--inset-at", default="0.40,0.50,0.34,0.46", metavar="X,Y,W,H", help="the inset's box in axes fractions")
 ap.add_argument("--size", help="figstyle.SIZES entry instead of e1 / e1_mean (the comparison: e1_cmp, full width)")
@@ -112,7 +112,7 @@ if a.marker_size:
     fs.MARKER_SIZE = a.marker_size
 
 systems = []
-for spec in a.system or ["SSR=ssr"]:
+for spec in a.system or ["Synsus=synsus"]:
     name, _, tag = spec.rpartition("=")         # rpartition: a name may hold "=" (D=2)
     tag, _, stamp = tag.partition("@")
     exp, _, tg = tag.rpartition("/")          # EXP/TAG: a run of another experiment (E2's 4 us sweep)
@@ -170,7 +170,7 @@ for ax, (key, ylabel) in zip(axes, PANELS):
     if a.log:
         ax.set_yscale("log")
         # a label every decade: by default matplotlib thins them over six decades,
-        # and SSR's max (35-78 us) had no label near it
+        # and Synsus's max (35-78 us) had no label near it
         ax.yaxis.set_major_locator(LogLocator(base=10, numticks=12))
         if key == "max_worst" and a.ymax_max:
             ax.set_ylim(top=a.ymax_max)
@@ -220,7 +220,7 @@ for spec in a.ratio:
 # A number and the point it belongs to are joined by a thin line in the system's colour (2026-10-14, the author:
 # a number set beside a curve did not read as that point's). A peak label gives the throughput of the curve's LAST
 # DRAWN point - what the reader sees - so Waverunner's reads 53 (90 %), not the 58 its saturated 99 / 110 % points
-# delivered (those are not drawn); for SSR and NOPaxos the two are the same point.
+# delivered (those are not drawn); for Synsus and NOPaxos the two are the same point.
 # hairline, half transparent, not touching text or marker: it only has to say which point, not draw the eye
 lead = lambda c: dict(arrowstyle="-", color=c, linewidth=0.35, alpha=0.5, shrinkA=2, shrinkB=3.5)
 top = ax.get_ylim()[1]

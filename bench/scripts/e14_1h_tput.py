@@ -2,10 +2,10 @@
 """e14_1h_tput.py - E14's 1-h runs at 50 Mops/s: each system's committed rate over the whole hour (2026-10-26, the author),
 one panel a system, on the trace's time axis.
 
-    e14_1h_tput.py [--exp e14_incast_1h] [--load 50] [--ssr-tag T] [--wvr-tag T] [--offsets FILE ...] [--bin-ms 1000]
+    e14_1h_tput.py [--exp e14_incast_1h] [--load 50] [--synsus-tag T] [--wvr-tag T] [--offsets FILE ...] [--bin-ms 1000]
 
-SSR: the log's rate = per ms the most any of the three replicas committed (the log advances while a majority runs; a
-victim's own view drops to 0 while it is out). Waverunner: the commits its client (-12) sees. Thin: --fine-ms bins
+Synsus: the log's rate = per ms the most any of the three replicas committed (the log advances while a majority runs; a
+victim's own view drops to 0 while it is out). Waverunner: the commits its client (S1) sees. Thin: --fine-ms bins
 (default 100 ms), so the dips of single bursts show; thick: --bin-ms bins. The per-ms series are cached next to the
 runs (e14h_series<SUFFIX>.npz) for replotting.
 """
@@ -18,14 +18,14 @@ import e14_common as c
 ap = argparse.ArgumentParser()
 ap.add_argument("--exp", default="e14_incast_1h")
 ap.add_argument("--load", type=int, default=50)
-ap.add_argument("--ssr-tag", default="e14_shared_c4m500_incast_shared_ptrace_50mops_rand")
+ap.add_argument("--synsus-tag", default="e14_shared_c4m500_incast_shared_ptrace_50mops_rand")
 ap.add_argument("--wvr-tag", default="wvr_xtr_shared")
 ap.add_argument("--offsets", nargs="*", default=[])
 ap.add_argument("--bin-ms", type=int, default=1000)
 ap.add_argument("--fine-ms", type=int, default=100)
 ap.add_argument("--suffix", default="")
 ap.add_argument("--wvr-cache", help="take Waverunner's series from e14h_series<WVR_CACHE>.npz, another run's cache (e.g. "
-                "SSR at its own 90 %% beside Waverunner at 50 Mops/s); each panel then has its own throughput axis")
+                "Synsus at its own 90 %% beside Waverunner at 50 Mops/s); each panel then has its own throughput axis")
 ap.add_argument("--overlay", action="store_true", help="both systems in one panel on one throughput axis (the rates and the "
                 "dips side by side)")
 ap.add_argument("--norm", action="store_true", help="each system's rate divided by its own median (1 = its offered load): "
@@ -35,7 +35,7 @@ ap.add_argument("--log", type=float, metavar="BOTTOM", help="log throughput axis
 ap.add_argument("--name", help="output name (default e14h_tput<SUFFIX>)")
 ap.add_argument("--mu", metavar="SUFFIX", help="Mu's leader commits from e14_mu.py's e14h_series<SUFFIX>.npz (2026-10-27; 40 runs of "
                 "90 s: the bins across a run boundary are left out)")
-ap.add_argument("--only", nargs="*", help="draw only these systems (SSR, Waverunner, Mu)")
+ap.add_argument("--only", nargs="*", help="draw only these systems (Synsus, Waverunner, Mu)")
 ap.add_argument("--minutes", type=float, default=60, help="the span drawn from the trace's start (2026-11-03, the author: "
                 "the paper's figure shows the first 10 minutes, the whole hour goes to the appendix)")
 ap.add_argument("--stacked", action="store_true", help="a panel a system, each divided by its own median, the system named "
@@ -46,11 +46,11 @@ ap.add_argument("--size", help="figstyle size key, overlaid only: a small figure
 a = ap.parse_args()
 out = exp_dir(a.exp)
 L, CMDS = a.load, 15
-H3 = ("inet-p4lab-12", "inet-p4lab-13", "inet-p4lab-11")
+H3 = ("replica-s1", "replica-s3", "replica-s2")
 cache = os.path.join(out, "e14h_series%s.npz" % a.suffix)
 if os.path.exists(cache):
     z = np.load(cache)
-    ssr, wvr = z["ssr"], z["wvr"]
+    synsus, wvr = z["synsus"], z["wvr"]
 else:
     off = None
     if a.offsets:
@@ -58,17 +58,17 @@ else:
         with open(off, "w") as w:
             for x in a.offsets:
                 w.write(open(x).read())
-    sd, wd = c.newest(out, "%s_l%d" % (a.ssr_tag, L)), c.newest(out, "%s_l%d" % (a.wvr_tag, L))
-    bins = [c.ssr_node(sd, h, L, off)["bins"] for h in H3]
+    sd, wd = c.newest(out, "%s_l%d" % (a.synsus_tag, L)), c.newest(out, "%s_l%d" % (a.wvr_tag, L))
+    bins = [c.synsus_node(sd, h, L, off)["bins"] for h in H3]
     m = min(len(b) for b in bins)
-    ssr = np.nanmax(np.vstack([b[:m] for b in bins]), axis=0)
-    wvr = np.zeros(0)                                # no Waverunner run (SSR alone, e.g. at its own 90 %)
+    synsus = np.nanmax(np.vstack([b[:m] for b in bins]), axis=0)
+    wvr = np.zeros(0)                                # no Waverunner run (Synsus alone, e.g. at its own 90 %)
     if wd:
         cols = c.wvr_node(wd, H3[0], L, off)["cols"]
         idx = cols.index.to_numpy()
         wvr = np.full(idx.max() + 1, np.nan)
         wvr[idx[idx >= 0]] = cols["own_committed"].to_numpy(float)[idx >= 0]
-    np.savez_compressed(cache, ssr=ssr, wvr=wvr)
+    np.savez_compressed(cache, synsus=synsus, wvr=wvr)
     if off:
         os.remove(off)
 
@@ -86,7 +86,7 @@ def binned(v, ms):
     return t[ok], x[ok].sum(1) / ms * 1000 * CMDS / 1e6          # requests per ms -> Mops/s
 
 
-panels = [("SSR", ssr, fs.SYSTEMS["SSR"]["color"])] + ([("Waverunner", wvr, fs.SYSTEMS["Waverunner"]["color"])] if len(wvr) else [])
+panels = [("Synsus", synsus, fs.SYSTEMS["Synsus"]["color"])] + ([("Waverunner", wvr, fs.SYSTEMS["Waverunner"]["color"])] if len(wvr) else [])
 if a.mu:
     panels.append(("Mu", np.load(os.path.join(out, "e14h_series%s.npz" % a.mu))["mu"], fs.SYSTEMS["Mu"]["color"]))
 if a.only:

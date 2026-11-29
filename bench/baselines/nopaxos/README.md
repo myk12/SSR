@@ -1,9 +1,9 @@
 # NOPaxos
 
-The NOPaxos baseline of SSR's comparison (E1): the
+The NOPaxos baseline of Synsus's comparison (E1): the
 original UW NOPaxos (`bench/build/nopaxos/NOPaxos` after `fetch.sh`, kernel UDP + libevent), its ordered
-multicast sequenced by the Tofino (ncs-fabric `software/switch/tofino/p4src/nopaxos_tofino.p4`),
-on the same switch and Corundum cards as SSR, measured open loop like SSR.
+multicast sequenced by the Tofino (testbed-fabric `software/switch/tofino/p4src/nopaxos_tofino.p4`),
+on the same switch and Corundum cards as Synsus, measured open loop like Synsus.
 
 Host dependencies (Debian/Ubuntu, apt): `./setenv_nopaxos.sh`.
 `cluster.conf` is the cluster; `sequencer.conf` is for the end-host
@@ -11,10 +11,10 @@ sequencer, unused with the Tofino sequencer.
 
 ## Setup (2026-10-15: the comparison's hosts and admission policy)
 
-Since 2026-10-15 NOPaxos runs on SSR's own three hosts and cards: replicas on the p1 ports of fpga2 / fpga3 /
-fpga1 (inet-p4lab-12 / -13 / -11, SSR's nodes 0 / 1 / 2), clients on their p2 ports; the switch section is
-ncs-fabric `ssr-topo.yaml`'s `nopaxos` (`ops.tofino_setup --topo ssr-topo.yaml --p4-prog nopaxos_tofino --mode
-ports,nopaxos_flat`; `apply_nopaxos_flat.py` reads ssr-topo's `endpoint:` too). Requests are 960 B (15 64-B
+Since 2026-10-15 NOPaxos runs on Synsus's own three hosts and cards: replicas on the p1 ports of fpga2 / fpga3 /
+fpga1 (replica-s1 / S3 / S2, Synsus's nodes 0 / 1 / 2), clients on their p2 ports; the switch section is
+testbed-fabric `synsus-topo.yaml`'s `nopaxos` (`ops.tofino_setup --topo synsus-topo.yaml --p4-prog nopaxos_tofino --mode
+ports,nopaxos_flat`; `apply_nopaxos_flat.py` reads synsus-topo's `endpoint:` too). Requests are 960 B (15 64-B
 commands, every system's request size), and a client host holds at most 256 requests, waiting or outstanding
 (`openloop -Q`, `QUEUE`): a request that finds them full is rejected, as in every other asynchronous system of
 the comparison. `replicas.sh start` now also puts the group address on each replica's p1 and the clients'
@@ -22,18 +22,18 @@ permanent neighbour for it (they were set by hand and lost whenever the namespac
 histogram is in 10-ns bins with a `# over N max M n K` line, the other benches' format. Replica core: the
 host's first bench core (31 / 39 / 31), clients the next two.
 
-The section below is the 2026-10-07 setup (-14 / gpu-01 / gpu-02, ncs-fabric's topo.yaml names).
+The section below is the 2026-10-07 setup (S4 / S5 / S6, testbed-fabric's topo.yaml names).
 
 ## Setup (2026-10-07)
 
-- **Replicas**: fpga5 / fpga7 / fpga8 (inet-p4lab-14 / gpu-01 / gpu-02), the p1 port
+- **Replicas**: fpga5 / fpga7 / fpga8 (replica-s4 / S5 / S6), the p1 port
   of each, one pinned core each. **Clients**: one `bench/openloop` per replica host on
   the same card's p2 port (in the p1 namespace the group address must be local for
   the replica to bind it, and a client there would deliver its requests to itself).
 - **Switch**: program `nopaxos_tofino`, then
   `python3 -m ops.tofino_setup --p4-prog nopaxos_tofino --mode ports,nopaxos_flat`
-  (ncs-fabric `software/switch/tofino/bfrt/experiments/apply_nopaxos_flat.py`, topo.yaml's `nopaxos` section): every
-  server port in one leaf (one switch hop, as SSR's frames), a multicast group of the
+  (testbed-fabric `software/switch/tofino/bfrt/experiments/apply_nopaxos_flat.py`, topo.yaml's `nopaxos` section): every
+  server port in one leaf (one switch hop, as Synsus's frames), a multicast group of the
   replicas' ports, one sequencer entry per client port, and the sequence register
   cleared. `replicas.sh start` runs that mode itself before every start: the
   program writes a fixed session id, so replicas restarted against a register that
@@ -43,19 +43,20 @@ The section below is the 2026-10-07 setup (-14 / gpu-01 / gpu-02, ncs-fabric's t
   indirection all to queue 0, set by `replicas.sh start`): with 32-48 queues the three
   clients' requests were spread over cores, reached the replicas out of sequence and
   all three crashed at once. The GPU servers lack two libraries of the binaries
-  (`bench/build/nopaxos/compat-lib`, copies from -14, used through LD_LIBRARY_PATH); root cannot read
+  (`bench/build/nopaxos/compat-lib`, copies from S4, used through LD_LIBRARY_PATH); root cannot read
   the NFS tree, so the binaries run from /var/tmp/$USER/nopaxos.
 
 ## What was changed in NOPaxos (the protocol is not)
 
 | change | file | why |
 |---|---|---|
+| the sequence number the Tofino sequencer writes is big-endian: converted to host order (`TOFINO_SEQ_ENDIAN_FIX`, on by default) | Makefile, lib/udptransport.cc, sequencer/sequencer.cc | the Tofino sequencer writes it in network byte order; converting it on the host is simpler than in the P4 program |
 | busy polling: sockets drained by `recvmmsg`, `SO_BUSY_POLL` + `SO_PREFER_BUSY_POLL`, `Run()` spins on `Poll()` (env `NOPAXOS_BUSY_POLL=1`, replicas only) | lib/udptransport.{h,cc} | no interrupt and no wake-up between a packet and its processing: one-request latency 71-77 -> 32-37 us |
 | epoll mode drains a socket per wake-up (was one datagram per epoll round) | lib/udptransport.cc | fewer wake-ups |
 | `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` for the 10 MB buffers | lib/udptransport.cc | `SO_RCVBUF` is capped by rmem_max (~208 KiB); bursts overflowed it, drops became gaps, a view change stalled the cluster |
 | sync interval from env `NOPAXOS_SYNC_MS` (default the original 1000; we run 10) | nopaxos/replica.h | followers execute a whole interval's ops at its sync point: a 1 s interval stalled every replica 3-7 ms once a second (p99.9 3.6 ms at 60k req/s -> ~0.1 ms) |
 | the client's reply parse buffers `thread_local` | nopaxos/client.cc | a function-static shared by threads (openloop runs one transport per thread) |
-| `bench/openloop`: open-loop Poisson clients, a pool of client objects per thread, latency from the scheduled arrival, ssr-bench's SUMMARY line | bench/openloop.cc, bench/Rules.mk | bench/client is closed loop (coordinated omission) and single-threaded |
+| `bench/openloop`: open-loop Poisson clients, a pool of client objects per thread, latency from the scheduled arrival, synsus-bench's SUMMARY line | bench/openloop.cc, bench/Rules.mk | bench/client is closed loop (coordinated omission) and single-threaded |
 
 ## Running
 
@@ -63,10 +64,10 @@ The section below is the 2026-10-07 setup (-14 / gpu-01 / gpu-02, ncs-fabric's t
     openloop_point.sh RATE_PER_HOST SECONDS OUTDIR
     sweep.sh CAPACITY_TOTAL [SECONDS] [LOAD% ...]
 
-`BYTES=1344 TAG=nopaxos_batch sweep.sh 125000 20` runs SSR's E1 ladder (10..90, 99, 110 % of 125k requests/s over
+`BYTES=1344 TAG=nopaxos_batch sweep.sh 125000 20` runs Synsus's E1 ladder (10..90, 99, 110 % of 125k requests/s over
 the three clients, 21 x 64-B commands a request: 1344 B, the most a 1500-B MTU takes
-unfragmented, the datagram is 1454 B) and writes `~/ssr-results/e1_comparison/<stamp>_nopaxos_batch/`
-(SSR's sweep.tsv columns), so `e1_plot.py --system SSR=ssr --system NOPaxos=nopaxos_batch
+unfragmented, the datagram is 1454 B) and writes `~/synsus-results/e1_comparison/<stamp>_nopaxos_batch/`
+(Synsus's sweep.tsv columns), so `e1_plot.py --system Synsus=synsus --system NOPaxos=nopaxos_batch
 --xlog --log` draws both. Without BYTES a request is one 64-B command (capacity 160k).
 
 ## Results
@@ -78,7 +79,7 @@ unfragmented, the datagram is 1454 B) and writes `~/ssr-results/e1_comparison/<s
   stays full, ~11k req/s a client from then on, 1e5 resends). The 2026-10-21 (120 s) and 2026-10-22 (300 s) E1
   runs broke exactly there (first resend after 10.0-10.7 M requests at every load from 30 %); the 2026-10-15 run
   (20 s points, at most 3.6 M) is valid. sweep.sh restarts the replicas every point: keep SECONDS x rate < 10 M.
-- 2026-10-15 (`e1_comparison/<stamp>_nopaxos_e1`, -12 / -13 / -11, 960-B requests, queue 256): capacity
+- 2026-10-15 (`e1_comparison/<stamp>_nopaxos_e1`, S1 / S3 / S2, 960-B requests, queue 256): capacity
   ~182k requests/s over the three clients (2.7 Mops/s of 64-B commands; 210k offered commits 182.5k). The
   ladder is 10-90, 95, 110 % of 182k.
 - **2026-11-28, the paper's E1 run** (`e1_comparison/20261128_140836_nopaxos_e1`, replaces 2026-10-15's in
@@ -99,4 +100,4 @@ unfragmented, the datagram is 1454 B) and writes `~/ssr-results/e1_comparison/<s
 - Batched, the E1 series (2026-10-07 21:59, `e1_comparison/20261007_215953_nopaxos_batch`):
   21 commands a request, capacity 125k requests/s = 2.6 Mops/s; p50 37 us at 10 %, 74 us
   at 90 %, 93 us at 99 %; worst-node p99.9 0.16 -> 12 ms and max 2.7 -> 14 ms from 10 to 90 %.
-  ~70x below SSR's command rate.
+  ~70x below Synsus's command rate.

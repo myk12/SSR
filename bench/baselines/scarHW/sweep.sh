@@ -1,35 +1,35 @@
 #!/bin/bash
 # sweep.sh TAG SECONDS CAPACITY LOAD% ... - scarHW load sweep for E1 on the baseline
-# cluster (EVALUATION.md E1; the same ladder and output as SSR's sweep.sh).
+# cluster (EVALUATION.md E1; the same ladder and output as Synsus's sweep.sh).
 #
-# Nodes (testbed/baselines.yaml): 0 = fpga1 inet-p4lab-11 (sync-start's
-# leader), 1 = fpga2 inet-p4lab-12, 2 = fpga3 inet-p4lab-13. Every node proposes (the
+# Nodes (testbed/baselines.yaml): 0 = fpga1 replica-s2 (sync-start's
+# leader), 1 = fpga2 replica-s1, 2 = fpga3 replica-s3. Every node proposes (the
 # paper's load distribution): a point offers LOAD% of CAPACITY requests/s on EACH
 # node (Poisson, open loop). Per point: configure all three (fresh rings), enable
-# all, start `scar-bench run` on all three with one --start-at instant (-11's
+# all, start `scar-bench run` on all three with one --start-at instant (S2's
 # clock + 3 s: the consumers run before the first request starts the cluster),
 # then disable all.
 # ENGINES (default 1: vanilla; G > 1: scarHW pipelined, G replication units), VALUE (default 1024: the paper's largest value and the RTL's maximum, 16 64-B
 # commands), ROUND (ns, default 4000), ADJ (default 2000), BOOT (default 2000) from
 # the environment. Latency: a node's own requests, created on the schedule -> the
-# decision record holding them seen by its application (ssr-bench's t6 - t0).
+# decision record holding them seen by its application (synsus-bench's t6 - t0).
 # Throughput: the values every node delivers (own + peers'), per second.
-# Output: $SSR_RESULTS (default ~/ssr-results)/e1_comparison/<stamp>_TAG/ with meta.txt, the logs and
-# sweep.tsv in ssr-bench's columns.
+# Output: $SYNSUS_RESULTS (default ~/synsus-results)/e1_comparison/<stamp>_TAG/ with meta.txt, the logs and
+# sweep.tsv in synsus-bench's columns.
 set -u
 TAG=$1 SECS=$2 CAP=$3; shift 3
 VALUE=${VALUE:-1024} ROUND=${ROUND:-4000} ADJ=${ADJ:-2000} BOOT=${BOOT:-2000} ENGINES=${ENGINES:-1}
 # N (default 3): the first N of the six cards (testbed/baselines6.yaml for N > 3; baselines.yaml
 # holds only the first three). 2026-10-14: N, EXP and the per-host cores below were added for the
-# scalability runs; before, the script was fixed at -11 / -12 / -13.
+# scalability runs; before, the script was fixed at S2 / S1 / S3.
 N=${N:-3}
-ALL_HOSTS=(inet-p4lab-11 inet-p4lab-12 inet-p4lab-13 inet-p4lab-14 inet-p4lab-gpu-01 inet-p4lab-gpu-02)
+ALL_HOSTS=(replica-s2 replica-s1 replica-s3 replica-s4 replica-s5 replica-s6)
 ALL_MACS=(00:0a:35:06:09:3c 00:0a:35:06:0b:72 00:0a:35:06:0b:84 00:0a:35:06:50:94 00:0a:35:06:09:8a 00:0a:35:06:09:30)
 ALL_CARDS=(fpga1 fpga2 fpga3 fpga4 fpga5 fpga6)
 HOSTS=("${ALL_HOSTS[@]:0:$N}")
 CARDS=("${ALL_CARDS[@]:0:$N}")
 MACS=$(IFS=,; echo "${ALL_MACS[*]:0:$N}")
-# SEL (e.g. "0 1 2 4 5"): these cards instead of the first N (2026-10-14: -14's engine never read a
+# SEL (e.g. "0 1 2 4 5"): these cards instead of the first N (2026-10-14: S4's engine never read a
 # proposal at N = 5, prop_reads 0, so the five-node runs leave it out)
 if [ -n "${SEL:-}" ]; then
     HOSTS=(); M=(); CARDS=(); for i in $SEL; do HOSTS+=("${ALL_HOSTS[$i]}"); M+=("${ALL_MACS[$i]}"); CARDS+=("${ALL_CARDS[$i]}"); done
@@ -37,19 +37,19 @@ if [ -n "${SEL:-}" ]; then
 fi
 # the cores without the card's interrupts (P,C), by host: the Xeons' card is on NUMA node 1 (odd
 # cores); the GPU servers (one node) keep their NIC interrupts on 0-7,16-23 (moved there 2026-10-13)
-declare -A CORE_OF=([inet-p4lab-11]=33,31 [inet-p4lab-12]=33,31 [inet-p4lab-13]=41,39 [inet-p4lab-14]=33,31
-                    [inet-p4lab-gpu-01]=10,12 [inet-p4lab-gpu-02]=10,12)
+declare -A CORE_OF=([replica-s2]=33,31 [replica-s1]=33,31 [replica-s3]=41,39 [replica-s4]=33,31
+                    [replica-s5]=10,12 [replica-s6]=10,12)
 read -r -a HCORES <<< "${CORES_BY_HOST:-$(for h in "${HOSTS[@]}"; do echo -n "${CORE_OF[$h]} "; done)}"
 EXP=${EXP:-e1_comparison}
 # REJOIN=1 (2026-11-05, ours: the paper's 4.3 allows it, scar_engine S_JOIN): a halted node rejoins (scar-bench
 # --rejoin, REJOIN_BACKOFF_US between tries) and fetches the instances it missed from a peer over the cards' p2
-# (namespace <card>_p2, 177.0.K.2 for fpgaK, as ssrd's control traffic). Halts are then part of the run: no RETRIES.
+# (namespace <card>_p2, 177.0.K.2 for fpgaK, as synsusd's control traffic). Halts are then part of the run: no RETRIES.
 REJOIN=${REJOIN:-0}
 XFER_IPS=$(for c in "${CARDS[@]}"; do printf '177.0.%s.2,' "${c#fpga}"; done | sed 's/,$//')
-# -14 refuses ssh to itself: a command for the host this runs on runs locally
+# S4 refuses ssh to itself: a command for the host this runs on runs locally
 on() { local h=$1; shift; if [ "$h" = "$(hostname)" ]; then bash -c "$*"; else ssh "$h" "$*"; fi; }
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/$EXP/$(date +%Y%m%d_%H%M%S)_$TAG
+OUT=${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
 cat > "$OUT/meta.txt" <<META
 started  $(date -Iseconds)
@@ -65,10 +65,10 @@ page     $((VALUE + 64))
 META
 B=/tmp/scar-bench
 # root cannot read the NFS tree (root squash): every host runs a copy in /tmp
-for h in "${HOSTS[@]}"; do on $h "cp ~/SSR/bench/bin/scar-bench /tmp/scar-bench" || exit 1; done
+for h in "${HOSTS[@]}"; do on $h "cp ~/Synsus/bench/bin/scar-bench /tmp/scar-bench" || exit 1; done
 printf 'load_pct\thost\tnode\tmode\tarrivals\tinterval_ns\tseconds\tproposed\trejected\tcommitted\toffered_rps\tcommitted_rps\trecords\tlost\town_unmatched\town_synced\ttorn\tseen_late\tsched_late\tsched_stalls\tsched_lag_max_us\tsched_lag_max_at_s\tpeers\tlat_min\tlat_p50\tlat_p90\tlat_p99\tlat_p999\tlat_max\tlat_mean\n' > "$OUT/sweep.tsv"
-# --start-at is a CLOCK_REALTIME instant, and the hosts' system clocks are not synchronised (2026-10-14: -14 12 s
-# and gpu-02 19.5 min behind -11; nothing disciplines them since the lab's NTP/PTP was set aside): each host gets
+# --start-at is a CLOCK_REALTIME instant, and the hosts' system clocks are not synchronised (2026-10-14: S4 12 s
+# and S6 19.5 min behind S2; nothing disciplines them since the lab's NTP/PTP was set aside): each host gets
 # the instant in its own clock, from its offset to HOSTS[0] measured here (ssh round trip midpoint, ~ms).
 OFS=()
 for h in "${HOSTS[@]}"; do

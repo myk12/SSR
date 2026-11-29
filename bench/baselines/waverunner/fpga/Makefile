@@ -21,7 +21,7 @@ CORUNDUM_ROOT ?= $(FPGA_DIR)/../../../../fpga/corundum/
 CORUNDUM_BOARD ?= $(CORUNDUM_ROOT)/fpga/mqnic/Alveo/fpga_100g
 CORUNDUM_COMMON ?= $(CORUNDUM_ROOT)/fpga/common
 CORUNDUM_LIB ?= $(CORUNDUM_ROOT)/fpga/lib/
-SSR_RTL_DIR := $(FPGA_DIR)/../../../../fpga/rtl
+SYNSUS_RTL_DIR := $(FPGA_DIR)/../../../../fpga/rtl
 
 # Local paths
 LOCAL_RTL_DIR := $(FPGA_DIR)/rtl
@@ -86,7 +86,7 @@ SYN_FILES += $(CORUNDUM_COMMON)/rtl/cmac_pad.v
 SYN_FILES += $(CORUNDUM_COMMON)/rtl/mac_ts_insert.v
 
 # Application: the app block, the Waverunner wrapper and every module it
-# instantiates (the same list as tb/cluster/Makefile); ssr_tx_mux is SSR's own.
+# instantiates (the same list as tb/cluster/Makefile); synsus_tx_mux is Synsus's own.
 SYN_FILES += $(LOCAL_RTL_DIR)/mqnic_app_block_wvr_dataplane.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_dataplane.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_csr.v
@@ -98,9 +98,9 @@ SYN_FILES += $(LOCAL_RTL_DIR)/wvr_tx_engine.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_rx_engine.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_rx_demux.v
 SYN_FILES += $(LOCAL_RTL_DIR)/wvr_mcdma.v
-# ssr_tx_mux.v: a frozen copy of SSR's (commit 131b7e8, the version every baseline bitstream was built with;
-# 2026-11-05: SSR's dataplane simplification changed its ports)
-SYN_FILES += $(LOCAL_RTL_DIR)/ssr_tx_mux.v
+# synsus_tx_mux.v: a frozen copy of Synsus's (commit 131b7e8, the version every baseline bitstream was built with;
+# 2026-11-05: Synsus's dataplane simplification changed its ports)
+SYN_FILES += $(LOCAL_RTL_DIR)/synsus_tx_mux.v
 INC_FILES += $(LOCAL_RTL_DIR)/wvr_hdr.vh
 INC_FILES += $(LOCAL_RTL_DIR)/wvr_packet.vh
 

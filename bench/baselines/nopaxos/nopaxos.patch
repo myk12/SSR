@@ -1,5 +1,25 @@
+diff --git a/Makefile b/Makefile
+index fd53eb7..fa1d220 100644
+--- a/Makefile
++++ b/Makefile
+@@ -58,6 +58,15 @@ override CFLAGS += -DPPROF=1
+ override LDFLAGS += -lprofiler
+ endif
+ 
++# When use the Tofino sequencer, the sequence number is stored in network byte order, which is big-endian.  
++# This causes problems on little-endian systems.  Setting this flag will enable a workaround that converts 
++# the sequence number to host byte order before using it.
++ifneq ($(TOFINO_SEQ_ENDIAN_FIX),0)
++override CFLAGS += -DTOFINO_SEQ_ENDIAN_FIX=1
++override CXXFLAGS += -DTOFINO_SEQ_ENDIAN_FIX=1
++$(info INFO: Tofino sequence number endianness fix enabled)
++endif
++
+ # Make sure all is the default
+ .DEFAULT_GOAL := all
+ 
 diff --git a/bench/Rules.mk b/bench/Rules.mk
-index 5832d6f..3e9f35b 100644
+index 5832d6f..4223453 100644
 --- a/bench/Rules.mk
 +++ b/bench/Rules.mk
 @@ -1,13 +1,26 @@
@@ -15,33 +35,33 @@ index 5832d6f..3e9f35b 100644
  $(d)client: $(o)client.o $(OBJS-spec-client) $(OBJS-vr-client) $(OBJS-fastpaxos-client) $(OBJS-unreplicated-client) $(OBJS-nopaxos-client) $(OBJS-benchmark) $(LIB-udptransport)
  
 -$(d)replica: $(o)replica.o $(OBJS-spec-replica) $(OBJS-vr-replica) $(OBJS-fastpaxos-replica) $(OBJS-unreplicated-replica) $(OBJS-nopaxos-replica) $(LIB-udptransport)
-+# SSR's key-value store (bench/kv.c, docs/kvstore.md), the same code on every system: NOPAXOS_KV=1 in the
-+# replicas' and openloop's environment. SSR_BENCH = SSR's bench/ (default: this tree is bench/build/nopaxos/NOPaxos)
-+ifndef SSR_BENCH
-+SSR_BENCH := $(abspath $(d)../../../..)
++# Synsus's key-value store (bench/kv.c, docs/kvstore.md), the same code on every system: NOPAXOS_KV=1 in the
++# replicas' and openloop's environment. SYNSUS_BENCH = Synsus's bench/ (default: this tree is bench/build/nopaxos/NOPaxos)
++ifndef SYNSUS_BENCH
++SYNSUS_BENCH := $(abspath $(d)../../../..)
 +endif
-+override CFLAGS += -I$(SSR_BENCH)     # override: the Makefile sets CFLAGS with override, which ignores a plain +=
-+$(o)kv.o: $(SSR_BENCH)/kv.c $(SSR_BENCH)/kv.h
++override CFLAGS += -I$(SYNSUS_BENCH)     # override: the Makefile sets CFLAGS with override, which ignores a plain +=
++$(o)kv.o: $(SYNSUS_BENCH)/kv.c $(SYNSUS_BENCH)/kv.h
 +	@mkdir -p $(dir $@)
 +	$(CC) -O2 -g -pthread -c -o $@ $<
  
 -BINS += $(d)client $(d)replica
 +$(d)replica: $(o)kv.o $(o)replica.o $(OBJS-spec-replica) $(OBJS-vr-replica) $(OBJS-fastpaxos-replica) $(OBJS-unreplicated-replica) $(OBJS-nopaxos-replica) $(LIB-udptransport)
 +
-+# open-loop Poisson load (SSR E1 baseline): its own threads, no benchmark lib
++# open-loop Poisson load (Synsus E1 baseline): its own threads, no benchmark lib
 +$(d)openloop: $(o)kv.o $(o)openloop.o $(OBJS-nopaxos-client) $(LIB-udptransport)
 +
 +BINS += $(d)client $(d)replica $(d)openloop
 diff --git a/bench/openloop.cc b/bench/openloop.cc
 new file mode 100644
-index 0000000..b4da22e
+index 0000000..db86d69
 --- /dev/null
 +++ b/bench/openloop.cc
 @@ -0,0 +1,361 @@
 +// -*- mode: c++; c-file-style: "k&r"; c-basic-offset: 4 -*-
 +/*
-+ * openloop.cc - open-loop Poisson load on NOPaxos, measured like SSR's
-+ * ssr-bench (the baseline of SSR's E1, ~/SSR/bench/EVALUATION.md).
++ * openloop.cc - open-loop Poisson load on NOPaxos, measured like Synsus's
++ * synsus-bench (the baseline of Synsus's E1, ~/Synsus/bench/EVALUATION.md).
 + *
 + *   openloop -c conf -m nopaxos -r RATE -s SECONDS [-T threads] [-C cpu,cpu,...]
 + *            [-P clients-per-thread] [-b request-bytes] [-N node] [-Q queue]
@@ -53,7 +73,7 @@ index 0000000..b4da22e
 + * whatever the system does; an arrival takes an idle client object from the
 + * thread's pool (-P; NOPaxos allows one outstanding request per client), or
 + * waits in the thread's queue for one. Latency runs from the scheduled arrival
-+ * to the reply, so the queue's wait counts, as it does in ssr-bench. -Q (default
++ * to the reply, so the queue's wait counts, as it does in synsus-bench. -Q (default
 + * 256) bounds the requests a node holds, waiting or outstanding, as the other
 + * systems' 256-entry queues do (2026-10-15, one admission policy for every
 + * asynchronous system: a request that finds it full is rejected); each of the T
@@ -62,9 +82,9 @@ index 0000000..b4da22e
 + * Every thread has its own UDPTransport and drives it itself (Poll(): drain
 + * the sockets, run due timers) between arrivals; with NOPAXOS_BUSY_POLL=1 the
 + * sockets busy-poll the NIC. A request is -b bytes (default 64: one 64-B
-+ * command, the granularity SSR's throughput is counted in).
++ * command, the granularity Synsus's throughput is counted in).
 + *
-+ * Output: one `SUMMARY key=value ...` line with ssr-bench's keys
++ * Output: one `SUMMARY key=value ...` line with synsus-bench's keys
 + * (bench/scripts/runs.py reads them): proposed = requests offered, rejected =
 + * arrivals rejected because the node's queue was full (-Q), committed,
 + * offered_rps, committed_rps, lost = requests still outstanding 2 s after the
@@ -128,7 +148,7 @@ index 0000000..b4da22e
 +
 +    // One thread at a time: every UDPTransport runs libevent's global thread
 +    // setup (evthread_use_pthreads), and two at once is a fatal libevent error
-+    // (a client aborted so on gpu-02, 2026-10-07).
++    // (a client aborted so on S6, 2026-10-07).
 +    static std::mutex setupLock;
 +    std::unique_lock<std::mutex> setup(setupLock);
 +    UDPTransport transport(0, 0, 0);
@@ -194,7 +214,7 @@ index 0000000..b4da22e
 +    }
 +}
 +
-+// NOPAXOS_KV=1 (2026-11-03, docs/kvstore.md): the requests are SSR's key-value store's pieces, made by
++// NOPAXOS_KV=1 (2026-11-03, docs/kvstore.md): the requests are Synsus's key-value store's pieces, made by
 +// kv_client_poll at RATE commands/s (Poisson) under the piece budget (NOPAXOS_KV_PIECE_RATE pieces/s, default 90 %
 +// of the measured 125 k requests/s at the node); a piece waits in the queue (-Q, full: rejected) for an idle client
 +// object; the reply completes its commands (latency from each command's due time). One thread (-T 1): the store's
@@ -391,7 +411,7 @@ index 0000000..b4da22e
 +           all.committed ? all.sumNs / 1e3 / all.committed : 0.0);
 +    // the whole latency histogram, one "HIST <bin start, ns> <count>" line a non-empty 10-ns bin and one
 +    // "HIST # over <count> max <ns> n <committed>" line: openloop_point.sh cuts them into <host>.hist, the
-+    // format ssr-bench and the other baselines write (tail_figs.py, ccdf_col.py read it)
++    // format synsus-bench and the other baselines write (tail_figs.py, ccdf_col.py read it)
 +    for (size_t b = 0; b < BINS; b++)
 +        if (all.hist[b]) printf("HIST %lu %u\n", (unsigned long)(b * BIN_NS), all.hist[b]);
 +    printf("HIST # over %lu max %lu n %lu\n", (unsigned long)all.overflow, (unsigned long)all.maxNs,
@@ -400,7 +420,7 @@ index 0000000..b4da22e
 +    _exit(0);   // the transports' libevent state is not torn down
 +}
 diff --git a/bench/replica.cc b/bench/replica.cc
-index e763c5a..03300f1 100644
+index e763c5a..c0de662 100644
 --- a/bench/replica.cc
 +++ b/bench/replica.cc
 @@ -36,6 +36,9 @@
@@ -417,7 +437,7 @@ index e763c5a..03300f1 100644
  #include <sched.h>
  #include <thread>
  
-+// SSR's key-value store (NOPAXOS_KV=1, 2026-11-03, docs/kvstore.md): every replica applies each request, one of
++// Synsus's key-value store (NOPAXOS_KV=1, 2026-11-03, docs/kvstore.md): every replica applies each request, one of
 +// the store's pieces, in log order; the leader (NOPAXOS_KV_WAIT, default replica 0, the leader of view 0) replies
 +// only once its apply threads have applied it (a GET's value is in the reply), the followers apply at their sync
 +// points without waiting. Settings in the environment, the same as openloop's: NOPAXOS_KV_PARTS (8), _KEYS
@@ -486,13 +506,14 @@ index e763c5a..03300f1 100644
      switch (proto) {
      case PROTO_UNREPLICATED:
 diff --git a/lib/udptransport.cc b/lib/udptransport.cc
-index 7eb62c1..fd17084 100644
+index d258950..fd17084 100644
 --- a/lib/udptransport.cc
 +++ b/lib/udptransport.cc
-@@ -49,6 +49,20 @@
+@@ -48,6 +48,21 @@
+ #include <sys/socket.h>
  #include <netdb.h>
  #include <signal.h>
- #include <endian.h>
++#include <endian.h>
 +#include <stdlib.h>
 +
 +// Busy polling (see udptransport.h). Older libc headers lack the newer options.
@@ -510,7 +531,7 @@ index 7eb62c1..fd17084 100644
  
  const size_t MAX_UDP_MESSAGE_SIZE = 9000; // XXX
  const int SOCKET_BUF_SIZE = 10485760;
-@@ -210,6 +224,13 @@ UDPTransport::UDPTransport(double dropRate, double reorderRate,
+@@ -209,6 +224,13 @@ UDPTransport::UDPTransport(double dropRate, double reorderRate,
      gettimeofday(&tv, NULL);
      randomEngine.seed(tv.tv_usec);
      reorderBuffer.valid = false;
@@ -524,7 +545,7 @@ index 7eb62c1..fd17084 100644
      if (dropRate > 0) {
          Warning("Dropping packets with probability %g", dropRate);
      }
-@@ -285,11 +306,17 @@ UDPTransport::ListenOnMulticastPort(const specpaxos::Configuration
+@@ -284,11 +306,17 @@ UDPTransport::ListenOnMulticastPort(const specpaxos::Configuration
  
      // Increase buffer size
      n = SOCKET_BUF_SIZE;
@@ -544,7 +565,7 @@ index 7eb62c1..fd17084 100644
                     SO_SNDBUF, (char *)&n, sizeof(n)) < 0) {
          PWarning("Failed to set SO_SNDBUF on socket");
      }
-@@ -300,12 +327,7 @@ UDPTransport::ListenOnMulticastPort(const specpaxos::Configuration
+@@ -299,12 +327,7 @@ UDPTransport::ListenOnMulticastPort(const specpaxos::Configuration
                 canonicalConfig->multicast()->host,
                 canonicalConfig->multicast()->port);
  
@@ -558,7 +579,7 @@ index 7eb62c1..fd17084 100644
  
      // Record the fd
      multicastFds[canonicalConfig] = fd;
-@@ -356,11 +378,17 @@ UDPTransport::Register(TransportReceiver *receiver,
+@@ -355,11 +378,17 @@ UDPTransport::Register(TransportReceiver *receiver,
  
      // Increase buffer size
      n = SOCKET_BUF_SIZE;
@@ -578,7 +599,7 @@ index 7eb62c1..fd17084 100644
                     SO_SNDBUF, (char *)&n, sizeof(n)) < 0) {
          PWarning("Failed to set SO_SNDBUF on socket");
      }
-@@ -376,11 +404,7 @@ UDPTransport::Register(TransportReceiver *receiver,
+@@ -375,11 +404,7 @@ UDPTransport::Register(TransportReceiver *receiver,
          BindToPort(fd, "", "any");
      }
  
@@ -591,7 +612,7 @@ index 7eb62c1..fd17084 100644
  
      // Tell the receiver its address
      socklen_t sinsize = sizeof(sin);
-@@ -577,15 +601,92 @@ UDPTransport::OrderedMulticast(TransportReceiver *src,
+@@ -576,15 +601,92 @@ UDPTransport::OrderedMulticast(TransportReceiver *src,
  void
  UDPTransport::Run()
  {
@@ -685,7 +706,7 @@ index 7eb62c1..fd17084 100644
  static void
  DecodePacket(const char *buf, size_t sz,
               string &type, string &msg, void **meta_data)
-@@ -626,6 +727,7 @@ void
+@@ -625,6 +727,7 @@ void
  UDPTransport::OnReadable(int fd)
  {
      const int BUFSIZE = 65536;
@@ -693,7 +714,7 @@ index 7eb62c1..fd17084 100644
  
      do {
          ssize_t sz;
-@@ -640,11 +742,14 @@ UDPTransport::OnReadable(int fd)
+@@ -639,11 +742,14 @@ UDPTransport::OnReadable(int fd)
                  break;
              } else {
                  PWarning("Failed to receive message from socket");
@@ -709,8 +730,74 @@ index 7eb62c1..fd17084 100644
  }
  
  void
+@@ -662,6 +768,7 @@ UDPTransport::ProcessPacket(int fd, sockaddr_in sender, socklen_t senderSize,
+ 
+     if (magic == NONFRAG_MAGIC) {
+         // Not a fragment. Decode the packet
++        //Notice("Received non-fragment packet, decoding directly");
+         DecodePacket(buf + sizeof(uint32_t), sz - sizeof(uint32_t),
+                      msgType, msg, &meta_data);
+     } else if (magic == FRAG_MAGIC) {
+@@ -680,8 +787,8 @@ UDPTransport::ProcessPacket(int fd, sockaddr_in sender, socklen_t senderSize,
+         ASSERT(ptr - buf < sz);
+         ASSERT(buf + sz - ptr == (ssize_t) std::min(msgLen - fragStart,
+                                                     MAX_UDP_MESSAGE_SIZE));
+-        Notice("Received fragment of %zd byte packet %lx starting at %zd",
+-               msgLen, msgId, fragStart);
++        //Notice("Received fragment of %zd byte packet %lx starting at %zd",
++        //       msgLen, msgId, fragStart);
+         UDPTransportFragInfo &info = fragInfo[senderAddr];
+         if (info.msgId == 0) {
+             info.msgId = msgId;
+@@ -718,33 +825,46 @@ UDPTransport::ProcessPacket(int fd, sockaddr_in sender, socklen_t senderSize,
+     // Currently, only ordered multicast puts meta data
+     // into packets.
+     if (meta_data != NULL) {
++        //Notice("Received packet with valid meta data");
+         char *ptr = (char *)meta_data;
+         // Current sequencer implementation modifies the
+         // udp source field and puts the orginal source into
+         // meta data. Restore the original udp source field here.
+         uint16_t udp_src = *(uint16_t *)ptr;
++
++        //Notice("UDP source port in meta data is %hu", udp_src);
+         if (udp_src != 0) {
+             sender.sin_port = udp_src;
+             senderAddr = UDPTransportAddress(sender);
+         }
+         ptr += sizeof(uint16_t);
++        //Notice("Session number in meta data is %lu", *(sessnum_t *)ptr);
+ 
+         stamp.sessnum = *(sessnum_t *)ptr;
+         ptr += sizeof(sessnum_t);
+         size_t ngroups = *(uint32_t *)ptr;
++        //Notice("Number of groups in meta data is %zu", ngroups);
+         ptr += sizeof(uint32_t);
+         for (unsigned int i = 0; i < ngroups; i++) {
++            //Notice("Decoding meta data for group %u", i);
+             shardnum_t groupIdx;
+             msgnum_t seqnum;
+             groupIdx = *(shardnum_t *)ptr;
+             ptr += sizeof(shardnum_t);
+             seqnum = *(msgnum_t *)ptr;
++            // reverse endianess of sequence number for debugging
++#if TOFINO_SEQ_ENDIAN_FIX
++            seqnum = be64toh(seqnum);
++#endif
+             ptr += sizeof(msgnum_t);
+             stamp.seqnums.insert(std::make_pair(groupIdx, seqnum));
++            //Notice("Group %u has sequence number %lu", groupIdx, seqnum);
+         }
+         meta_data = (void *)&stamp;
+     }
+ 
++    //Notice("Received message of type %s", msgType.c_str());
++
+     // Dispatch
+     if (dropRate > 0.0) {
+         double roll = uniformDist(randomEngine);
 diff --git a/lib/udptransport.h b/lib/udptransport.h
-index 98d70f7..6084edf 100644
+index 98d70f7..f0edd12 100644
 --- a/lib/udptransport.h
 +++ b/lib/udptransport.h
 @@ -78,6 +78,11 @@ public:
@@ -729,7 +816,7 @@ index 98d70f7..6084edf 100644
      int dscp;
  
      event_base *libeventBase;
-+    // Busy polling (env NOPAXOS_BUSY_POLL=1; SSR E1 baseline, 2026-10-07):
++    // Busy polling (env NOPAXOS_BUSY_POLL=1; Synsus E1 baseline, 2026-10-07):
 +    // the sockets are not in libevent; Run() spins on Poll() instead of
 +    // sleeping in epoll, and each socket asks the kernel to busy-poll the NIC
 +    // queue itself (SO_BUSY_POLL / SO_PREFER_BUSY_POLL), so no interrupt and
@@ -763,7 +850,7 @@ index 3c60390..f035a3a 100644
      if (type == reply.GetTypeName()) {
          reply.ParseFromString(data);
 diff --git a/nopaxos/replica.h b/nopaxos/replica.h
-index 5a529ed..eeb8b7a 100644
+index 5a529ed..c010eda 100644
 --- a/nopaxos/replica.h
 +++ b/nopaxos/replica.h
 @@ -32,6 +32,8 @@
@@ -783,10 +870,31 @@ index 5a529ed..eeb8b7a 100644
 +    // The sync interval (ms), env NOPAXOS_SYNC_MS, the original 1000 by
 +    // default. Followers execute the ops of a whole interval at its sync point:
 +    // at 20-60k ops/s a 1 s interval stalled every replica's loop 3-7 ms once a
-+    // second, and every request waiting then (SSR E1 baseline, 2026-10-07). A
++    // second, and every request waiting then (Synsus E1 baseline, 2026-10-07). A
 +    // shorter interval spreads the same work into short pauses; the protocol is
 +    // unchanged.
 +    const int SYNC_TIMEOUT = [] { const char *e = getenv("NOPAXOS_SYNC_MS"); return e ? atoi(e) : 1000; }();
      Timeout *leaderSyncHeardTimeout;
      const int LEADER_SYNC_HEARD_TIMEOUT = 2000;
+ 
+diff --git a/sequencer/sequencer.cc b/sequencer/sequencer.cc
+index 3eaca98..4953289 100644
+--- a/sequencer/sequencer.cc
++++ b/sequencer/sequencer.cc
+@@ -226,6 +226,7 @@ Transport::ProcessPacket(uint8_t *packet, size_t len)
+      * ...
+      */
+ 
++    //Notice("Received packet from src %s to dst %s, length %lu", inet_ntoa(*(struct in_addr *)&iph->saddr), destip, len);
+     if (*(uint32_t *)datagram != NONFRAG_MAGIC) {
+         // Only sequence the packet if it is not
+         // fragmented.
+@@ -257,6 +258,8 @@ Transport::ProcessPacket(uint8_t *packet, size_t len)
+      */
+     udph->source = htons(group_bitmap);
+     udph->check = 0; // disable udp checksum
++    //Notice("Assigned sequence numbers for groups: %x", group_bitmap);
++    //Notice("Forwarding packet src %s to dst %s, length %lu", inet_ntoa(*(struct in_addr *)&iph->saddr), destip, len);
+     return true;
+ }
  

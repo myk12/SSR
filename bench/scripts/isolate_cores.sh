@@ -1,11 +1,11 @@
 #!/bin/bash
 # isolate_cores.sh apply|restore|show [HOST ...] - keep the bench cores of every host to the bench, at run time.
 #
-# 2026-10-15, the tail floor: at 10 % load SSR's p99.9 was 12.3-12.8 us on -11 and -12 but 8.9 us on -13,
-# same protocol and hardware. Traced on the bench cores during a run: on -11 the NIC's queue interrupts
+# 2026-10-15, the tail floor: at 10 % load Synsus's p99.9 was 12.3-12.8 us on S2 and S1 but 8.9 us on S3,
+# same protocol and hardware. Traced on the bench cores during a run: on S2 the NIC's queue interrupts
 # (mqnic0-13, -37 on the consumer core, ~790/s each; mqnic0-38 on the producer's) - the affinity set on
-# 2026-10-11 does not survive a reflash or a driver reload; on -12 daemons and unbound kworkers
-# (containerd, kworker/u98, syslog-ng) scheduled onto the producer's and the workers' cores; -13 clean.
+# 2026-10-11 does not survive a reflash or a driver reload; on S1 daemons and unbound kworkers
+# (containerd, kworker/u98, syslog-ng) scheduled onto the producer's and the workers' cores; S3 clean.
 # This moves every interrupt that can be moved off the bench cores, keeps system.slice (the daemons) and
 # the unbound workqueues off them, and leaves user.slice alone (the bench runs there). Nothing persists:
 # a reboot undoes it, and `restore` puts back what `apply` saved in /var/tmp/$USER/isolate/.
@@ -15,11 +15,11 @@
 # Bench cores by host: the cores every system's bench uses there (consumer, producer, two workers).
 set -u
 ACT=${1:?usage: isolate_cores.sh apply|irq|restore|reset|show [HOST ...]}; shift
-HOSTS=${*:-inet-p4lab-11 inet-p4lab-12 inet-p4lab-13}
-declare -A BENCH=([inet-p4lab-11]=31,33,35,37 [inet-p4lab-12]=31,33,35,37 [inet-p4lab-13]=39,41,43,45
-                  [inet-p4lab-14]=31,33,35,37 [inet-p4lab-gpu-01]=8,10,12,14 [inet-p4lab-gpu-02]=8,10,12,14)
+HOSTS=${*:-replica-s2 replica-s1 replica-s3}
+declare -A BENCH=([replica-s2]=31,33,35,37 [replica-s1]=31,33,35,37 [replica-s3]=39,41,43,45
+                  [replica-s4]=31,33,35,37 [replica-s5]=8,10,12,14 [replica-s6]=8,10,12,14)
 # ISO_CORES="host=c,c,... host=..." replaces the map for those hosts (another system's cores: Mu's ThreadBank A
-# 0,2,..,10 and its proposer 12 on -14 / gpu-01 / gpu-02, docs/xtraffic.md). restore needs the same hosts only.
+# 0,2,..,10 and its proposer 12 on S4 / S5 / S6, docs/xtraffic.md). restore needs the same hosts only.
 for hc in ${ISO_CORES:-}; do BENCH[${hc%%=*}]=${hc#*=}; done
 on() { if [ "$1" = "$(hostname)" ]; then bash -c "$2"; else ssh -o BatchMode=yes "$1" "$2"; fi; }
 for h in $HOSTS; do

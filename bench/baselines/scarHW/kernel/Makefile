@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Views
 # mqnic_app_scar.ko, built per kernel release into bench/build/scarHW/kernel/<release>/ (the tree is
-# shared over NFS by hosts with different kernels, as SSR's kernel/ is), against
-# the patched mqnic that SSR's kernel build keeps for the same release:
+# shared over NFS by hosts with different kernels, as Synsus's kernel/ is), against
+# the patched mqnic that Synsus's kernel build keeps for the same release:
 #   make -C ../../../../kernel mqnic      (once per host kernel)
 #   make
 ifneq ($(KERNELRELEASE),)

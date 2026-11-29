@@ -1,7 +1,7 @@
 // nicmeas - the measurement frame (DESIGN.md section 4)
 //
 // A UDP/IPv4 frame to port NM_UDP_PORT whose payload starts with the
-// measurement header: hopvar's hopvar_hdr_v1 (ncs-fabric vartest) with
+// measurement header: hopvar's hopvar_hdr_v1 (testbed-fabric vartest) with
 // ts_count turned into flow_id, two bytes of padding so the stamp slots fill
 // the second 64-byte beat, and the reserved word dropped. Every frame carries
 // it, measured and load alike, so the receiver can count every flow.

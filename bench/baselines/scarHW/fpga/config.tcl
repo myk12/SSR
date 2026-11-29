@@ -120,11 +120,11 @@ dict set params AXI_DDR_ID_WIDTH "8"
 dict set params AXI_DDR_MAX_BURST_LEN "256"
 
 # Application block configuration
-# SSR uses three of the app block's paths: BAR2 for its registers (CTRL), the
+# Synsus uses three of the app block's paths: BAR2 for its registers (CTRL), the
 # app DMA for proposals, pages and verdict records (DMA), and the interface
 # streams for its frames (AXIS_IF). With DMA or AXIS_IF off, mqnic_core leaves
-# that side of the app block unconnected and SSR neither moves data nor sees a
-# frame. DIRECT and SYNC are the per-port streams, which SSR does not use.
+# that side of the app block unconnected and Synsus neither moves data nor sees a
+# frame. DIRECT and SYNC are the per-port streams, which Synsus does not use.
 dict set params APP_ID "32'h53434801"
 dict set params APP_ENABLE "1"
 dict set params APP_CTRL_ENABLE "1"
@@ -140,7 +140,7 @@ dict set params DMA_IMM_WIDTH "32"
 dict set params DMA_LEN_WIDTH "16"
 dict set params DMA_TAG_WIDTH "16"
 dict set params RAM_ADDR_WIDTH [expr int(ceil(log(max([dict get $params TX_RAM_SIZE], [dict get $params RX_RAM_SIZE]))/log(2)))]
-# The DMA RAM address stays 19 bits, as in SSR's build, so that the
+# The DMA RAM address stays 19 bits, as in Synsus's build, so that the
 # applications sit on the same shell (scarHW's request buffer, 64 KiB, and
 # record staging RAM, 128 KiB, would fit 17).
 dict set params RAM_ADDR_WIDTH "19"

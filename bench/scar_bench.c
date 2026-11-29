@@ -13,10 +13,10 @@
  * scarHW's load distribution, 3.2): an open-loop schedule of requests
  * (Poisson by default), each written into the proposal ring as one entry
  * (zero copy, doorbell by MMIO write, batched when behind schedule), as in
- * ssr-bench and wvr-bench. The value's first 16 bytes are {request number,
+ * synsus-bench and wvr-bench. The value's first 16 bytes are {request number,
  * t(posted)}. A request's latency is t(the decision record holding it, seen
  * by the consumer thread) - t(created), its time on the open-loop schedule
- * (ssr-bench's t0: the same definition for every system of E1); both ends on this host,
+ * (synsus-bench's t0: the same definition for every system of E1); both ends on this host,
  * CLOCK_MONOTONIC_RAW. A full proposal ring (posted - own requests decided
  * >= depth) REJECTS the request and the schedule goes on.
  *
@@ -44,7 +44,7 @@
  * decision, tries, instances missed). The instances missed come from a peer
  * (state transfer, --xfer-peers): every bench keeps its last 2^--keep-log2
  * decisions by instance and serves a range of them over TCP (--xfer-port, in
- * --xfer-netns: the control port p2, as ssrd's FetchRounds); the joiner asks
+ * --xfer-netns: the control port p2, as synsusd's FetchRounds); the joiner asks
  * the peers in turn, applies what they send (own requests decided there count
  * as committed, own_xfer, with their latency, h_xfer) and prints an XFER line.
  *
@@ -523,14 +523,14 @@ static void cmd_run(void)
 		} else {
 			uint8_t *e = scar_prop_entry(&dev, prod0 + (uint32_t)k);
 			/* latency from the request's creation on the open-loop schedule
-			 * (ssr-bench's t0 = due), not from when the producer got to it */
+			 * (synsus-bench's t0 = due), not from when the producer got to it */
 			uint64_t due = (uint64_t)next;
 			uint64_t hdr[2] = { k, due };
 			memcpy(e + 64, hdr, sizeof hdr);
 			t_post[k % TQ] = due;
 			k++;
 			__atomic_store_n(&posted, k, __ATOMIC_RELEASE);
-			/* ring now if on schedule, else every 8 posts (ssr-bench's DB_BATCH) */
+			/* ring now if on schedule, else every 8 posts (synsus-bench's DB_BATCH) */
 			if (lag < 1000 || k - last_db >= 8) {
 				__atomic_thread_fence(__ATOMIC_RELEASE);
 				scar_wr(&dev, SCAR_REG_PROP_PRODUCER, prod0 + (uint32_t)k);
@@ -617,7 +617,7 @@ int main(int argc, char **argv)
 	int ret = scar_open(&dev, o.dev);
 	if (ret) { fprintf(stderr, "%s: %s\n", o.dev, strerror(-ret)); return 1; }
 
-	/* memory on the NIC's node and resident, as ssr-bench (NUMA balancing stalls) */
+	/* memory on the NIC's node and resident, as synsus-bench (NUMA balancing stalls) */
 	if (dev.info.numa_node >= 0) {
 		unsigned long mask = 1ul << dev.info.numa_node;
 		if (set_mempolicy(MPOL_BIND, &mask, 8 * sizeof mask + 1)) perror("set_mempolicy");

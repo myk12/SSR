@@ -4,10 +4,10 @@ probe's latency at each load of the hosts' own data path.
 
   s1_selfint_plot.py RUN_DIR [--part e2e|host_tx|nic_tx|network|host_rx] [--loads 20,40,...]
 
-RUN_DIR is one swssr/selfint.sh run (<host>_<load>.log: the probes that host
+RUN_DIR is one swsynsus/selfint.sh run (<host>_<load>.log: the probes that host
 received, with each part's histogram in 10 ns bins). Both directions are
 pooled into one distribution a load: the tail comes from the same host
-(-13) in both, its sending thread in one and its receiving thread in the
+(S3) in both, its sending thread in one and its receiving thread in the
 other, and two panels said the same thing twice.
 
 A LOST probe counts as infinitely late: dropped probes are the ones that met

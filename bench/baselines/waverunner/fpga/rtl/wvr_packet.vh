@@ -59,8 +59,8 @@
  *     8   seq 8: messages written so far, this transfer's last included
  *     16  ts_ns 4, 20 ts_sec 2 (PHC when the data completed), 22 zero
  *
- * THE HOST'S PROPOSAL ENTRY (the request; ours, shared with SSR)
- *   Every replica's host proposes through SSR's proposal ring, as SSR's do
+ * THE HOST'S PROPOSAL ENTRY (the request; ours, shared with Synsus)
+ *   Every replica's host proposes through Synsus's proposal ring, as Synsus's do
  *   (the load is spread over the replicas): one 2 KiB slot, 64 bytes ignored,
  *   the operation from offset 64. Every operation of a run has the same
  *   length (CFG_OP_BYTES).

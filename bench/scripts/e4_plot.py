@@ -5,7 +5,7 @@ to the protocol, and the host path can be optimised freely (EVALUATION.md E4).
     e4_plot.py [--cmd-bytes N] [--label TEXT]
 
 The only experiment on a path other than zero-copy; every other experiment is
-zero-copy. Four paths (ssr-bench --mode, named by runs.PATH_NAME), the kernel
+zero-copy. Four paths (synsus-bench --mode, named by runs.PATH_NAME), the kernel
 one optimised a step at a time:
 
   kernel                      copy      write() / read(); write() reads
@@ -13,7 +13,7 @@ one optimised a step at a time:
                                         PROP_STATUS on every call; read() is
                                         woken by a poller sleeping 5-10 us
   kernel + lazy TX            copyfast  write() reads a register only when the
-                                        ring looks full (SSR_TX_MODE_LAZY)
+                                        ring looks full (SYNSUS_TX_MODE_LAZY)
   kernel + lazy TX + busy RX  copybusy  and the poller spins (poll_us = 0) on a
                                         core of its own
   + batching                  copybatch write() takes every request already due
@@ -25,7 +25,7 @@ one optimised a step at a time:
                                         doorbell, the verdict ring polled in place
 
 The runs are in results/e4_host_path, tagged PATH_sweep (sweep.sh
-e4_host_path/zc_sweep ...; SSR_MODE=copy / copyfast / copybusy / copybatch for copy_sweep /
+e4_host_path/zc_sweep ...; SYNSUS_MODE=copy / copyfast / copybusy / copybatch for copy_sweep /
 lazy_sweep / busy_sweep / batch_sweep)
 and PATH_cdf (collect.sh e4_host_path/zc_cdf 60 250000, likewise); each figure
 takes the newest run of each tag (runs.py):
@@ -59,7 +59,7 @@ ap.add_argument("--cmd-bytes", type=int, default=64)
 ap.add_argument("--label", default="")
 ap.add_argument("--ymax", type=float, default=80.0,
                 help="e4_sweep's latency axis limit (us): a path's last point before it saturates runs off the top")
-ap.add_argument("--exp", default="e4_host_path", help="the experiment directory under $SSR_RESULTS")
+ap.add_argument("--exp", default="e4_host_path", help="the experiment directory under $SYNSUS_RESULTS")
 ap.add_argument("--prefix", default="e4", help="the figures' and tables' file names: PREFIX_sweep, PREFIX_cdf")
 ap.add_argument("--ccdf", action="store_true", help="PREFIX_ccdf: 1 - CDF of the host time on log axes (the tail to "
                 "the max, which the linear CDF cuts at p99.9), instead of PREFIX_cdf")

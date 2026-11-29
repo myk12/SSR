@@ -1,9 +1,9 @@
 #!/bin/bash
 # sweep.sh TAG SECONDS CAPACITY LOAD% ... - Waverunner load sweep for E1 on the
-# baseline cluster (EVALUATION.md E1; the same ladder and output as SSR's sweep.sh).
+# baseline cluster (EVALUATION.md E1; the same ladder and output as Synsus's sweep.sh).
 #
-# Nodes (testbed/baselines.yaml): 0 = fpga1 inet-p4lab-11 (the leader),
-# 1 = fpga2 inet-p4lab-12, 2 = fpga3 inet-p4lab-13. A load point offers LOAD% of
+# Nodes (testbed/baselines.yaml): 0 = fpga1 replica-s2 (the leader),
+# 1 = fpga2 replica-s1, 2 = fpga3 replica-s3. A load point offers LOAD% of
 # CAPACITY requests/s (Poisson, open loop): configure all (a fresh log), enable
 # the followers, then the leader, run the benches, disable all.
 # SPREAD (default 0): 0 = only the leader proposes, `wvr-bench lead` on it at
@@ -13,29 +13,29 @@
 # a follower's FPGA forwarding its requests to the leader (rev 4).
 # FULL (default reject): wvr-bench --full, a request finding the proposal ring
 # (256) full is rejected and counted (reject) or the producer waits (wait).
-# OP (default 1984: one request = SSR's request, 31 64-B commands), BATCH (default
+# OP (default 1984: one request = Synsus's request, 31 64-B commands), BATCH (default
 # 1) and BATCH_TO (ns, the MCDMA batch timeout, default 0) from the environment.
 # Latency: each node's own requests, created on the schedule -> known committed at
 # that node (the leader: its COMMIT message; a follower: a later ENTRY's
-# commitIndex), ssr-bench's t6 - t0. A row per node; the log's rate is a node's
-# own committed rate + the other nodes' entries it saw (peers), as for SSR.
+# commitIndex), synsus-bench's t6 - t0. A row per node; the log's rate is a node's
+# own committed rate + the other nodes' entries it saw (peers), as for Synsus.
 # LEAD_IN_MS (default 1000): every bench idles this long before its first request
 # (warm cores, and the benches started by ssh a few ms apart all reading their logs).
-# Output: $SSR_RESULTS (default ~/ssr-results)/e1_comparison/<stamp>_TAG/ with meta.txt, the three logs a
-# point and sweep.tsv in ssr-bench's columns (runs.sweep_points reads it).
+# Output: $SYNSUS_RESULTS (default ~/synsus-results)/e1_comparison/<stamp>_TAG/ with meta.txt, the three logs a
+# point and sweep.tsv in synsus-bench's columns (runs.sweep_points reads it).
 set -u
 TAG=$1 SECS=$2 CAP=$3; shift 3
 OP=${OP:-1984} BATCH=${BATCH:-1} BATCH_TO=${BATCH_TO:-0}
 # N (default 3): the first N of the six cards (testbed/baselines6.yaml for N > 3; baselines.yaml
 # holds only the first three). 2026-10-14: N, EXP and the per-host cores below were added for the
-# scalability runs; before, the script was fixed at -11 / -12 / -13.
+# scalability runs; before, the script was fixed at S2 / S1 / S3.
 N=${N:-3}
-ALL_HOSTS=(inet-p4lab-11 inet-p4lab-12 inet-p4lab-13 inet-p4lab-14 inet-p4lab-gpu-01 inet-p4lab-gpu-02)
+ALL_HOSTS=(replica-s2 replica-s1 replica-s3 replica-s4 replica-s5 replica-s6)
 ALL_MACS=(00:0a:35:06:09:3c 00:0a:35:06:0b:72 00:0a:35:06:0b:84 00:0a:35:06:50:94 00:0a:35:06:09:8a 00:0a:35:06:09:30)
 HOSTS=("${ALL_HOSTS[@]:0:$N}")
 MACS=$(IFS=,; echo "${ALL_MACS[*]:0:$N}")
-# SEL="i j k" (2026-10-17): these of the six cards instead of the first N, the first one leading (-11 unreachable:
-# SEL="1 2 3" = -12 / -13 / -14)
+# SEL="i j k" (2026-10-17): these of the six cards instead of the first N, the first one leading (S2 unreachable:
+# SEL="1 2 3" = S1 / S3 / S4)
 if [ -n "${SEL:-}" ]; then
     HOSTS=(); m=()
     for i in $SEL; do HOSTS+=("${ALL_HOSTS[$i]}"); m+=("${ALL_MACS[$i]}"); done
@@ -43,14 +43,14 @@ if [ -n "${SEL:-}" ]; then
 fi
 # the cores without the card's interrupts (P,C), by host: the Xeons' card is on NUMA node 1 (odd
 # cores); the GPU servers (one node) keep their NIC interrupts on 0-7,16-23 (moved there 2026-10-13)
-declare -A CORE_OF=([inet-p4lab-11]=33,31 [inet-p4lab-12]=33,31 [inet-p4lab-13]=41,39 [inet-p4lab-14]=33,31
-                    [inet-p4lab-gpu-01]=10,12 [inet-p4lab-gpu-02]=10,12)
+declare -A CORE_OF=([replica-s2]=33,31 [replica-s1]=33,31 [replica-s3]=41,39 [replica-s4]=33,31
+                    [replica-s5]=10,12 [replica-s6]=10,12)
 read -r -a HCORES <<< "${CORES_BY_HOST:-$(for h in "${HOSTS[@]}"; do echo -n "${CORE_OF[$h]} "; done)}"
 EXP=${EXP:-e1_comparison}
-# -14 refuses ssh to itself: a command for the host this runs on runs locally
+# S4 refuses ssh to itself: a command for the host this runs on runs locally
 on() { local h=$1; shift; if [ "$h" = "$(hostname)" ]; then bash -c "$*"; else ssh "$h" "$*"; fi; }
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/$EXP/$(date +%Y%m%d_%H%M%S)_$TAG
+OUT=${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
 cat > "$OUT/meta.txt" <<META
 started  $(date -Iseconds)
@@ -64,7 +64,7 @@ page     $((OP + 64))
 META
 B=/tmp/wvr-bench
 # root cannot read the NFS tree (root squash): every host runs a copy in /tmp
-for h in "${HOSTS[@]}"; do on $h "cp ~/SSR/bench/bin/wvr-bench /tmp/wvr-bench" || exit 1; done
+for h in "${HOSTS[@]}"; do on $h "cp ~/Synsus/bench/bin/wvr-bench /tmp/wvr-bench" || exit 1; done
 printf 'load_pct\thost\tnode\tmode\tarrivals\tinterval_ns\tseconds\tproposed\trejected\tcommitted\toffered_rps\tcommitted_rps\trecords\tlost\town_unmatched\town_synced\ttorn\tseen_late\tsched_late\tsched_stalls\tsched_lag_max_us\tsched_lag_max_at_s\tpeers\tlat_min\tlat_p50\tlat_p90\tlat_p99\tlat_p999\tlat_max\tlat_mean\n' > "$OUT/sweep.tsv"
 SPREAD=${SPREAD:-0} FULL=${FULL:-reject}
 echo "spread   $SPREAD (0: only the leader proposes), full ring: $FULL" >> "$OUT/meta.txt"

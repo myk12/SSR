@@ -3,17 +3,17 @@
 system: the clients' command latency (mean | p99 | p99.99) against the log's throughput (64-B commands a second
 the system committed, every replica applying them), one curve a system.
 
-RUN is a run directory: kv_sweep.sh's (SSR: sweep.tsv, a row a node, SUMMARY's fields) or a baseline's (KV=1:
+RUN is a run directory: kv_sweep.sh's (Synsus: sweep.tsv, a row a node, SUMMARY's fields) or a baseline's (KV=1:
 kv_sweep.tsv, a row a replica, KVSUMMARY's fields; the clients are the rows with own_done > 0). LABEL is a
 figstyle.SYSTEMS name, optionally with a suffix in parentheses for a variant ("Mu (50 %)" takes Mu's look).
 
 A point is dropped when a store was lost (state_lost) or the system is past saturation: a client fell 100 ms or
 more behind its schedule for good (sched_lag_max_us >= 100 ms; the latency is then its backlog, seconds at
 saturation) or more than 1 % of the offered commands were rejected. (eRPC's leader runs its client and Raft in one
-thread, and its own 20-40-ms stalls put the client that far behind at every load: its tail, not a saturation.) The latency of a point is the clients' (several on SSR: mean of their means, the worst
+thread, and its own 20-40-ms stalls put the client that far behind at every load: its tail, not a saturation.) The latency of a point is the clients' (several on Synsus: mean of their means, the worst
 node's percentile). Output NAME.pdf / .png and NAME.tsv in --out (default the experiment directory of the
 first RUN).
-  kv_plot.py --name kv_ycsba SSR=$R/e18_kv/<stamp>_ssr_ycsba Mu=$R/e18_kv/<stamp>_mu_ycsba_b90 ...
+  kv_plot.py --name kv_ycsba Synsus=$R/e18_kv/<stamp>_synsus_ycsba Mu=$R/e18_kv/<stamp>_mu_ycsba_b90 ...
 """
 import argparse, csv, os, re, sys
 import figstyle as fs

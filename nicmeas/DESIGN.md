@@ -10,7 +10,7 @@ baseline.
 Section 2 asks, for each of the synchronous model's three conditions, at which layer and under which
 condition it holds, with numbers. For message delay it splits a 1 KiB packet's path into four parts:
 host software, PCIe/DMA, the NIC pipelines and the switch fabric, each at idle and under congestion.
-The host and PCIe/DMA parts come from the existing bulk runs (`$SSR_RESULTS/e15_selfint/`, SSR's own
+The host and PCIe/DMA parts come from the existing bulk runs (`$SYNSUS_RESULTS/e15_selfint/`, Synsus's own
 stamps with and without 35 Gb/s of TCP through the NIC's second port). nicmeas measures the other two:
 the NIC pipelines and the switch, at idle and with one port's egress queue held full by three senders.
 
@@ -43,10 +43,10 @@ and the receiver counts every flow.
 ## 3. Topology and switch
 
 ```
-fpga4 (inet-p4lab-14) p1 --- measured flow --->|        |
-fpga1 (-11) p1 ---------- load --------------->| Tofino |---> fpga4 p2  (the congested egress queue)
-fpga2 (-12) p1 ---------- load --------------->|        |
-fpga3 (-13) p1 ---------- load --------------->|        |
+fpga4 (replica-s4) p1 --- measured flow --->|        |
+fpga1 (S2) p1 ---------- load --------------->| Tofino |---> fpga4 p2  (the congested egress queue)
+fpga2 (S1) p1 ---------- load --------------->|        |
+fpga3 (S3) p1 ---------- load --------------->|        |
 ```
 
 - The measured flow goes from fpga4's p1 to fpga4's p2, so both ends are stamped by one card's
@@ -54,8 +54,8 @@ fpga3 (-13) p1 ---------- load --------------->|        |
 - fpga1/2/3 each send line-rate load from their p1 to fpga4 p2's MAC: 3 x 100 Gb/s into one 100 Gb/s
   port, plus the measured flow.
 - `manifest.yaml` (here) puts fpga4:p1, fpga4:p2 and fpga1/2/3:p1 into one unicast domain
-  that forwards by destination MAC. Applying a manifest replaces the whole forwarding table, and SSR's
-  data domain uses fpga1/2/3:p1, so SSR is down during the measurement.
+  that forwards by destination MAC. Applying a manifest replaces the whole forwarding table, and Synsus's
+  data domain uses fpga1/2/3:p1, so Synsus is down during the measurement.
 - **Switch program**: fabric_qos_tc with `QOS_MODE=shared,deliver,tc`, the setting of every experiment
   since 2026-10-30. In shared mode every frame goes into queue 0 of its egress port, and queue 0 is
   capped at 2 MB (11364 cells of 176 B). A 1 KiB frame takes 6 cells, so the queue holds about 1894
@@ -68,7 +68,7 @@ fpga3 (-13) p1 ---------- load --------------->|        |
 ## 4. The packet
 
 A UDP/IPv4 frame. The measurement header is hopvar's `hopvar_hdr_v1`
-(`~/ncs-fabric/experiments/vartest/sources/hopvar_hdr.h`) with three changes:
+(`~/testbed-fabric/experiments/vartest/sources/hopvar_hdr.h`) with three changes:
 
 - `ts_count` (2 B) becomes `flow_id`. The switch appended hopvar's stamps at `ts_count`; nicmeas's
   points each have a fixed slot instead.
@@ -95,7 +95,7 @@ Offsets in the frame (all fields big-endian):
 | 124-127 | valid_bitmap: bit k = slot k written | taps (each sets its bit) |
 | 128- | payload filler, up to the frame length | generator |
 
-The default frame is 1024 B, the size of SSR's fragments since rev106.
+The default frame is 1024 B, the size of Synsus's fragments since rev106.
 
 A frame is ours if, at its first beat, the ethertype is 0x0800, the IP protocol is 17, the UDP
 destination port is `NM_UDP_PORT` and the magic matches. All four fields lie in the first beat.
@@ -181,8 +181,8 @@ dropped in the switch. The sample mask stays for higher rates.
   - Output: a CSV of the measured flow's records (nicprobe's columns), a report a second (segments,
     flows), `SUMMARY` and one `FLOW port= flow= arrived= received= lost= late=` line a flow seen;
     a load card prints `SUMMARY role=load flow= sent=`.
-- **`run.sh TAG SECONDS [LOAD_GBPS]`**: one run from -14, the load cards by ssh, in that order, into
-  `$SSR_RESULTS/nicmeas/<stamp>_<TAG>/` (meta.txt, meas.log, meas.csv, load_<host>.log).
+- **`run.sh TAG SECONDS [LOAD_GBPS]`**: one run from S4, the load cards by ssh, in that order, into
+  `$SYNSUS_RESULTS/nicmeas/<stamp>_<TAG>/` (meta.txt, meas.log, meas.csv, load_<host>.log).
 - **`host/nm_parts.py`**: segments from the CSV, as `np_parts.py`.
 - **`motiv_breakdown.py`** gets the nicmeas runs for the NIC and switch rows (idle and congested),
   next to the e15 host rows.
@@ -214,15 +214,15 @@ setup stands, and shows where the queue starts to build. Whether it goes into th
 
 ## 8. On the testbed (each step only with the author's go)
 
-1. Stop SSR (`ssrtb stop --bench`).
+1. Stop Synsus (`synsustb stop --bench`).
 2. Flash the nicmeas bitstream on fpga4, fpga1, fpga2 and fpga3 (`ops.fpga_flash`, about 23 min, cards
    in parallel).
 3. Apply `manifest.yaml`. Keep the qos setting `shared,deliver,tc`.
 4. Run idle, then congested: `nicmeas/run.sh idle 60`, then `nicmeas/run.sh congested 60 100`.
 5. Restore:
-   - flash rev110p back on fpga1/2/3 (fpga4 is not an SSR node);
+   - flash rev110p back on fpga1/2/3 (fpga4 is not a Synsus node);
    - apply `testbed/manifest.yaml`;
-   - `ssrtb deploy`, then `ssrtb up`;
+   - `synsustb deploy`, then `synsustb up`;
    - check that no nicmeas process is left on any host.
 
 ## 9. On the board, 2026-11-14
@@ -230,12 +230,12 @@ setup stands, and shows where the queue starts to build. Whether it goes into th
 Bitstream `build/nicmeas/fpga/build/rev/nicmeas_rev100.bit` (md5 63e3e69d..., build date 2026-11-14
 12:11:28 UTC, git 131b7e84 + the uncommitted nicmeas tree), WNS +0.044 / WHS +0.010 ns, the default
 build closed (no re-place); `nicmeas_rev100_timing_summary_routed.rpt` next to it. Flashed on fpga4,
-fpga1, fpga2, fpga3 with `ops.fpga_flash --fpgas ... --topo ssr-topo.yaml` (the manifest form refuses:
+fpga1, fpga2, fpga3 with `ops.fpga_flash --fpgas ... --topo synsus-topo.yaml` (the manifest form refuses:
 its rdma domain is not FPGAs): app 0x4E4D4501, Gen3 x16, no lane errors, BAR 2 16 MiB on all four.
 fpga4 keeps it (it replaces nicprobe there); fpga1/2/3 went back to rev110p the same afternoon
 (`testbed/manifest.yaml` names `fabric_basic`: applied from a copy with `p4: fabric_qos_tc`).
 
-Runs in `$SSR_RESULTS/nicmeas/`, measured flow 1024 B every 10 us (+0..1 us), records 1 in 2
+Runs in `$SYNSUS_RESULTS/nicmeas/`, measured flow 1024 B every 10 us (+0..1 us), records 1 in 2
 (`SAMPLE_LOG2=1`: at 1 in 1, ~95 k records/s through BAR 2 overflowed the FIFO by ~3 %; at 1 in 2
 the FIFO drops 0-1048 of 1.4-2.8 M records, more with load, latency-independent). Every load card
 sends back to back or at a fixed period (no jitter): the load is periodic, not bursty.
@@ -278,7 +278,7 @@ What it shows:
 
 Why: Section 2 breaks a frame's latency into Host, PCIe/DMA, NIC and Switch (the APSys paper's 2 x 2 CCDF). The
 generated flow never touches the host, so version 1 measured only NIC and Switch; the host's parts would have come
-from another experiment (e15's SSR stamps). Version 2 measures all four on one frame, in one run.
+from another experiment (e15's Synsus stamps). Version 2 measures all four on one frame, in one run.
 
 The frame: the measured frame's header, flags bit 4 (`NM_FLAG_HOST`), sent by an application (`host/nmhost.c`)
 through the kernel's UDP stack, UDP checksum 0 (`SO_NO_CHECK`: the card writes stamps into the payload).
@@ -335,12 +335,12 @@ measured flow alongside unaffected).
 
 Bitstream `build/nicmeas/fpga/build2/rev/nicmeas_rev101.bit` (VERSION 2, WNS +0.014). It was flashed on fpga4 and,
 for the load runs, on fpga1/2/3 (rev110p again afterwards). The switch used `manifest.yaml` for the first three runs. For the UDP host loads, a copy of
-`testbed/manifest.yaml` plus a domain of fpga4's two ports was used, so that SSR ran alongside. Runs are in
-`$SSR_RESULTS/nicmeas/20261114_*`: 171815_idle, 171936_congested (3 x 100 Gb/s into p2) and 180318_hostload_udp20_rev
+`testbed/manifest.yaml` plus a domain of fpga4's two ports was used, so that Synsus ran alongside. Runs are in
+`$SYNSUS_RESULTS/nicmeas/20261114_*`: 171815_idle, 171936_congested (3 x 100 Gb/s into p2) and 180318_hostload_udp20_rev
 (the host load, below). Every run is 60 s, with 1 KiB every 20 us
 (+0..2 us) and the first second dropped. In every run the tx and rx estimates of the relative clock agreed within
 4-5 ns, and the parts summed to the end-to-end time within 1-4 ns. The PHC -> REALTIME residual sd was 27 ns.
-Figure: `bench/scripts/motiv_host_ccdf.py` -> `$SSR_RESULTS/motivation/m_host_ccdf` (paper
+Figure: `bench/scripts/motiv_host_ccdf.py` -> `$SYNSUS_RESULTS/motivation/m_host_ccdf` (paper
 figures/motivation/m_host_ccdf.pdf). Since the second evening run (below) the figure's host load is the 512-B one
 in the measured flow's own direction (194234_hostload_udp512_5_fwd); the table keeps the 1514-B load it replaced.
 
@@ -397,7 +397,7 @@ Halves at idle (p50): host tx 2.6 us, host rx 9.4 us (the receiving thread's wak
   (19.4 Gb/s of payload sent, 16.4 received: the host drops the rest), on the NIC node's cores other than
   nmhost's. Its direction is p2 -> p1 (HL_DIR=rev). It shares the host, its cores and interrupts, PCIe and the
   card's DMA engine with the measured flow. It shares none of the NIC's queues: the measured frame leaves through
-  p1 and arrives through p2, while the load leaves through p2 and arrives through p1. That is SSR's two-port
+  p1 and arrives through p2, while the load leaves through p2 and arrives through p1. That is Synsus's two-port
   rule (protocol frames on one port, the host's traffic on the other). Host and PCIe/DMA grow by one to two
   decades in the tail. NIC and Switch are the idle run's to the ns. The measured flow lost 0.
 - The same load in the measured flow's own direction (p1 -> p2, run 180444_hostload_udp20_fwd) shares the
@@ -434,7 +434,7 @@ CPUS_AUX (node 1, physical cores). 512-B frames, 30 s a run, partition with the 
 The NIC's queueing moved to PCIe/DMA: at most 0.02 % of frames, <= 18 ns. 476 k is the most these four senders
 hold: 2.9 % of sends more than a period late, 0.03 % without transmit stamps; at 952 k nominal they reached ~680 k,
 22 % without stamps (each frame costs a send, two error-queue reads and a receive). Figure candidate
-`$SSR_RESULTS/motivation/m_host_ccdf_512` (Idle, Host load). The 1 KiB switch-congestion run is not comparable at
+`$SYNSUS_RESULTS/motivation/m_host_ccdf_512` (Idle, Host load). The 1 KiB switch-congestion run is not comparable at
 512 B (the NIC's store-and-forward is size-dependent: 631 vs 526 ns); a 512-B congestion run needs the load cards
 on the nicmeas bitstream.
 NIC variance: same-clock segments sd 0.8-4 ns; the two core <-> MAC clock crossings sd 13.4 each, correlated
@@ -442,13 +442,13 @@ NIC variance: same-clock segments sd 0.8-4 ns; the two core <-> MAC clock crossi
 
 ### 11.3 Switch congestion by iperf (2026-11-15; the author: the congestion's load may be iperf)
 
-No load card is reflashed: the ConnectX ports of gpu-01 / gpu-02 (rdma3 / rdma4, `ens5f1np1`) are `senders` of the
-nicmeas-host domain (one way, unicast into fpga4 p2; manifest copy beside SSR's domains, SSR running), and each runs
-iperf2 UDP (`-P 20 -b 10G -l 1472`, 1514-B frames; iperf2 because a UDP client needs no server, copied from -14) to
+No load card is reflashed: the ConnectX ports of S5 / S6 (rdma3 / rdma4, `ens5f1np1`) are `senders` of the
+nicmeas-host domain (one way, unicast into fpga4 p2; manifest copy beside Synsus's domains, Synsus running), and each runs
+iperf2 UDP (`-P 20 -b 10G -l 1472`, 1514-B frames; iperf2 because a UDP client needs no server, copied from S4) to
 177.0.4.99, a free address whose neighbour entry is fpga4 p2's MAC. ~70 Gb/s a host, ~140 Gb/s into the 100 Gb/s
-port. `run_host.sh` with `IPERF_HOSTS="inet-p4lab-gpu-01 inet-p4lab-gpu-02" STEER=1`.
+port. `run_host.sh` with `IPERF_HOSTS="replica-s5 replica-s6" STEER=1`.
 
-The frames that pass the queue (~100 Gb/s, ~8 Mpps) reach -14's kernel, which drops them (not a local address).
+The frames that pass the queue (~100 Gb/s, ~8 Mpps) reach S4's kernel, which drops them (not a local address).
 By default that load would share the measured flow's receive queue and run its softirqs on nmhost's cores (every
 mqnic vector of the card is affine to node 1; 8+ ksoftirqd at 100 %). `STEER=1` (`host/nm_rss.py`): the measured
 flow's RSS entry (Toeplitz, Corundum's fixed key: 177.0.4.1:5000 -> 177.0.4.2:6070 = entry 222 -> queue 30, vector
@@ -476,7 +476,7 @@ move to node 0. Under load node 1 then takes no NET_RX at all. The idle run it i
   identical runs: the first congestion run (111022) had 13 (host_rx p99.9 3.2 ms), the next two none; the first
   steered idle run (110931) had one (2.3 ms). A run with perf sched tracing on cores 1 and 5 (111332) carries
   the tracer's +2-3 us and is not used.
-- Figure `$SSR_RESULTS/motivation/m_host_ccdf_512` = Idle 111748, Switch congestion 111433, Host load 215848.
+- Figure `$SYNSUS_RESULTS/motivation/m_host_ccdf_512` = Idle 111748, Switch congestion 111433, Host load 215848.
 
 ## 10. Open points
 
@@ -554,12 +554,12 @@ constraint missed that name. Fix: DONT_TOUCH on the four crossing source registe
 build7 (ExtraTimingOpt) +0.107, all constraints met, the Gray bus skew 1.55 of 3.10 ns over 12 endpoints.
 `build/nicmeas/fpga/build7/rev/nicmeas_rev102.bit` is on fpga4 (flashed 14:17).
 
-Runs `$SSR_RESULTS/nicmeas/20261116_14*_v3_*`, 1 KiB, 60 s each: normal (`STEER=1`), busy host (`THREADS=4
+Runs `$SYNSUS_RESULTS/nicmeas/20261116_14*_v3_*`, 1 KiB, 60 s each: normal (`STEER=1`), busy host (`THREADS=4
 PERIOD_NS=8000 JITTER_NS=800`, 476 k frames/s), congested (`IPERF_HOSTS` = the GPU servers, `STEER=1`).
 - A/B on the same 2.86 M frames: old copy - new clock sd 13.4 ns, -48..+48 ns, at both if taps.
 - NIC part: normal 609-659 ns (sd 6; was 553-717 on rev101), busy host 607-671, congested 623-678 (median +14 ns:
   frames behind 1514-B iperf frames in the receive FIFO, section 11.3). Switch 1150-1207 ns idle, 157.8 us congested.
-- Draft figure `$SSR_RESULTS/motivation/m_host_ccdf_v3` (not in the paper: the busy-host load is nmhost's own
+- Draft figure `$SYNSUS_RESULTS/motivation/m_host_ccdf_v3` (not in the paper: the busy-host load is nmhost's own
   frames, not the paper figure's iperf3 512-B load, and the congestion comes from iperf, not the load cards).
 - Longer reruns the same afternoon (the author: 60 s is too short for the host's tail, one stall a minute):
   `20261116_161142_v3_normal_300`, `_161806_v3_congested_300`, `_162413_v3_busy_120` (120 s: 12 GB of CSV). Host > 1 ms
@@ -574,7 +574,7 @@ PERIOD_NS=8000 JITTER_NS=800`, 476 k frames/s), congested (`IPERF_HOSTS` = the G
   each, plain frames of the measured length, no stamps, no record (`run_host.sh LOAD_THREADS / LOAD_PERIOD_NS`). The
   busy host = `THREADS=1 LOAD_THREADS=3 LOAD_PERIOD_NS=7000` (408 k load frames/s + the idle run's 47.6 k measured
   ones): the measured flow is the idle run's own. Runs `20261116_17*_v3_{normal,busy,congested}_600`, 10 min each.
-- The raw per-frame data of every earlier run was deleted the same day (43 GB; `$SSR_RESULTS/nicmeas/
+- The raw per-frame data of every earlier run was deleted the same day (43 GB; `$SYNSUS_RESULTS/nicmeas/
   README_raw_removed.txt`); meta, logs and parts.txt remain.
 - **Paper Fig. 3, final runs (2026-11-16 evening)**: `171302_v3_normal_600`, `175107_v3_busy_steer_600` (STEER=1
   THREADS=1 LOAD_THREADS=3 LOAD_PERIOD_NS=7000), `180402_v3_congested_600_t1`: 600 s each, one measured flow, the same
@@ -607,13 +607,13 @@ each run (the same within sampling noise). 215325's raw data deleted.
 **Why.** Sections 11-12 sent and received on one card's two ports, so every stamp came from one PHC. The paper's
 Section 2 measures a message between two servers whose NICs PTP synchronises; Fig. 4 is remeasured that way.
 
-**Path.** nmhost on inet-p4lab-14 sends out of fpga4 p1 (nicmeas rev102), the switch (domain `nicmeas-x`, unicast:
-fpga4:p1, fpga5:p1; senders rdma1:p2, rdma4:p2 for congestion) takes the frames to fpga5 p1 on inet-p4lab-gpu-01
+**Path.** nmhost on replica-s4 sends out of fpga4 p1 (nicmeas rev102), the switch (domain `nicmeas-x`, unicast:
+fpga4:p1, fpga5:p1; senders rdma1:p2, rdma4:p2 for congestion) takes the frames to fpga5 p1 on replica-s5
 (nicmeas rev102, flashed 2026-11-24 over rev109p). The card stamps are as before, only now the transmit taps are
 fpga4's and the receive taps fpga5's.
 
-**Clocks.** fpga4:p2 and fpga5:p2 join `ssr-ctl`; a slave-only ptp4l on each (`-H -2 -s --logSyncInterval=-7
---step_threshold=0.0000005 --uds_address=/var/run/ptp4l-nm`, started by hand in netns fpgaN_p2) follows SSR's
+**Clocks.** fpga4:p2 and fpga5:p2 join `synsus-ctl`; a slave-only ptp4l on each (`-H -2 -s --logSyncInterval=-7
+--step_threshold=0.0000005 --uds_address=/var/run/ptp4l-nm`, started by hand in netns fpgaN_p2) follows Synsus's
 grandmaster fpga2:p2 through the switch's transparent clock. Host, PCIe/DMA and NIC halves each stay on one host
 and one card; only Switch = t_hw_rx (fpga5's PHC) - t_hw_tx (fpga4's PHC) spans two clocks, so it carries the PTP
 error (the paper's point, Fig. 3).
@@ -624,38 +624,38 @@ files back, then `host/nm_join.py` joins tx.csv and rx.csv by seq into host.csv 
 host.log). `nm_host_parts.py` recognises a cross-host run by tx_clk.csv: each card's relative -> PHC offset from its
 own side (the sender's from the transmit side, its p10 printed as a check), each host's PHC -> REALTIME map from
 its own clock samples; total = the parts' sum (the two hosts' REALTIME clocks are not synchronised). The
-single-host path gives the 2026-11-16 numbers unchanged. STEER on the receiver: gpu-01 is one NUMA node (EPYC
+single-host path gives the 2026-11-16 numbers unchanged. STEER on the receiver: S5 is one NUMA node (EPYC
 16C/32T): the measured queue's interrupt on RX_IRQ_CPU, the load queues' on LOAD_IRQ_CPUS.
 
-**On the board, 2026-11-24.** 600 s each, 1 KiB every 20 us; runs in `$SSR_RESULTS/nicmeas/20261124_*_x_*` (the
-large ones are symlinks into /local/yukema: the root file system filled up during the runs, ~13 GB a run).
+**On the board, 2026-11-24.** 600 s each, 1 KiB every 20 us; runs in `$SYNSUS_RESULTS/nicmeas/20261124_*_x_*` (the
+large ones are symlinks into a local disk: the root file system filled up during the runs, ~13 GB a run).
 Both PHCs locked to fpga2 within rms 6-7 ns, path delay ~395 ns (transparent clock on).
 - Host unloaded (`020003_x_unloaded2_600`, STEER=1): 0 lost; Host p50 / p99.9 / max 13.0 / 21.3 / 390 us, PCIe/DMA
   9.9 / 18.1 / 251 us, NIC 626 (602..661) ns, Switch 1172 (sd 7) ns = the single-host 1174 (sd 6): PTP adds a few ns.
-  The first unloaded run (`001643`) had two receive stalls on gpu-01 at 228 s (~100 ms and ~30 ms, 3207 frames > 1 ms,
-  434 lost; no clock step in the samples), another user's VS Code / Claude on gpu-01: not used.
-- Switch congested (`003302_x_congested_600`, iperf2 from -13 rdma1 and gpu-02 rdma4, 70-82 Gb/s each): 39.2 %
+  The first unloaded run (`001643`) had two receive stalls on S5 at 228 s (~100 ms and ~30 ms, 3207 frames > 1 ms,
+  434 lost; no clock step in the samples), another user's VS Code / Claude on S5: not used.
+- Switch congested (`003302_x_congested_600`, iperf2 from S3 rdma1 and S6 rdma4, 70-82 Gb/s each): 39.2 %
   lost in the full queue (single host 26 %), Switch 157.9 us, NIC +15 ns.
 - Host busy, level 3 (`013053_x_busy_l3m_600`: 3 load flows every 5 us, measured and load on the same cores, load IRQs on
-  the measured one's; memhog on -14's node-1 cpus but 21 and on gpu-01's 8-12,14-31): 79 lost; the sender ran 1069 s
+  the measured one's; memhog on S4's node-1 cpus but 21 and on S5's 8-12,14-31): 79 lost; the sender ran 1069 s
   (every frame late); Host p99.9 1.05 ms, PCIe/DMA p50 / p99.9 209 us / 2.85 ms (single host 2.3 ms / 1.58 / 9.0 ms);
   NIC and Switch = unloaded. Without memhog (`004710_x_busy_l3_600`) the receiver alone took 4x the single host's load
   (the sender no longer shares its host) and dropped 15 % of it.
-- Figure `$SSR_RESULTS/motivation/m_host_ccdf` (the single-host version kept in `motivation/singlehost_20261116/`).
+- Figure `$SYNSUS_RESULTS/motivation/m_host_ccdf` (the single-host version kept in `motivation/singlehost_20261116/`).
 
 Pitfalls: (1) a receiver that listened a fixed time stopped before a late sender (now `--listen-s` and SIGINT from
-run_x.sh); (2) run_x.sh cleans up by process name (pkill nmhost / memhog on gpu-01): never run two at once, a finishing
-run killed the next one's receiver (`*_INVALID_*`); (3) an interrupted run can leave gpu-01's mqnic IRQs pinned
+run_x.sh); (2) run_x.sh cleans up by process name (pkill nmhost / memhog on S5): never run two at once, a finishing
+run killed the next one's receiver (`*_INVALID_*`); (3) an interrupted run can leave S5's mqnic IRQs pinned
 (the default is 0-31).
 
 **nmhost's own stall, found and fixed 2026-11-25.** Every run above (and the single-host runs of sections 11-12) carries
 a stall of nmhost's receiving thread: its records (calloc'd, 80 B each) were faulted in during the run, and every
 2016 pages (8 MB = ~103k records, every 2.17 s at 47.6k frames/s) the thread refilled its per-cpu page list from the
-zone in one go under the zone lock (ftrace on gpu-01: 2016 x `mm_page_alloc_zone_locked percpu_refill=1` by nmhost
+zone in one go under the zone lock (ftrace on S5: 2016 x `mm_page_alloc_zone_locked percpu_refill=1` by nmhost
 on cpu 11, 860 us with tracing on). The frames waiting meanwhile read 150-400 us of Host, ~13 frames a stall: it set
 Host's p99.99 (160-210 us) and part of the maximum. Evidence before the trace: the period scaled with the frames
 received, not with time (2.17 s unloaded, 3.6 s at the congested run's 61 % delivery); a spinning probe on idle
-gpu-01 cores showed no 2.17-s period. nmhost now writes one byte a page of both record arrays before READY
+S5 cores showed no 2.17-s period. nmhost now writes one byte a page of both record arrays before READY
 (`prefault`; a memset does not do it: GCC folds malloc + memset(0) into calloc). Test runs: 20261125_165348
 (memset, folded: period still there), 20261125_170039 (60 s with the trace), 20261125_170320 (prefault): Host
 p99.99 35.7 us, max 139 us, 5 stalls > 100 us in 200 s, no period. Fig. 4 is remeasured with it
@@ -664,18 +664,18 @@ up to 0.5 ms; RSS / IRQ affinity just set): nm_host_parts.py `--skip-s` (default
 
 **Fig. 4 remeasured with the fix (2026-11-25).** Three unloaded, two congested, one busy run, 600 s each, 5-min quiet
 gaps, busy last; `nm_host_parts.py --skip-s 10`. Unloaded (r1 / r2 / r3): Host p99.99 106 / 49 / 50 us, max 386 /
-5536 (one sender-side stall on -14) / 221 us; PCIe/DMA p99.99 24.2 / 21.8 / 22.0 us, max 207 / 464 / 378 us (the
-maxima are single rare events: skipping 60 or 120 s changes nothing). r1's higher Host p99.99 is gpu-01's own 10.24-s
+5536 (one sender-side stall on S4) / 221 us; PCIe/DMA p99.99 24.2 / 21.8 / 22.0 us, max 207 / 464 / 378 us (the
+maxima are single rare events: skipping 60 or 120 s changes nothing). r1's higher Host p99.99 is S5's own 10.24-s
 periodic stall (~320 us; also seen on an idle core with nothing of ours running). Congested (r1 / r2): 40.5 / 39.4 %
 lost, Host p99.99 29 / 28 us, PCIe/DMA p99.99 32.9 / 23.9 us (r1 has a cluster of receive stalls in its last minute).
 Busy: 0 lost; Host p99.9 1.59 ms, PCIe/DMA p50 / p99.9 174 us / 3.0 ms. The figure uses the run with the median tails
 of each condition: `20261125_175152_x_pf_unloaded_r3_600`, `183210_x_pf_congested_r2_600`, `185115_x_pf_busy_l3m_r1_600`,
 NIC queueing by `--idle` r3 (`parts_qdma.npz`), `motiv_host_ccdf.py ... --colors 0 1 3 --xlabels --on-top 0`. The
-2026-11-24 version is kept in `$SSR_RESULTS/motivation/crosshost_20261124/`.
+2026-11-24 version is kept in `$SYNSUS_RESULTS/motivation/crosshost_20261124/`.
 
-**Fig. 4 on two Xeons, -14 -> -11 (2026-11-25 evening; the author: no GPU server; THE PAPER'S FIG. 4 SINCE).** On gpu-01
-the congested run's tails stayed below the unloaded run's (gpu-01's idle-time periodic interrupts set the unloaded
-tail; the congested receiver is busier and sleeps less). The receiver moved to fpga1 on -11 (Xeon Gold 5317, like
+**Fig. 4 on two Xeons, S4 -> S2 (2026-11-25 evening; the author: no GPU server; THE PAPER'S FIG. 4 SINCE).** On S5
+the congested run's tails stayed below the unloaded run's (S5's idle-time periodic interrupts set the unloaded
+tail; the congested receiver is busier and sleeps less). The receiver moved to fpga1 on S2 (Xeon Gold 5317, like
 the sender): fpga1 flashed with nicmeas rev102 for the runs and back to rev110p after; `run_x.sh RX=fpga1` (receive
 cores 15/17/19/21, aux 23, the measured flow's IRQ 13, load IRQs on 25..39; iperf destination `${RX_IP%.1}.99`);
 switch `manifest_nmx11` (nicmeas-x = fpga4:p1 + fpga1:p1, senders rdma1:p2 + fpga2:p1), fpga4:p2 PTP grandmaster for
@@ -684,20 +684,20 @@ fpga1:p2. One 200-s run a condition (`--skip-s 10`): `20261125_204158_x_x11_unlo
 26.7 / 54.7 / 220 us. Congested: 49.6 % lost, Host p99.9 / p99.99 170 / 187 us, PCIe/DMA p99.99 90 us, Switch 157.9 us,
 NIC +16 ns. Busy: 0.04 % lost, Host p99.9 549 us, PCIe/DMA p50 / p99.9 / max 1.88 / 15.4 / 24 ms (memhog saturates the
 receiver's NUMA node, where the NIC's DMA writes go). NIC 625 ns (602-659) unloaded and busy; Switch 1171 ns. The
-unloaded Host tail has a ~80-us step at ~1e-3, probably C6 wake-up (-11's C6 exit latency 170 us, heavily used;
-gpu-01's receive cores only reach C1): not verified. Figure: `motiv_host_ccdf.py ... --exp motivation_x11` (same
-options as above); the gpu-01 version stays in `$SSR_RESULTS/motivation/`.
+unloaded Host tail has a ~80-us step at ~1e-3, probably C6 wake-up (S2's C6 exit latency 170 us, heavily used;
+S5's receive cores only reach C1): not verified. Figure: `motiv_host_ccdf.py ... --exp motivation_x11` (same
+options as above); the S5 version stays in `$SYNSUS_RESULTS/motivation/`.
 
 **Busy host at line rate and at high load (2026-11-26 night; the author: the paper's setup has Server 1 sending at line
 rate).** fpga1 back on nicmeas rev102 (23:43-00:07), switch `manifest_nmx11`, ptp4l by hand as before. Rate check
 first (fpga1 on rev110p, iperf2 UDP 1472 B, one thread a flow, fpga4:p1 -> fpga1:p1): the sender reaches the wire's
-line rate with 16 threads (97.8 Gb/s on the wire, ~0.6 Mpps a thread), -11's kernel takes at most ~51 Gb/s (from
+line rate with 16 threads (97.8 Gb/s on the wire, ~0.6 Mpps a thread), S2's kernel takes at most ~51 Gb/s (from
 ~30 Gb/s on, frames drop in the card's receive queues before the host: few softirq cores, every mqnic vector on
 NUMA node 1's 24 cores). The busy runs: the l3m busy run's settings (3 nmhost load flows, measured and load on one
-core each side, memhog on the receiver's node-1 cores) plus `IPERF_HOSTS=inet-p4lab-14:enp202s0np0:fpga4_p1` (run_x.sh
-now runs a host that is this host locally, `IPERF_CPUS` pins the clients) to -11's port (.99, dropped at IP), but
-memhog OFF on the sender (with it 16 flows gave 74 Gb/s and 24 flows 76 Gb/s while -11's receive collapsed: 68 %
-of the measured frames lost) and -11's load interrupts on 25..39 (on the measured flow's core 13, 65 % lost).
+core each side, memhog on the receiver's node-1 cores) plus `IPERF_HOSTS=replica-s4:enp202s0np0:fpga4_p1` (run_x.sh
+now runs a host that is this host locally, `IPERF_CPUS` pins the clients) to S2's port (.99, dropped at IP), but
+memhog OFF on the sender (with it 16 flows gave 74 Gb/s and 24 flows 76 Gb/s while S2's receive collapsed: 68 %
+of the measured frames lost) and S2's load interrupts on 25..39 (on the measured flow's core 13, 65 % lost).
 Runs: `20261126_001610_x_x11_busy_line_200` (16 x iperf, 90.6 Gb/s payload median = ~95 on the wire + nmhost's
 load = the line rate; 801 measured frames lost of 9.52 M) and `20261126_002318_x_x11_busy_high_200` (4 x 7.5G =
 28.0 Gb/s; 3016 lost). Parts (`--skip-s 10 --idle` the unloaded run): line rate Host p50 / p99.9 / max 40 us / 4.5 ms /
@@ -708,15 +708,15 @@ congested run; Switch +22 ns (1193). High load: Host 52 us / 2.5 ms, PCIe/DMA 1.
 offset from its own transmit side (median of CMAC tx - direct tap - C_TX), which holds only while nothing queues
 inside the CMAC; at line rate it moved by 115 ns and every NIC transmit read 115 ns short (1.3 % below the idle
 minimum). nm_host_parts.py now takes the idle run's sender offset when `--idle` is given (the offset is the same to
-the ns across runs and hours: -702294714 on fpga4 on 11-25 and 11-26). Figures `$SSR_RESULTS/motivation_x11_line/`
+the ns across runs and hours: -702294714 on fpga4 on 11-25 and 11-26). Figures `$SYNSUS_RESULTS/motivation_x11_line/`
 and `motivation_x11_high/` (same options as above); not in the paper yet.
 
-Since 2026-11-26 the paper's Fig. 4 busy curve is the line-rate run (20261126_001610_x_x11_busy_line_200; figure from ~/ssr-results/motivation_x11_line).
+Since 2026-11-26 the paper's Fig. 4 busy curve is the line-rate run (20261126_001610_x_x11_busy_line_200; figure from ~/synsus-results/motivation_x11_line).
 
 **1024-B load frames (2026-11-26 morning; the 15 ns of the receive FIFO checked)**: the interface's rx FIFO is store-and-
 forward (`rx_fifo`, FRAME_FIFO 1) and passes a stored frame on at 128 Gb/s; a frame arriving back to back behind a
 longer one is stored before the longer one has left (1514 B out in 96 ns, a 1 KiB frame in in 84 ns) and waits the
-difference (~12 ns + cycles). With load frames of the measured length the wait must vanish. Runs (-14 -> -11, as the
+difference (~12 ns + cycles). With load frames of the measured length the wait must vanish. Runs (S4 -> S2, as the
 1514-B ones, iperf2 `IPERF_LEN=982` = 1024-B frames): congested 20261126_103203_x_x11_congested_1k_200 (38 % of the
 measured flow lost, switch 161.3 us): rx sync -> if 101 p50 (1514-B load 115, idle 100), NIC 627 (idle 625, 1514-B load
 641), nic_rx 344 = idle. Busy 103820_x_x11_busy_line_1k_200: the kernel reaches only ~63 Gb/s of 982-B datagrams with 16
@@ -726,32 +726,32 @@ All-MTU set (2026-11-26 late morning; measured frames 1514 B, load 1514 B; parts
 unloaded 20261126_104540_x_x11_unloaded_mtu_200: NIC 730 (709-762), Switch 1171, Host 11.8 / p99.9 20 us, PCIe/DMA
 10.5 / 27.5 us. Congested 110902_x_x11_congested_mtu_b_200: NIC 732 (+2; nic_rx 385 vs 383: equal frame lengths, no
 wait in the rx FIFO), Switch 157.9 us, 51.6 % lost. The first congested attempt (105232) had the receiver's PCIe/DMA at
-p50 28 us / p99 1.7 ms for the whole run (a backlog on -11's measured queue, cause not found; the repeat 5 min later is
+p50 28 us / p99 1.7 ms for the whole run (a backlog on S2's measured queue, cause not found; the repeat 5 min later is
 normal: 9.7 / 30 us): not used. Busy at line rate 105835_x_x11_busy_line_mtu_200 (iperf 88.3 Gb/s payload + nmhost's
 load): NIC 756 (nic_tx pinned at the idle segment maxima 371 vs 347 median = the rule's lower bound; nic_rx 385 +2),
 transmit queueing in 99.9 % (max 1430 ns, in PCIe/DMA), Switch 1195 (+24), PCIe/DMA p50 764 us / p99.9 4.0 ms. Figure
-$SSR_RESULTS/../motivation_x11_mtu/m_host_ccdf (~/ssr-results/motivation_x11_mtu).
+$SYNSUS_RESULTS/../motivation_x11_mtu/m_host_ccdf (~/synsus-results/motivation_x11_mtu).
 
-Since 2026-11-26 (noon) the paper's Fig. 4 = the all-MTU set (unloaded 104540, congested 110902, busy 105835; figure ~/ssr-results/motivation_x11_mtu); Fig. 5 / Table 1 = hopvar 1400 B.
+Since 2026-11-26 (noon) the paper's Fig. 4 = the all-MTU set (unloaded 104540, congested 110902, busy 105835; figure ~/synsus-results/motivation_x11_mtu); Fig. 5 / Table 1 = hopvar 1400 B.
 Busy at ~90 % of line rate (2026-11-26 noon, the author: approach the line rate, do not exceed it): MTU set, iperf2 16 x
 4.5G (77.3 Gb/s payload = 80.8 on the wire) + nmhost's 3 load flows 7.4 + the measured 0.6 = ~89 Gb/s on fpga4 p1;
 run 20261126_113508_x_x11_busy90_mtu_200: transmit queueing in 76 % of frames (p50 60 ns, p99 890, max 1427 ns, in
 PCIe/DMA), NIC 751 (710-787; nic_tx 366, nic_rx 385), Switch 1175 (+4), Host p50 75 us / p99.9 5.9 ms, PCIe/DMA p50
-1.13 ms / p99.9 4.5 ms; 0.18 % of the measured flow lost. Figure ~/ssr-results/motivation_x11_mtu90. (16 x 4.9G gave
+1.13 ms / p99.9 4.5 ms; 0.18 % of the measured flow lost. Figure ~/synsus-results/motivation_x11_mtu90. (16 x 4.9G gave
 84.1 Gb/s payload = ~96 %.)
 **The median rule (2026-11-26, the author)**: `nm_host_parts.py --keep median` (now the default): a NIC segment that took
 longer than its idle maximum queued; it keeps the idle MEDIAN of that segment in the NIC and the rest goes to PCIe/DMA
 (the 2026-11-14 rule, `--keep max`, kept the idle maximum, so every queued stage sat at its upper end and the busy host's
 NIC read ~20 ns high: 751 vs 730). npz `parts_qmed.npz`. Paper Fig. 4 since then = unloaded 104540, congested 110902,
 busy 113508 (89 % of line rate), median rule: NIC 730 / 732 / 732 p50, 709-773 ns over all three; Switch 1171 / 157.9 us
-/ 1175. Figure ~/ssr-results/motivation_x11_mtu90_qmed.
+/ 1175. Figure ~/synsus-results/motivation_x11_mtu90_qmed.
 **Busy curve back to line rate (2026-11-26 afternoon, the author)**: under the median rule the line-rate run 105835 reads
 NIC 731 (713-772; transmit queueing in 99.9 %, max 1455 ns, in PCIe/DMA), Switch 1195 (+24), Host p50 / p99.9 34.5 us /
 4.9 ms, PCIe/DMA 764 us / 4.0 ms, 137 of 9.52 M measured frames lost (89 % run: 0.18 %). Paper Fig. 4 = unloaded 104540,
-congested 110902, busy 105835, median rule (NIC 709-772 ns over all three); figure ~/ssr-results/motivation_x11_line_qmed.
+congested 110902, busy 105835, median rule (NIC 709-772 ns over all three); figure ~/synsus-results/motivation_x11_line_qmed.
 **Unloaded at 1 Gb/s (2026-11-26 afternoon, the author: the text says 1 Gbps)**: 20261126_134438_x_x11_unloaded_mtu_1g_200
 (PERIOD_NS 11300 + 0..2000 = 12.3 us mean, 16.26 M frames in 200 s = 1.00 Gb/s on the wire, 0 lost). Idle segment medians
 equal the 0.6-Gb/s run's to the ns (receive max 163 vs 162), so the congested and busy parts do not change. Unloaded: Host
 p50 / p99.9 / max 7.7 / 13.4 us / 2.27 ms, PCIe/DMA 8.5 / 22.5 / 123 us (faster than at 0.6 Gb/s: 11.8 / 20, 10.5 / 27.5),
 NIC 730 (708-762), Switch 1172. Paper Fig. 4 = unloaded 134438, congested 110902, busy 105835, median rule against 134438
-(npz parts_qmed1g.npz); NIC 708-772 ns; figure ~/ssr-results/motivation_x11_1g_qmed.
+(npz parts_qmed1g.npz); NIC 708-772 ns; figure ~/synsus-results/motivation_x11_1g_qmed.

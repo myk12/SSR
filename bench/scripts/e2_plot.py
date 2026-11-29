@@ -9,7 +9,7 @@ period is decoupled from the payload period, the latency it costs is the
 payload period's and nothing else.
 
 Every round length T is one run in results/e2_round_length (runs.py), taken with
-ssr.cfg at that round: rT_sweep (sweep.sh e2_round_length/rT_sweep 20 10 20 ...
+synsus.cfg at that round: rT_sweep (sweep.sh e2_round_length/rT_sweep 20 10 20 ...
 90 99 110). Each T found there is plotted, from the newest run of its tag. Two
 figures and a table, into results/e2_round_length/ (end-to-end latency only, as
 E1: the parts of a commit are E3's):
@@ -28,7 +28,7 @@ E1 (2026-10-13) uses this script with --exp e1_configs --name e1 and three optio
   --optimal-us US draws the optimal system instead of the bare bound: flat at the lowest latency a
                   commit can have on this testbed, vertical at the port-saturation bound.
                   The floor is the parts a commit cannot avoid, measured on rev107 (2 us,
-                  D = 2, E2's breakdown and ssrctl's hop split): host TX 1.50 + the
+                  D = 2, E2's breakdown and synsusctl's hop split): host TX 1.50 + the
                   fragment's hop 1.87 + the control frame's hop 1.61 + the evaluation
                   0.21 + host RX 0.50 = 5.69 us. What it leaves out is waiting for the
                   round (window, payload period, deadline) and queueing.
@@ -37,7 +37,7 @@ E1 (2026-10-13) uses this script with --exp e1_configs --name e1 and three optio
                   configuration at these loads (%% of each configuration's capacity).
 
 --tags names the runs instead (e.g. the 1 KiB ladder 1k_r2000d2 1k_r4000d1 ...,
-2026-10-12), each with its pipeline depth from the run's ssr.cfg (pipe_depth,
+2026-10-12), each with its pipeline depth from the run's synsus.cfg (pipe_depth,
 default 1) in the legend; --name changes the output stem (default e2).
 """
 import argparse, glob, os, re
@@ -52,7 +52,7 @@ ap.add_argument("--ymax", type=float, default=100.0,
                 help="latency axis limit (us); a curve past it runs off the top, as overloaded points of short rounds do")
 ap.add_argument("--tags", nargs="+", help="these runs (tags) instead of every rT_sweep")
 ap.add_argument("--name", default="e2", help="stem of the figures and table")
-ap.add_argument("--exp", default="e2_round_length", help="the experiment directory under $SSR_RESULTS")
+ap.add_argument("--exp", default="e2_round_length", help="the experiment directory under $SYNSUS_RESULTS")
 ap.add_argument("--optimal-us", type=float, help="draw the optimal system (see the header) with this latency floor")
 ap.add_argument("--no-offset", action="store_true", help="legends without the control-frame offset x")
 ap.add_argument("--table-loads", type=int, nargs="+", help="loads (%%) of NAME_latency_table")
@@ -140,7 +140,7 @@ at = [(r["round"] / 1000, next((p for p in r["pts"] if p["load"] == a.load), Non
 at = [(T, p) for T, p in at if p and not p["saturated"] and p["nodes"]]
 xs = [T for T, _ in at]
 for key, stat, name in (("mean", "mean", "mean"), ("p999_worst", "p999", "p99.9"), ("max_worst", "max", "max")):
-    fs.line(ax, xs, [p[key] for _, p in at], "SSR", stat, label=name)
+    fs.line(ax, xs, [p[key] for _, p in at], "Synsus", stat, label=name)
 ax.set_xticks(xs)
 ax.set_xticklabels(["%g" % x for x in xs])
 ax.set_xlim(0, max(xs) * 1.06)

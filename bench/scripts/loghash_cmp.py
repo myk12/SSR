@@ -3,7 +3,7 @@
 
     loghash_cmp.py RUN_DIR [LOAD ...]
 
-ssr-bench --loghash (sweep.sh LOGHASH=1) writes, per block of 4096 rounds, the number of rounds the node
+synsus-bench --loghash (sweep.sh LOGHASH=1) writes, per block of 4096 rounds, the number of rounds the node
 committed and a CRC32C over them: each round's id and counts, then every node's committed pieces in node order
 (its own from its proposal ring, the peers' from its payload ring). A block every node committed the same rounds
 of must have one CRC on all of them; a node that missed rounds (a halt) has another count there, and a block

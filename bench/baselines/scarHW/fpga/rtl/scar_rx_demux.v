@@ -5,7 +5,7 @@
 /*
  * scar_rx_demux - the parser's front (paper, Fig. 2a): IPv4 / UDP to port
  * 6060 goes to the consensus engine, everything else to the host's DMA path
- * untouched. ssr_rx_demux's shape (route decided on the first beat, held to
+ * untouched. synsus_rx_demux's shape (route decided on the first beat, held to
  * tlast, no registers on the data path), as in the Waverunner baseline.
  * Disabled (i_enable low), every frame goes to the host.
  */

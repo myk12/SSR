@@ -1,10 +1,10 @@
-# Mu (OSDI'20, github.com/LPD-EPFL/mu) on the SSR testbed's RDMA hosts
+# Mu (OSDI'20, github.com/LPD-EPFL/mu) on the Synsus testbed's RDMA hosts
 
 Mu's own code and benchmarks (crash-consensus, demo/using_conan_fully: `main-st`
 throughput, `main-st-lat` latency), unchanged in protocol. Hosts: process 1 (the
-leader) inet-p4lab-14 mlx5_1, 2 inet-p4lab-gpu-01 rocep66s0f1, 3 inet-p4lab-gpu-02
-mlx5_1 (ssr-topo.yaml rdma2/3/4, 177.2.N.1); the registry is memcached on
-177.2.2.1:9999, run on -14.
+leader) replica-s4 mlx5_1, 2 replica-s5 rocep66s0f1, 3 replica-s6
+mlx5_1 (synsus-topo.yaml rdma2/3/4, 177.2.N.1); the registry is memcached on
+177.2.2.1:9999, run on S4.
 
 ## What was changed in Mu (`mu.patch`, against b55b968; `fetch.sh` clones and applies it)
 
@@ -39,7 +39,7 @@ mlx5_1 (ssr-topo.yaml rdma2/3/4, 177.2.N.1); the registry is memcached on
   a run must end before the log is full (run_ol.sh cuts a point to 70 % of it); E14's hour is 40 runs at 24 GiB.
   main-ol `MU_SERIES=FILE`: the leader's own requests per ms (committed / rejected) and a `SCHEDULE t0_raw_ns=` line;
   run_ol.sh `SERIES=1` writes them with (raw, PHC) pairs from scripts/raw_phc_pairs.py (root: the PHC).
-* `main-ol` (demo, added): Mu driven open loop for the SSR evaluation (E1), see its
+* `main-ol` (demo, added): Mu driven open loop for the Synsus evaluation (E1), see its
   header; `./run_ol.sh` runs the load ladder.
 * Build only: gcc 10 profiles (were gcc 7), two missing includes, -Wnoexcept
   dropped from the warning set (warnings are errors).
@@ -52,10 +52,10 @@ source env.sh            # conan 1.66 in bench/build/mu/local/venv, cache local/
                          # libmemcached, numactl unpacked from Debian 11 .debs into local/root
 cd ../../build/mu/mu && make CONAN_PROFILE=$PWD/conan/profiles/gcc-release.profile CC=gcc CXX=g++ crash-consensus
 cd crash-consensus/demo && ./using_conan_fully/build.sh gcc-release
-memcached -p 9999 -l 177.2.2.1 -U 0 &          # on -14
+memcached -p 9999 -l 177.2.2.1 -U 0 &          # on S4
 ./run_st.sh main-st-lat 64 1 TAG         # -> bench/build/mu/results/TAG/dump-st-64-1.txt (ns per proposal)
 ./run_st.sh main-st 64 8 TAG             # -> "Replicated N commands ... in T ns" in node1.log
 ```
 
-Built on -14 (Debian 11); the binaries run on the GPU servers (Debian 13) with
+Built on S4 (Debian 11); the binaries run on the GPU servers (Debian 13) with
 LD_LIBRARY_PATH=bench/build/mu/local/root/usr/lib/x86_64-linux-gnu (env.sh).

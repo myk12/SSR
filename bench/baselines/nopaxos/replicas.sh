@@ -6,7 +6,7 @@
 # address so the replica can bind it), pinned to one core, as root (netns).
 # The GPU servers (Debian 13) lack two of the binary's libraries
 # (libprotobuf.so.23, libcrypto.so.1.1): bench/build/nopaxos/compat-lib has the copies from
-# inet-p4lab-14, used through LD_LIBRARY_PATH; nothing is installed on the hosts.
+# replica-s4, used through LD_LIBRARY_PATH; nothing is installed on the hosts.
 # Root cannot read the NFS tree (root squash; the experiment is not world-
 # readable), so `start` first copies the binary, the config and compat-lib to
 # /var/tmp/$USER/nopaxos/ on each host and runs from there.
@@ -17,7 +17,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 NB=$(realpath -m "$HERE/../../build/nopaxos")      # NOPaxos's products: bench/build/nopaxos
 CONF=$HERE/cluster.conf
 # N (default 3, 2026-10-23: the scalability runs): the first N replicas of REPLICAS below. For N > 3 the
-# config (f = (N-1)/2) and a copy of ssr-topo.yaml whose nopaxos.replicas name those N cards (the switch's
+# config (f = (N-1)/2) and a copy of synsus-topo.yaml whose nopaxos.replicas name those N cards (the switch's
 # multicast group) are generated into bench/build/nopaxos/; the clients stay on the first three hosts.
 N=${N:-3}
 BIN=$NB/NOPaxos/bench/replica
@@ -39,35 +39,35 @@ BUSY=${BUSY:-1}
 # SYNC_MS: the leader's sync interval (nopaxos/replica.h SYNC_TIMEOUT); 10 instead of the
 # original 1000 spreads the followers' execution into short pauses.
 SYNC_MS=${SYNC_MS:-10}
-# KV=1 (2026-11-03, docs/kvstore.md): every replica runs SSR's key-value store (NOPAXOS_KV, bench/replica.cc's
+# KV=1 (2026-11-03, docs/kvstore.md): every replica runs Synsus's key-value store (NOPAXOS_KV, bench/replica.cc's
 # KVApp) with KV_PARTS / KV_KEYS / KV_ZIPF / KV_READ (the clients' too: openloop_point.sh), its apply threads on
 # the host's cores below the replica's and the clients' (KV_CORES); stop prints its KVSUMMARY into replica<i>.log
 # and writes /var/tmp/$USER/nopaxos/kv.<i>.digest
 KV=${KV:-0}
 KVENV="NOPAXOS_KV=$KV NOPAXOS_KV_PARTS=${KV_PARTS:-8} NOPAXOS_KV_KEYS=${KV_KEYS:-10000000} NOPAXOS_KV_ZIPF=${KV_ZIPF:-0.99} NOPAXOS_KV_READ=${KV_READ:-50} NOPAXOS_KV_OUT=/var/tmp/$USER/nopaxos/kv"
 KV_CORES=${KV_CORES:-17,19,21,23,25,27,29,37}
-FABRIC=${NCS_FABRIC:-$HOME/ncs-fabric}          # the switch tooling (ops.tofino_setup) stays in ncs-fabric
+FABRIC=${TESTBED_FABRIC:-$HOME/testbed-fabric}          # the switch tooling (ops.tofino_setup) stays in testbed-fabric
 
-# replica index -> host, p1 namespace, core: SSR's three hosts and cards since 2026-10-15 (were -14 /
-# gpu-01 / gpu-02); the core is the first of the host's bench cores (bench/scripts/isolate_cores.sh: on the
+# replica index -> host, p1 namespace, core: Synsus's three hosts and cards since 2026-10-15 (were S4 /
+# S5 / S6); the core is the first of the host's bench cores (bench/scripts/isolate_cores.sh: on the
 # NIC's NUMA node, no interrupt on it), the clients take the next two
-# (the six cards in SSR's manifest6.yaml order; the GPU servers' bench core is 8)
+# (the six cards in Synsus's manifest6.yaml order; the GPU servers' bench core is 8)
 ALL_REPLICAS=(
-  "inet-p4lab-12 fpga2_p1 31"
-  "inet-p4lab-13 fpga3_p1 39"
-  "inet-p4lab-11 fpga1_p1 31"
-  "inet-p4lab-gpu-01 fpga5_p1 8"
-  "inet-p4lab-gpu-02 fpga6_p1 8"
-  "inet-p4lab-14 fpga4_p1 31"
+  "replica-s1 fpga2_p1 31"
+  "replica-s3 fpga3_p1 39"
+  "replica-s2 fpga1_p1 31"
+  "replica-s5 fpga5_p1 8"
+  "replica-s6 fpga6_p1 8"
+  "replica-s4 fpga4_p1 31"
 )
 REPLICAS=("${ALL_REPLICAS[@]:0:$N}")
-TOPO=ssr-topo.yaml
+TOPO=synsus-topo.yaml
 if [ "$N" != 3 ]; then
-	CONF=$NB/cluster_n$N.conf TOPO=$NB/ssr-topo_n$N.yaml
+	CONF=$NB/cluster_n$N.conf TOPO=$NB/synsus-topo_n$N.yaml
 	{ echo "f $(( (N - 1) / 2 ))"
 	  for r in "${REPLICAS[@]}"; do read -r host ns core <<< "$r"; c=${ns%_p1}; echo "replica 177.0.${c#fpga}.1:12000"; done
 	  echo "multicast 177.0.0.255:12000"; } > "$CONF"
-	python3 - "$FABRIC/ssr-topo.yaml" "$TOPO" "${REPLICAS[@]}" <<'PY'
+	python3 - "$FABRIC/synsus-topo.yaml" "$TOPO" "${REPLICAS[@]}" <<'PY'
 import sys, yaml
 src, dst, reps = sys.argv[1], sys.argv[2], sys.argv[3:]
 t = yaml.safe_load(open(src))

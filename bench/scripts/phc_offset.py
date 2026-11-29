@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """phc_offset.py /dev/ptpA /dev/ptpB - the offset B - A between two PHCs of one host, ns (run as root).
 
-For the cross-traffic runs (docs/xtraffic.md): gpu-02 carries both an SSR card (its PHC in SSR's PTP domain) and
+For the cross-traffic runs (docs/xtraffic.md): S6 carries both a Synsus card (its PHC in Synsus's PTP domain) and
 a ConnectX (its PHC in the RDMA domain the background senders schedule by), so B - A there maps the senders'
-burst times onto SSR's round ids. Reads A, B, A back to back 200 times and keeps the pair with the shortest
+burst times onto Synsus's round ids. Reads A, B, A back to back 200 times and keeps the pair with the shortest
 bracket; prints `offset_ns bracket_ns`. (Each read is a clock_gettime on the PHC's dynamic clock id.)
 """
 import os, sys, time

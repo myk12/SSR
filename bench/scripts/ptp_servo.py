@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ptp_servo.py - what ptp4l's PI servo does under the incast (2026-10-30, the author): per-Sync servo lines.
 
-    ptp_servo.py RUN_DIR [--host inet-p4lab-13] [--bad-ns 500]
+    ptp_servo.py RUN_DIR [--host replica-s3] [--bad-ns 500]
 
 RUN_DIR is an e14_ptp_incast run whose slaves ran ptp4l with --summary_interval=-7 (<host>_ptp4l_persync.log: one
 "master offset X sS freq F path delay D" line a Sync; S = the servo state the sample returned: 0 unlocked, 1 jump,
@@ -21,11 +21,11 @@ import e14_common as c
 
 ap = argparse.ArgumentParser()
 ap.add_argument("run")
-ap.add_argument("--host", default="inet-p4lab-13")
+ap.add_argument("--host", default="replica-s3")
 ap.add_argument("--bad-ns", type=float, default=500)
 a = ap.parse_args()
 d = a.run
-node = {"inet-p4lab-13": 1, "inet-p4lab-11": 2}[a.host]
+node = {"replica-s3": 1, "replica-s2": 2}[a.host]
 rx = re.compile(r"ptp4l\[([0-9.]+)\]: master offset\s+(-?\d+) s(\d) freq\s+([-+]?\d+) path delay\s+(-?\d+)")
 L = [(float(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))) for m in map(rx.search, open(os.path.join(d, "%s_ptp4l_persync.log" % a.host))) if m]
 t, o, s, f = (np.array(x) for x in zip(*L))

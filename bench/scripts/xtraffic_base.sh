@@ -1,11 +1,11 @@
 #!/bin/bash
-# xtraffic_base.sh SYSTEM SECONDS LOAD% ... - a baseline under the same incast as SSR's E7 (docs/xtraffic.md)
+# xtraffic_base.sh SYSTEM SECONDS LOAD% ... - a baseline under the same incast as Synsus's E7 (docs/xtraffic.md)
 #
-# SYSTEM  mu   Mu (bench/baselines/mu/run_ol.sh: leader inet-p4lab-14 rdma2, followers gpu-01 / gpu-02), 960-B
+# SYSTEM  mu   Mu (bench/baselines/mu/run_ol.sh: leader replica-s4 rdma2, followers S5 / S6), 960-B
 #              requests at LOAD % of 210000 req/s (E1's capacity), only the leader proposing
-#         wvr  Waverunner with its control plane (bench/baselines/waverunner/raft_sweep.sh) on -12 / -13 / gpu-02,
-#              960-B requests at LOAD % of 3897000 req/s; node 0 (-12, a Xeon) wins the first election
-#              (--prefer-leader 0: gpu-02's EPYC as the leader holds 3.6 M requests/s, a Xeon 3.9 M), and the
+#         wvr  Waverunner with its control plane (bench/baselines/waverunner/raft_sweep.sh) on S1 / S3 / S6,
+#              960-B requests at LOAD % of 3897000 req/s; node 0 (S1, a Xeon) wins the first election
+#              (--prefer-leader 0: S6's EPYC as the leader holds 3.6 M requests/s, a Xeon 3.9 M), and the
 #              cross traffic goes to whichever replica leads when the schedule starts (its events file's
 #              `schedule_start role=leader`; the start-up elections before it can move the leadership).
 #              VICTIM=follower: into the next node's port instead (a follower: the leader's appends to it
@@ -16,19 +16,19 @@
 # the LEADER's ToR downlink - the replica that needs the others' replies to commit, the worst place for a
 # leader-based protocol (into a follower's, the leader commits with the other one). The switch's queues are
 # shared (no queue of their own for a baseline: the author's rule), queue 0 of every port capped at 2 MB as for
-# SSR. A fills the link to the line rate (the leader's own inbound traffic - its followers' acknowledgements -
+# Synsus. A fills the link to the line rate (the leader's own inbound traffic - its followers' acknowledgements -
 # is a fraction of a Gb/s: A at 99.9 Gb/s), B adds the burst's queue peak in bytes, both paced over the burst.
-# Senders: for wvr, A = -14's ConnectX, B = gpu-01's (as for SSR); for mu, whose replicas hold those, A = -13's
-# ConnectX (rdma1) and B = -13's FPGA netdev (fpga3 p1, xburst --ifname: the kernel, six threads), one PHC for
+# Senders: for wvr, A = S4's ConnectX, B = S5's (as for Synsus); for mu, whose replicas hold those, A = S3's
+# ConnectX (rdma1) and B = S3's FPGA netdev (fpga3 p1, xburst --ifname: the kernel, six threads), one PHC for
 # both. NONE=1: the same points without cross traffic (tag <sys>_none_l<load>).
 # 2026-10-25 (e14): EXP (default e7_xtraffic) the experiment directory; TRACE=FILE replays a trace drawn once
 # (scripts/xt_trace.py) instead of drawing (A over each burst at its rate, B the burst's peak_bytes), the same file
-# as SSR's runs; QOS=shared|priority (default shared; priority with QOS_EXTRA=,udp=5555 puts Waverunner's frames in
-# the strict-priority queue, as SSR's are); wvr only: WVR_HOSTS / WVR_MACS / WVR_IPS / WVR_CARDS (default -12 / -13 /
-# -11, node 0 = -12 leading: the leader's port is SSR's victim port) and A's rate = the line rate minus Waverunner's
+# as Synsus's runs; QOS=shared|priority (default shared; priority with QOS_EXTRA=,udp=5555 puts Waverunner's frames in
+# the strict-priority queue, as Synsus's are); wvr only: WVR_HOSTS / WVR_MACS / WVR_IPS / WVR_CARDS (default S1 / S3 /
+# S2, node 0 = S1 leading: the leader's port is Synsus's victim port) and A's rate = the line rate minus Waverunner's
 # own rate into the victim (VICTIM=follower: the leader's APPENDs, 1112 B on the wire each, at LOAD % of 3897000/s).
 # WVR_CAP (default 3897000, the measured capacity): the requests/s LOAD % is of, e.g. 6666667 so that 50 = 50 Mops/s.
-# Output: the system's run directory under $SSR_RESULTS/EXP, one per load, + the senders' logs.
+# Output: the system's run directory under $SYNSUS_RESULTS/EXP, one per load, + the senders' logs.
 set -u
 SYS=$1 SECS=$2; shift 2
 NONE=${NONE:-0} VICTIM=${VICTIM:-leader}
@@ -48,37 +48,37 @@ on() { local h=$1; shift; if [ "$h" = "$(hostname)" ]; then bash -c "$*"; else s
 COMMON="--frame 1514 --dur-cdf $DUR_CDF --rate-cdf $RATE_CDF --seed 7"
 case $SYS in
 mu)
-    VICTIM_MAC=e8:eb:d3:ed:c5:3f LEADER_HOST=inet-p4lab-14 LEADER_PROC=main-ol
-    [ "$VICTIM" = follower ] && VICTIM_MAC=e8:eb:d3:ed:c5:ef       # process 2, gpu-01 ens5f1np1 (rocep66s0f1)
-    # random (2026-10-27, E14 for Mu): every replica's port, one a burst by the trace's fourth column: process 1 -14,
-    # 2 gpu-01, 3 gpu-02 (ens5f1np1, mlx5_1)
+    VICTIM_MAC=e8:eb:d3:ed:c5:3f LEADER_HOST=replica-s4 LEADER_PROC=main-ol
+    [ "$VICTIM" = follower ] && VICTIM_MAC=e8:eb:d3:ed:c5:ef       # process 2, S5 ens5f1np1 (rocep66s0f1)
+    # random (2026-10-27, E14 for Mu): every replica's port, one a burst by the trace's fourth column: process 1 S4,
+    # 2 S5, 3 S6 (ens5f1np1, mlx5_1)
     [ "$VICTIM" = random ] && VICTIM_MAC=e8:eb:d3:ed:c5:3f,e8:eb:d3:ed:c5:ef,e8:eb:d3:e8:b6:a5
-    AH=inet-p4lab-13 BH=inet-p4lab-13 PHC_A=/dev/ptp5 PHC_B=/dev/ptp5
+    AH=replica-s3 BH=replica-s3 PHC_A=/dev/ptp5 PHC_B=/dev/ptp5
     A_ARGS="--ibdev mlx5_1 --phc $PHC_A --src-mac e8:eb:d3:e8:b6:c5 --qps 2 --cores 36,38 --pace-us 2"
     B_ARGS="--ifname enp202s0np0 --phc $PHC_B --src-mac 00:0a:35:06:0b:84 --qps 6 --cores 24,26,28,30,32,34 --pace-us 8"
     B_NS="sudo -n ip netns exec fpga3_p1"
     run_point() { EXP=$EXP PAYLOAD=960 "$HERE/../baselines/mu/run_ol.sh" mu_${PAT}_l$1 $SECS 210000 $1; } ;;
 wvr)
-    read -r -a WVR_HOSTS <<< "${WVR_HOSTS:-inet-p4lab-12 inet-p4lab-13 inet-p4lab-11}"
+    read -r -a WVR_HOSTS <<< "${WVR_HOSTS:-replica-s1 replica-s3 replica-s2}"
     WVR_MACS=${WVR_MACS:-00:0a:35:06:0b:72,00:0a:35:06:0b:84,00:0a:35:06:09:3c}
     WVR_IPS=${WVR_IPS:-177.0.2.1,177.0.3.1,177.0.1.1} WVR_CARDS=${WVR_CARDS:-fpga2 fpga3 fpga1}
-    AH=inet-p4lab-14 BH=inet-p4lab-gpu-01 PHC_A=/dev/ptp5 PHC_B=/dev/ptp3
+    AH=replica-s4 BH=replica-s5 PHC_A=/dev/ptp5 PHC_B=/dev/ptp3
     A_ARGS="--ibdev mlx5_1 --phc $PHC_A --src-mac e8:eb:d3:ed:c5:3f --qps 2 --cores 2,4 --pace-us 2"
     B_ARGS="--ibdev rocep66s0f1 --phc $PHC_B --src-mac e8:eb:d3:ed:c5:ef --qps 1 --cores 24 --pace-us 2"
     B_NS="sudo -n"
-    # XT_B=fpga4 (2026-10-26, the author: no GPU server in a three-node experiment): B from -14's own FPGA card through
-    # the kernel, scheduled by -14's ConnectX PHC like A (xtraffic_run.sh's); the RDMA PTP then holds -14 and -13 only
+    # XT_B=fpga4 (2026-10-26, the author: no GPU server in a three-node experiment): B from S4's own FPGA card through
+    # the kernel, scheduled by S4's ConnectX PHC like A (xtraffic_run.sh's); the RDMA PTP then holds S4 and S3 only
     if [ "${XT_B:-}" = fpga4 ]; then
-        BH=inet-p4lab-14 PHC_B=/dev/ptp5 B_NS="sudo -n ip netns exec fpga4_p1"
+        BH=replica-s4 PHC_B=/dev/ptp5 B_NS="sudo -n ip netns exec fpga4_p1"
         B_ARGS="--ifname enp202s0np0 --phc $PHC_B --src-mac 00:0a:35:06:50:94 --qps 8 --cores 25,27,29,31,33,35,37,39 --pace-us 8"
     fi
     run_point() { PREFER=0 HOSTS="${WVR_HOSTS[*]}" CARDS="$WVR_CARDS" MACS=$WVR_MACS IPS=$WVR_IPS \
         "$HERE/../baselines/waverunner/raft_sweep.sh" $EXP/wvr_${PAT}_l$1 ${WVR_CAP:-3897000} $1:$SECS; } ;;
 *) echo "SYSTEM: mu | wvr"; exit 2 ;;
 esac
-(cd ~/ncs-fabric && QOS_MODE=$QOS,deliver${TC_WORD-,tc}$QOS_EXTRA .venv/bin/python -m ops.tofino_setup --topo ssr-topo.yaml --p4-prog ${P4_PROG:-fabric_qos_tc} \
+(cd ~/testbed-fabric && QOS_MODE=$QOS,deliver${TC_WORD-,tc}$QOS_EXTRA .venv/bin/python -m ops.tofino_setup --topo synsus-topo.yaml --p4-prog ${P4_PROG:-fabric_qos_tc} \
     --mode qos 2>&1 | grep -E "\[QOS\] mode|ERROR" | sed 's/.*| //') || exit 1
-for h in $AH $BH; do on $h "cp ~/SSR/bench/bin/xburst /tmp/xburst"; [ -n "$TRACE" ] && on $h "cat > /tmp/xt_trace.txt" < "$TRACE"; done
+for h in $AH $BH; do on $h "cp ~/Synsus/bench/bin/xburst /tmp/xburst"; [ -n "$TRACE" ] && on $h "cat > /tmp/xt_trace.txt" < "$TRACE"; done
 for LOAD in "$@"; do
     GL=$(mktemp -d)
     [ $SYS = wvr ] && for h in ${WVR_HOSTS[@]}; do on $h "sudo -n rm -f /tmp/wvr_raft_out.*"; done
@@ -87,7 +87,7 @@ for LOAD in "$@"; do
     # the cross traffic once the leader runs (both systems spend a few seconds connecting first)
     if [ $NONE = 1 ]; then
         wait $rpid
-        RUN=$(ls -td ${SSR_RESULTS:-$HOME/ssr-results}/$EXP/*_${SYS}_none_l$LOAD | head -1)
+        RUN=$(ls -td ${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP/*_${SYS}_none_l$LOAD | head -1)
         cp $GL/run.out "$RUN/"; echo "xtraffic none; switch queues shared (queue 0 capped at 2 MB)" >> "$RUN/meta.txt"
         tail -2 $GL/run.out | cut -c1-200; rm -rf $GL; continue
     fi
@@ -96,7 +96,7 @@ for LOAD in "$@"; do
         # MU_LOG_GIB = 24, ~20 s after the process starts): wait for main-ol's SCHEDULE line, then start the senders
         # 0.5 s later (2026-10-27; before, the senders started a second after the process, and the first bursts
         # met no load)
-        until RUN=$(ls -td ${SSR_RESULTS:-$HOME/ssr-results}/$EXP/*_${SYS}_${PAT}_l$LOAD 2>/dev/null | head -1) && \
+        until RUN=$(ls -td ${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP/*_${SYS}_${PAT}_l$LOAD 2>/dev/null | head -1) && \
               [ "$RUN" -nt $GL ] && grep -q '^SCHEDULE' "$RUN/${LEADER_HOST}_$LOAD.log" 2>/dev/null; do
             sleep 0.1; kill -0 $rpid 2>/dev/null || break
         done
@@ -115,8 +115,8 @@ for LOAD in "$@"; do
         done
     fi
     # the card's PHC against the senders' (RDMA) domain, before and after the run (they drift apart ~0.5 ppm),
-    # on -13, which has a card in each; meaningful only while the Waverunner cards run PTP among themselves
-    [ $SYS = wvr ] && OFF0=$(on inet-p4lab-13 "sudo -n python3 ~/SSR/bench/scripts/phc_offset.py /dev/ptp5 /dev/ptp6")
+    # on S3, which has a card in each; meaningful only while the Waverunner cards run PTP among themselves
+    [ $SYS = wvr ] && OFF0=$(on replica-s3 "sudo -n python3 ~/Synsus/bench/scripts/phc_offset.py /dev/ptp5 /dev/ptp6")
     now=$(on $AH "sudo -n /tmp/xburst --phc $PHC_A --print-phc 2>/dev/null | tail -1")
     start=$(( now + 500000000 ))
     # A leaves room for the system's own traffic into the victim: a leader receives only acknowledgements (a fraction
@@ -136,13 +136,13 @@ for LOAD in "$@"; do
     wait $rpid
     for h in $AH $BH; do on $h 'P=$(pgrep -x xburst); [ -n "$P" ] && sudo -n kill $P; true'; done
     wait $apid $bpid 2>/dev/null
-    RUN=$(ls -td ${SSR_RESULTS:-$HOME/ssr-results}/$EXP/*_${SYS}_${PAT}_l$LOAD | head -1)
+    RUN=$(ls -td ${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP/*_${SYS}_${PAT}_l$LOAD | head -1)
     cp $GL/A.xburst $GL/B.xburst $GL/run.out "$RUN/"
     [ -n "$TRACE" ] && cp "$TRACE" "$RUN/xt_trace.txt"
     echo "xtraffic incast into the $VICTIM's port $VICTIM_MAC (IMC'24 storage, ${TRACE:+trace $TRACE, }seed 7, 1514-B frames, 256 flows a sender):" \
          "A $AH at $RA Gb/s, B $BH the burst's queue peak from Fig. 4a ($PEAK_CDF of $QCAP B), paced; switch queues $QOS$QOS_EXTRA" \
          "(queue 0 capped at 2 MB); started at PHC $start" >> "$RUN/meta.txt"
-    [ $SYS = wvr ] && { echo "phc_offset_start_card_minus_rdma_ns $OFF0"; echo "phc_offset_ssr_minus_rdma_ns $(on inet-p4lab-13 "sudo -n python3 ~/SSR/bench/scripts/phc_offset.py /dev/ptp5 /dev/ptp6")"; } >> "$RUN/meta.txt"
+    [ $SYS = wvr ] && { echo "phc_offset_start_card_minus_rdma_ns $OFF0"; echo "phc_offset_synsus_minus_rdma_ns $(on replica-s3 "sudo -n python3 ~/Synsus/bench/scripts/phc_offset.py /dev/ptp5 /dev/ptp6")"; } >> "$RUN/meta.txt"
     tail -2 $GL/run.out | cut -c1-200
     rm -rf $GL
 done

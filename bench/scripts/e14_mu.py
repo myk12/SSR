@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""e14_mu.py - E14 for Mu (2026-10-27, the author): Mu under the same hour of incast as SSR and Waverunner (e14_1h.py),
+"""e14_mu.py - E14 for Mu (2026-10-27, the author): Mu under the same hour of incast as Synsus and Waverunner (e14_1h.py),
 burst by burst.
 
     e14_mu.py [--exp e14_incast_1h] [--tag mu_xtr_shared_l90] [--since STAMP] [--window-ms 200] [--suffix _mu]
 
 The runs: one a 90-s segment of trace_seed7_1h_3ports.txt (xtraffic_base.sh mu, VICTIM=random, MU_LOG_GIB=24: Mu's
 log does not recycle in the released code, so an hour is 40 runs; each run's meta.txt names its segment). Mu at 90 % of
-its capacity (189000 960-B requests/s, only the leader -14 proposing); the trace's fourth column picks the burst's port:
-0 = the leader (-14), 1 = gpu-01, 2 = gpu-02 (followers).
-Clocks: the bursts are scheduled by -13's ConnectX PHC (start + the trace's offset); -14's PHC follows it (ptp.sh, the
+its capacity (189000 960-B requests/s, only the leader S4 proposing); the trace's fourth column picks the burst's port:
+0 = the leader (S4), 1 = S5, 2 = S6 (followers).
+Clocks: the bursts are scheduled by S3's ConnectX PHC (start + the trace's offset); S4's PHC follows it (ptp.sh, the
 RDMA domain); main-ol's 1-ms series counts from its t0 on CLOCK_MONOTONIC_RAW, and raw_phc_pairs.py's (raw, PHC) pairs
-on -14 map one onto the other. Every series bin is placed at its trace millisecond, segment k at k x 90 s.
+on S4 map one onto the other. Every series bin is placed at its trace millisecond, segment k at k x 90 s.
 Per burst, as e14_1h.py: the window [on, min(next on, on + window)), the series' median m over the hour,
   stall  ms with the leader's commits below m / 2      back  ms from the burst's end until >= m / 2 for 5 ms in a row
 Writes e14h_bursts<SUFFIX>.tsv (on, dur, port, mu_sys_stall, mu_sys_back) and e14h_series<SUFFIX>.npz (mu = the
@@ -32,7 +32,7 @@ a = ap.parse_args()
 out = exp_dir(a.exp)
 SEG_MS = 90_000
 BUCKETS = ((0, 1), (1, 2), (2, 5), (5, 10), (10, 99))
-ROLE = ("leader -14", "follower gpu-01", "follower gpu-02")
+ROLE = ("leader S4", "follower S5", "follower S6")
 
 runs = [d for d in sorted(glob.glob(os.path.join(out, "2026*_" + a.tag))) if os.path.basename(d) >= a.since]
 segs = {}
@@ -47,11 +47,11 @@ bursts, ports = [], []
 hist_dirs = []
 for k, d in sorted(segs.items()):
     start = c.trace_start(d)
-    ser = open(os.path.join(d, "inet-p4lab-14_90.series")).read()
+    ser = open(os.path.join(d, "replica-s14_90.series")).read()
     t0 = int(re.search(r"t0_raw_ns (\d+)", ser).group(1))
-    sec = float(re.search(r"SCHEDULE t0_raw_ns=\d+ seconds=([\d.]+)", open(os.path.join(d, "inet-p4lab-14_90.log")).read()).group(1))
+    sec = float(re.search(r"SCHEDULE t0_raw_ns=\d+ seconds=([\d.]+)", open(os.path.join(d, "replica-s14_90.log")).read()).group(1))
     ms = np.array([[int(x) for x in l.split()[1:]] for l in ser.splitlines() if l.startswith("MS ")])
-    p = np.array([[int(x) for x in l.split()[1:3]] for l in open(os.path.join(d, "inet-p4lab-14_90.pairs")) if l.startswith("PAIR ")])
+    p = np.array([[int(x) for x in l.split()[1:3]] for l in open(os.path.join(d, "replica-s14_90.pairs")) if l.startswith("PAIR ")])
     nbin = int(sec * 1000)
     v = np.zeros(nbin)
     r = np.zeros(nbin)
@@ -135,7 +135,7 @@ print("1-s bins: min %.3f, p1 %.3f Mops/s (median %.3f)" % (sec1.min() * 15 / 1e
 # latency: every committed request of every run, the merged histograms
 bins = {}
 for d in hist_dirs:
-    h = c.hist(d, ("inet-p4lab-14",), 90)
+    h = c.hist(d, ("replica-s4",), 90)
     if h is None:
         continue
     for lo, n in zip(*h):

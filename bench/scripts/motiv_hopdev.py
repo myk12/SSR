@@ -4,14 +4,14 @@
   motiv_hopdev.py CSV [CSV ...] [--hop 1] [--name m_hopdev] [--exp motivation]      one curve a packet size, one hop
   motiv_hopdev.py CSV --hops 1 2 3 4 5 6 7                                           one curve a hop count, one size
 
-Each CSV is one vartest HOPVar run (ncs-fabric experiments/vartest results/hopvar/hopvar_pktsize_<S>B.csv, 1 M packets
+Each CSV is one vartest HOPVar run (testbed-fabric experiments/vartest results/hopvar/hopvar_pktsize_<S>B.csv, 1 M packets
 sent every 1 us, ts0 at the first switch ingress and ts1..ts7 after each traversal, all on the switch's one clock, so
 no clock offset enters). Latency at hop k = ts_k - ts0; its deviation = latency - the median of that curve.
 The median, not the mean, so that a curve crosses 0.5 at 0 whatever its tail does.
 By size (the author, 2026-11-15): the packet size sets the median (store-and-forward), not the spread.
 By hop (the author, 2026-11-16: the paper's figure, 1024 B at 1-7 hops): how the spread grows along a path. The hop
 count is an ordered quantity, so the curves take one hue from light to dark, not the categorical slots.
-Writes $SSR_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
+Writes $SYNSUS_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
 """
 import argparse, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

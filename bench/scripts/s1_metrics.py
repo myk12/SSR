@@ -4,7 +4,7 @@ timing bound breaks (per second), and in a table where the lateness went, the lo
 
   s1_metrics.py RUN_DIR [--bounds 10,50,100,500] [--merge-us 1000]
 
-RUN_DIR is one swssr/selfint.sh run of selfint with LATE / LOST / GAP lines.
+RUN_DIR is one swsynsus/selfint.sh run of selfint with LATE / LOST / GAP lines.
 Writes into results/s1_selfint/ (tag = the run directory's name after its stamp):
 
   s1_<tag>_violations  bound violations per second against the load, a line a
@@ -49,7 +49,7 @@ a = ap.parse_args()
 OUT = os.path.join(RESULTS, "s1_selfint")
 bounds = [float(x) for x in a.bounds.split(",")]
 tag = re.sub(r"^\d{8}_\d{6}_", "", os.path.basename(os.path.normpath(a.run)))
-short = lambda h: h.replace("inet-p4lab-", "")
+short = lambda h: h.replace("replica-s", "")
 
 
 def hq(hist, q):

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""fo_cmp_plot.py - failure recovery, SSR against Mu (2026-10-27, the author): one replica fails.
+"""fo_cmp_plot.py - failure recovery, Synsus against Mu (2026-10-27, the author): one replica fails.
 
     fo_cmp_plot.py [--exp e5_failures] [--name fo_cmp] [--bin-us 50] [--xmax-ms 3]
 
 Left, the timeline of the run with the median recovery of each line: the log's commit rate (per --bin-us, divided
 by its mean over the 2 ms before the failure) against the time from the failure.
-  SSR       faults.py crash 2 (tag f1_cmp): the victim's NIC stops mid-round. x = 0 is the victim's first
+  Synsus       faults.py crash 2 (tag f1_cmp): the victim's NIC stops mid-round. x = 0 is the victim's first
             uncommitted round (round ids are PHC time: one clock for all). "log" = a survivor's commits (every
             sound replica commits the same rounds); "crashed replica" = the victim's own, back at its rejoin.
-  Mu        run_fo.sh (main-fo), the leader on -14 fails. x = 0 is each survivor's last commit as a follower (on
+  Mu        run_fo.sh (main-fo), the leader on S4 fails. x = 0 is each survivor's last commit as a follower (on
             its own clock; within one 10-us request interval of the failure), "log" = the series of the survivor
             that committed first (before the failure what it saw as follower, after it its own commits; the
             other survivor's commit handler runs when a later slot arrives and catches up in a burst).
-Right, per run the time the log stopped (log scale): SSR, the survivors' longest gap (in rounds; it is the
+Right, per run the time the log stopped (log scale): Synsus, the survivors' longest gap (in rounds; it is the
 rejoin's quiet round, none at the failure itself) and the victim's outage; Mu, the earliest first commit of a
 survivor after the failure, per configuration; a run without one is drawn at the top ("none in 10 s").
 Mu runs whose process 1 did not lead at the failure (start-up leadership churn: fewer than 499000 own commits at
@@ -30,11 +30,11 @@ ap.add_argument("--bin-us", type=float, default=50)
 ap.add_argument("--xmax-ms", type=float, default=3.0)
 a = ap.parse_args()
 out = exp_dir(a.exp)
-SSR_C, MU_C = fs.SYSTEMS["SSR"]["color"], fs.SYSTEMS["Mu"]["color"]
+SYNSUS_C, MU_C = fs.SYSTEMS["Synsus"]["color"], fs.SYSTEMS["Mu"]["color"]
 NEVER = 2e7       # us: where a run without recovery is drawn (above every measured point)
 
 
-def ssr_runs():
+def synsus_runs():
     runs = []
     for d in sorted(glob.glob(os.path.join(out, "*_f1_cmp"))):
         hosts = re.search(r"^nodes\s+(.*)$", open(os.path.join(d, "meta.txt")).read(), re.M).group(1).split()
@@ -57,7 +57,7 @@ def ssr_runs():
     return runs
 
 
-def ssr_curve(r, node):
+def synsus_curve(r, node):
     n, rn = r["nodes"][node], r["round_ns"]
     t_us = (np.arange(len(n["total"])) + n["first"] - r["fail"]) * rn / 1e3
     sel = (t_us >= -2000) & (t_us < a.xmax_ms * 1e3 + 500)
@@ -110,7 +110,7 @@ def median_run(rs, key):
     return rs[int(np.argsort(vals)[len(vals) // 2])]
 
 
-ssr = ssr_runs()
+synsus = synsus_runs()
 MU = [  # (tag(s), label on the right panel, timeline label or None)
     (["mu_fo_pause_s15_busy"], "Mu:\nleader\npaused", None),
     (["mu_fo_kill_s15_busy", "mu_fo_stop_s15_busy", "mu_fo_kill_released_series"], "Mu:\nleader\ncrash",
@@ -123,9 +123,9 @@ MU = [  # (tag(s), label on the right panel, timeline label or None)
 
 fig, (ax, bx) = fs.figure("fo_cmp", 1, 2, gridspec_kw=dict(width_ratios=[1.25, 1]))
 # the timeline
-r = median_run(ssr, "victim_us")
-ax.plot(*ssr_curve(r, 0), color=SSR_C, lw=1.2, label="SSR, a survivor")
-ax.plot(*ssr_curve(r, 2), color=SSR_C, lw=1.0, ls="--", label="SSR, the crashed replica")
+r = median_run(synsus, "victim_us")
+ax.plot(*synsus_curve(r, 0), color=SYNSUS_C, lw=1.2, label="Synsus, a survivor")
+ax.plot(*synsus_curve(r, 2), color=SYNSUS_C, lw=1.0, ls="--", label="Synsus, the crashed replica")
 for tags, _, tl in MU:
     if not tl:
         continue
@@ -141,8 +141,8 @@ ax.set_ylabel("Commit rate / before")
 ax.legend(loc="upper right", fontsize=6, frameon=False)
 
 # the recovery times
-cats = [("SSR:\nreplica\ncrash", [x["log_us"] for x in ssr], SSR_C),
-        ("SSR:\nrejoin", [x["victim_us"] for x in ssr], SSR_C)]
+cats = [("Synsus:\nreplica\ncrash", [x["log_us"] for x in synsus], SYNSUS_C),
+        ("Synsus:\nrejoin", [x["victim_us"] for x in synsus], SYNSUS_C)]
 for tags, lab, _ in MU:
     rs, bad = [], 0
     for t in tags:

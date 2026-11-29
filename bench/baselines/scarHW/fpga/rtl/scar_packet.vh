@@ -57,7 +57,7 @@
  *   The completion descriptor (64 bytes, ring of its own): as Waverunner's,
  *   magic 'SCRC'.
  *
- * THE HOST'S PROPOSAL ENTRY (the request; shared with SSR and Waverunner)
+ * THE HOST'S PROPOSAL ENTRY (the request; shared with Synsus and Waverunner)
  *   One 2 KiB slot of the proposal ring: 64 bytes ignored, the value from
  *   offset 64. One value size per run (CFG_VALUE_BYTES, 64 .. 1024 in 64-byte
  *   steps).

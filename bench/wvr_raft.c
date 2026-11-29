@@ -59,7 +59,7 @@
  * usual Raft implementations do (etcd, LogCabin, HashiCorp raft): each replica keeps one connection to
  * every other for what it sends, and reads whatever connects to it; a message is a 4-byte length and the
  * message. The sockets are made inside the p1 namespace (--netns). --ctl-netns NS2 --ctl-ips IP0,IP1,.. (2026-11-05,
- * the author: E14 against SSR, whose ssrd talks over p2) moves these TCP connections to the control port; the raw
+ * the author: E14 against Synsus, whose synsusd talks over p2) moves these TCP connections to the control port; the raw
  * socket of the replicas left out of RequestVoteFPGA stays on p1, where the hardware's APPENDs arrive. With the
  * incast on p1 the software's catch-up and RequestVoteFPGA then no longer queue behind it. currentTerm and votedFor are written to a file
  * (--state-dir) and fsync'd before any message that depends on them; the log itself lives in memory
@@ -78,7 +78,7 @@
  * --solo (E1's setting, the paper's: requests at the leader only): the replica that leads when the schedule
  * starts makes all the requests, the others none (their producers stay idle).
  *
- * Times are the card's PHC (control/ssr_clock.h; ptp4l must synchronise the cards so that the
+ * Times are the card's PHC (control/synsus_clock.h; ptp4l must synchronise the cards so that the
  * replicas' timelines line up). --halt-at / --resume-at (seconds after the schedule's start) inject
  * the paper's failure: a halted replica's hardware is disabled, its software and its host's client
  * stop; resumed, it carries on with the state it had, hardware re-enabled with its old settings if
@@ -122,7 +122,7 @@
 #include <unistd.h>
 
 #include "wvr_dev.h"
-#include "ssr_clock.h"
+#include "synsus_clock.h"
 #include "kv.h"
 
 #define MAXN            8
@@ -202,7 +202,7 @@ static void pin(int cpu)
 	if (pthread_setaffinity_np(pthread_self(), sizeof s, &s)) fprintf(stderr, "cannot pin to cpu %d\n", cpu);
 }
 
-static inline uint64_t clk(void) { return ssr_clock_now(); }
+static inline uint64_t clk(void) { return synsus_clock_now(); }
 
 /* ---------------------------------------------------------------- shared state between the threads
  *
@@ -1520,7 +1520,7 @@ static void leader_sw(uint64_t now)
 	 * reachable follower's log equals its own (one that answers only now, e.g. a replica coming back, is
 	 * waited for too: the paper synchronises the straggler in software, then enables the hardware).
 	 * Tried and dropped (2026-10-15): stopping only when every reachable follower was within one window,
-	 * serving requests in software meanwhile. At SSR F1's load (3.4 M requests/s) the software leader
+	 * serving requests in software meanwhile. At Synsus F1's load (3.4 M requests/s) the software leader
 	 * never let a follower get that close and the hardware stayed off until the load ended. */
 	int reachable = 1, synced = 1, all = 1, n = 1, q = quorum_of(members());
 	for (int f = 0; f < o.count; f++) {
@@ -1618,7 +1618,7 @@ static void *raft(void *arg)
 	uint64_t leave_t = o.leave_at >= 0 ? t_start + (uint64_t)(o.leave_at * 1e9) : 0;
 	uint64_t rejoin_t = o.rejoin_at >= 0 ? t_start + (uint64_t)(o.rejoin_at * 1e9) : 0;
 	/* --prefer-leader: which replica leads decides which host's consumer the measurement runs on (an
-	 * EPYC leader, gpu-02, held 3.6 M requests/s where a Xeon one holds 3.9 M); the first election
+	 * EPYC leader, S6, held 3.6 M requests/s where a Xeon one holds 3.9 M); the first election
 	 * only, every later one is Raft's own (the processes start within ~0.5 s of each other) */
 	election_deadline = clk() + rand_election() + (o.prefer >= 0 && o.prefer != o.node ? 1000000000ull : 0);
 	event("start term=%u node=%d count=%d election_ms=%.1f heartbeat_ms=%.1f", cur_term, o.node, o.count, o.election_ms, o.heartbeat_ms);
@@ -1876,7 +1876,7 @@ int main(int argc, char **argv)
 	static volatile sig_atomic_t clock_stop;
 	pthread_t tclk, tp, tc, tr, tx;
 	if (nohw) {
-		ssr_clock_cur = (struct ssr_clock_model){ 0, 0, 1.0 };     /* clk() = CLOCK_MONOTONIC_RAW */
+		synsus_clock_cur = (struct synsus_clock_model){ 0, 0, 1.0 };     /* clk() = CLOCK_MONOTONIC_RAW */
 		dev.info.prop_depth_log2 = 8;
 	} else {
 		int ret = wvr_open(&dev, o.dev);
@@ -1886,8 +1886,8 @@ int main(int argc, char **argv)
 			if (set_mempolicy(MPOL_BIND, &mask, 8 * sizeof mask + 1)) perror("set_mempolicy");
 		}
 		if (wvr_phc_path(o.dev, phc, sizeof phc)) die("no PHC behind %s", o.dev);
-		ssr_clock_open(phc);
-		pthread_create(&tclk, NULL, ssr_clock_thread, (void *)&clock_stop);
+		synsus_clock_open(phc);
+		pthread_create(&tclk, NULL, synsus_clock_thread, (void *)&clock_stop);
 	}
 
 	OPS = (o.op + 63) & ~63u;

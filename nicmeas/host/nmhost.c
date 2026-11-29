@@ -466,7 +466,7 @@ int main(int argc, char **argv)
 	rx_cap = tx_cap * nthreads;
 	/* Every page of the records is written here, before the run. Left to fault in during the run, the receiving
 	 * thread refilled its per-cpu page list from the zone, 2016 pages (8 MB = ~100k records) at once under the zone
-	 * lock, every ~2.2 s: a 150-400 us stall that set Host's p99.99 on gpu-01 (2026-11-25, seen with ftrace).
+	 * lock, every ~2.2 s: a 150-400 us stall that set Host's p99.99 on S5 (2026-11-25, seen with ftrace).
 	 * A plain memset after calloc / malloc does not help: GCC folds malloc + memset(0) into calloc. */
 	rx = do_rx ? calloc(rx_cap, sizeof *rx) : NULL;   /* each end allocates only its own side's records */
 	if (rx)

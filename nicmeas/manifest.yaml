@@ -1,27 +1,27 @@
-# nicmeas's request to the testbed (ncs-fabric; DESIGN.md section 3). NOT applied yet.
+# nicmeas's request to the testbed (testbed-fabric; DESIGN.md section 3). NOT applied yet.
 #
-# fpga4 (inet-p4lab-14) sends the measured flow from p1 to its own p2 (both ends on one PHC);
-# fpga1 / fpga2 / fpga3 (-11 / -12 / -13) send load from their p1 to fpga4:p2's MAC, so three
+# fpga4 (replica-s4) sends the measured flow from p1 to its own p2 (both ends on one PHC);
+# fpga1 / fpga2 / fpga3 (S2 / S1 / S3) send load from their p1 to fpga4:p2's MAC, so three
 # 100 Gb/s ports and the measured flow meet in fpga4:p2's egress queue. One unicast domain that
 # forwards by destination MAC carries all five ports.
 #
-# Applying a manifest replaces the switch's whole forwarding table. SSR's data domain uses
-# fpga1/2/3:p1, so SSR is down while this one is applied (stop it first); ssr-ctl (the p2 ports:
+# Applying a manifest replaces the switch's whole forwarding table. Synsus's data domain uses
+# fpga1/2/3:p1, so Synsus is down while this one is applied (stop it first); synsus-ctl (the p2 ports:
 # PTP, gRPC) and rdma stay as in testbed/manifest.yaml. Back with testbed/manifest.yaml.
-#   python3 -m ops.tofino_setup --mode domains --manifest ~/SSR/nicmeas/manifest.yaml
+#   python3 -m ops.tofino_setup --mode domains --manifest ~/Synsus/nicmeas/manifest.yaml
 # The switch program stays fabric_qos_tc with QOS_MODE=shared,deliver,tc (every experiment since
 # 2026-10-30): every frame goes into queue 0 of its egress port, capped at 2 MB. `p4` must name
 # the program that is loaded.
 
 experiment: nicmeas
 p4: fabric_qos_tc
-topology: ssr-topo.yaml      # in ncs-fabric
+topology: synsus-topo.yaml      # in testbed-fabric
 
 domains:
   - name: nicmeas
     members: [fpga4:p1, fpga4:p2, fpga1:p1, fpga2:p1, fpga3:p1]
     forward: [unicast]
-  - name: ssr-ctl
+  - name: synsus-ctl
     members: [fpga2:p2, fpga3:p2, fpga1:p2]
     forward: [unicast, broadcast, ptp]
   - name: rdma
@@ -29,5 +29,5 @@ domains:
     forward: [unicast, broadcast, ptp]
 
 ptp:
-  domain: ssr-ctl
+  domain: synsus-ctl
   grandmaster: fpga2:p2

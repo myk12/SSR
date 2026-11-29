@@ -1,8 +1,8 @@
 # Everything generated stays out of git: builds, simulations, measurements, papers.
-# The measurements live outside the repository ($SSR_RESULTS, default ~/ssr-results;
+# The measurements live outside the repository ($SYNSUS_RESULTS, default ~/synsus-results;
 # bench/scripts/runs.py); the bitstreams that went on a board are kept in
 # fpga/build/rev/ (and each baseline's build*/rev/), which is ignored with its build.
-# bench/results is a link to $SSR_RESULTS, so the raw data is at hand from the tree.
+# bench/results is a link to $SYNSUS_RESULTS, so the raw data is at hand from the tree.
 bench/results
 
 # ---------------------------------------------------------------- builds
@@ -49,7 +49,7 @@ cocotb_iverilog_dump.v
 # wave-viewer state (Surfer, GTKWave)
 *.ron
 *.gtkw
-fpga/tb/ssr_dataplane/ssr_dataplane.\*
+fpga/tb/synsus_dataplane/synsus_dataplane.\*
 
 # ---------------------------------------------------------------- documents
 # the design records stay private (not on GitHub); the baselines' papers and every

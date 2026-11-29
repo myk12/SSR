@@ -4,21 +4,21 @@ bursts hit the network?
 
     ptp_incast.py [--exp e14_ptp_incast] [--data RUN] [--ctl RUN] [--none RUN] [--name e14_ptp_incast] [--settle-ms 50]
 
-The runs (scratchpad ptpburst/run.sh, run_ctl.sh): SSR on -12 / -13 / -11 at 50 Mops/s (e14_shared_c4m500.cfg) for
-600 s, with E14's incast (the random-port trace trace_seed7_1h_3ports.txt, its first 600 s; senders A -14's ConnectX,
-B -14's fpga4 p1; shared queues: every frame in queue 0 of its egress port, capped at 2 MB)
-  data  into the data ports p1 (tag *_ptp_l50; A at 100 Gb/s minus SSR's own rate into a node)
-  ctl   into the control ports p2, where ptp4l and ssrd's gRPC run (tag *_ptp_ctl_l50; A at 99.9 Gb/s,
+The runs (scratchpad ptpburst/run.sh, run_ctl.sh): Synsus on S1 / S3 / S2 at 50 Mops/s (e14_shared_c4m500.cfg) for
+600 s, with E14's incast (the random-port trace trace_seed7_1h_3ports.txt, its first 600 s; senders A S4's ConnectX,
+B S4's fpga4 p1; shared queues: every frame in queue 0 of its egress port, capped at 2 MB)
+  data  into the data ports p1 (tag *_ptp_l50; A at 100 Gb/s minus Synsus's own rate into a node)
+  ctl   into the control ports p2, where ptp4l and synsusd's gRPC run (tag *_ptp_ctl_l50; A at 99.9 Gb/s,
         switch on manifest_e14ctl.yaml)
   none  without incast (tag none).
-Each node's ptp4l (ssrd's, on p2, 128 Syncs a second) is asked for its offset from the grandmaster (node 0) at 128 Hz
+Each node's ptp4l (synsusd's, on p2, 128 Syncs a second) is asked for its offset from the grandmaster (node 0) at 128 Hz
 (ptp_sample.py --phc auto: ptp_<node>_<host>.csv = monotonic s, master_offset ns, gmPresent, the card's PHC ns). The
 grandmaster reads 0 and is left out. Bursts are placed on the cards' clock with e14_common.Offset (card PHC - the
-senders' RDMA PHC, sampled on -13 every 10 s: phc_offsets_13.log); the trace's fourth column is the node whose port
+senders' RDMA PHC, sampled on S3 every 10 s: phc_offsets_13.log); the trace's fourth column is the node whose port
 a burst goes to.
 Per node and run: every sample in the run's 600 s, the samples within a burst (from its start to its end +
 --settle-ms: the servo reacts one Sync later), those of bursts into the node's own port, and outside bursts.
-Figure: left the CCDF of |offset| per run (both replicas pooled); right SSR's time out of the 600 s per node (mean
+Figure: left the CCDF of |offset| per run (both replicas pooled); right Synsus's time out of the 600 s per node (mean
 of the three, the bar spans min..max), from each replica's --series.
 Writes <exp>/<name>.{pdf,png} and <name>_table.tsv.
 """
@@ -117,7 +117,7 @@ with open(os.path.join(out, a.name + "_table.tsv"), "w") as f:
     for r in rows:
         f.write("%s\t%d\t%s\t%d\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f\t%.4f\n" % r)
 
-HOSTS = ("inet-p4lab-12", "inet-p4lab-13", "inet-p4lab-11")
+HOSTS = ("replica-s1", "replica-s3", "replica-s2")
 
 
 def out_s(d, host):
@@ -156,7 +156,7 @@ for lab, _, incast in RUNS:
     ax.plot(v, 1 - np.arange(len(v)) / len(v), drawstyle="steps-post", color=col, ls=ls, lw=1.1, label=lab)
     if bx is None:
         continue
-    # right: SSR's time out of the run per node (the --series of each replica; e14_common.ssr_node)
+    # right: Synsus's time out of the run per node (the --series of each replica; e14_common.synsus_node)
     outs = []
     for h in HOSTS:
         outs.append(out_s(d_of[lab], h))
@@ -164,7 +164,7 @@ for lab, _, incast in RUNS:
     bars.append(lab)
     bx.bar(xi, np.mean(outs), color=col, width=0.65)
     bx.errorbar(xi, np.mean(outs), yerr=[[np.mean(outs) - min(outs)], [max(outs) - np.mean(outs)]], color=fs.INK, lw=0.6, capsize=1.5)
-    print("%-32s SSR out per node: %s s" % (lab, " / ".join("%.1f" % x for x in outs)))
+    print("%-32s Synsus out per node: %s s" % (lab, " / ".join("%.1f" % x for x in outs)))
 ax.set_yscale("log")
 ax.set_xlabel("|Offset| (ns)")
 ax.set_ylabel("CCDF")
@@ -214,6 +214,6 @@ if big:
     bx.set_yscale("log")
 bx.set_xticks(range(len(bars)))
 bx.set_xticklabels([SHORT[b] for b in bars], fontsize=5.5)
-bx.set_ylabel("SSR out (s / 10 min)")
+bx.set_ylabel("Synsus out (s / 10 min)")
 fs.save(fig, out, a.name, rect=(0, 0, 1, 0.84), center_legend=True)
 print("wrote", os.path.join(out, a.name + ".png"))

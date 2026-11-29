@@ -4,7 +4,7 @@ Every plot script imports this and nothing else for its appearance:
 
     import figstyle as fs
     fig, ax = fs.figure("e1")                       # size from SIZES below
-    fs.line(ax, xs, ys, "SSR", "p50", label="SSR median")
+    fs.line(ax, xs, ys, "Synsus", "p50", label="Synsus median")
     fs.vline(ax, cap, "capacity")
     fs.save(fig, run_dir, "e1")                     # e1.pdf + e1.png
 
@@ -59,13 +59,13 @@ SIZES = {
     "e13_tput": (COLUMN, 3.6),   # E13 (2026-10-24): 5 replicas, 2 h a point, throughput against time, three panels (e13_tput_plot.py)
     "e14h_lost": (COLUMN, 2.3),          # E14 1 h (2026-10-26): time lost per burst against its duration (e14_1h_plot.py)
     "e14h_ccdf": (COLUMN, 1.8),
-    "e14h_zoom2": (PAGE, 3.6),          # the same with SSR alone at another load as a second row
+    "e14h_zoom2": (PAGE, 3.6),          # the same with Synsus alone at another load as a second row
     "mu_breakdown": (COLUMN, 1.6),      # Mu's commit latency in parts, measured + the wait estimated (mu_breakdown_plot.py)
-    "fo_cmp": (PAGE, 2.2),              # failure recovery, SSR vs Mu: timeline | time the log stopped (fo_cmp_plot.py)
+    "fo_cmp": (PAGE, 2.2),              # failure recovery, Synsus vs Mu: timeline | time the log stopped (fo_cmp_plot.py)
     "e14h_window": (COLUMN, 1.225),
     "e14h_burst": (2.0, 1.5),
     "e14h_tput5": (2.0, 1.72),  # Fig. 20 (2026-11-23): e14h_burst's width, its two panels taller, to stand as high as Fig. 19 beside it
-    "e14h_lost_small": (2.0, 1.5),  # E14: e14h_lost beside the half-column figures (e14_1h_plot.py --small)     # E14: both systems through one burst, beside another (e14_burst.py; the size of e4_cdf)   # E14: SSR and Waverunner through one stretch with several bursts (e14_window.py)
+    "e14h_lost_small": (2.0, 1.5),  # E14: e14h_lost beside the half-column figures (e14_1h_plot.py --small)     # E14: both systems through one burst, beside another (e14_burst.py; the size of e4_cdf)   # E14: Synsus and Waverunner through one stretch with several bursts (e14_window.py)
     "e14h_zoom": (PAGE, 2.1),           # E14 1 h: both systems around single bursts, a panel each (e14_1h_zoom.py)
     "e14h_tput": (PAGE, 3.0),           # E14 1 h: each system's rate over the hour, a panel each (e14_1h_tput.py)
     "e14h_tput_hour1": (PAGE, 1.5),     # the appendix's hour, both systems in one panel in Mops/s (2026-11-28, the author; e14_1h_tput.py --overlay --size)
@@ -87,17 +87,17 @@ DEFAULT_SIZE = (COLUMN, 1.7)  # a figure's default size if not in SIZES
 # ------------------------------------------------------------------------------
 
 # The categorical order (light surface). Baselines take the next free slot in SYSTEMS, in the order they are
-# added. 2026-11-19 (the author): SSR (Synsus) green = slot 3, Waverunner blue = slot 1 (blue reads as a baseline);
-# scarHW cyan (its bright green sat next to SSR's).
+# added. 2026-11-19 (the author): Synsus (Synsus) green = slot 3, Waverunner blue = slot 1 (blue reads as a baseline);
+# scarHW cyan (its bright green sat next to Synsus's).
 # 2026-11-21 (the author): warm to cool by where a system sits in the latency-throughput plane: upper left (slow, low
 # throughput) red, lower right (fast, high throughput) blue-green. eRPC dark red, NOPaxos vermilion and Mu gold (as in
 # Section 2's figures), scarHW a muted violet (it should not stand out; a muted cyan #7fadb6 was rejected), Waverunner blue, Synsus green; SW-Synsus, the
 # protocol's software control, charcoal outside the gradient. Tried and rejected the same day: a deeper set, IBM Carbon,
 # Observable 10, grey baselines. Worst-pair OKLab distance over all seven: normal 15.2, deutan 8.5, protan 9.3.
 SLOTS = ["#0154b9", "#d03e04", "#017f53", "#c28604", "#8e1b1b", "#7f6c94", "#4a4f55"]
-SSR_COLOR = SLOTS[2]
-# variants of SSR alone (E3 host paths, E1 round configurations): the first (the default) in SSR_COLOR, so blue is
-# not read as SSR next to the baseline figures (2026-11-19, the author: e3_cdf, e3_sweep, e1_sweep_half)
+SYNSUS_COLOR = SLOTS[2]
+# variants of Synsus alone (E3 host paths, E1 round configurations): the first (the default) in SYNSUS_COLOR, so blue is
+# not read as Synsus next to the baseline figures (2026-11-19, the author: e3_cdf, e3_sweep, e1_sweep_half)
 def mute(hex_color, k=0.4, toward="#9c9c9c"):
     """The colour mixed k of the way toward a mid grey: less saturated, about as light (2026-11-23, the author: the
     variant figures' colours were too loud next to the systems' figures)."""
@@ -107,7 +107,7 @@ def mute(hex_color, k=0.4, toward="#9c9c9c"):
 
 
 # Variants of one system (round configurations, host paths, latency parts): a palette of their own may be tried with
-# SSR_VARIANT_PAL (2026-11-23, the author); "orig" = the systems' slots in variant order (green first).
+# SYNSUS_VARIANT_PAL (2026-11-23, the author); "orig" = the systems' slots in variant order (green first).
 VARIANT_PALETTES = {
     "orig":    [SLOTS[2], SLOTS[1], SLOTS[0]] + SLOTS[3:],
     "okabe":   ["#009E73", "#D55E00", "#0072B2", "#E69F00", "#CC79A7", "#56B4E9", "#000000"],   # Okabe-Ito
@@ -117,18 +117,18 @@ VARIANT_PALETTES = {
     "bg1":     ["#1B9E77", "#08306B", "#4292C6", "#74C476", "#00695C", "#9ECAE1", "#005A32"],
     "bg2":     ["#0F7B6C", "#2166AC", "#5AAE61", "#053061", "#67A9CF", "#1B7837", "#92C5DE"],
 }
-VARIANT_SLOTS = VARIANT_PALETTES[os.environ.get("SSR_VARIANT_PAL", "bg2")]   # blue-green bg2 chosen 2026-11-23 (the author)
+VARIANT_SLOTS = VARIANT_PALETTES[os.environ.get("SYNSUS_VARIANT_PAL", "bg2")]   # blue-green bg2 chosen 2026-11-23 (the author)
 SCARHW_COLOR = SLOTS[5]
 
 SYSTEMS = {
-    "SSR":         dict(color=SSR_COLOR, marker="o"),
-    # SSR at two round lengths in one figure (E1): one hue, the shorter round dashed
-    "SSR (8 µs)":  dict(color=SSR_COLOR, marker="o"),
-    "SSR (4 µs)":  dict(color=SSR_COLOR, marker="^", linestyle="--"),
-    # the baseline comparison (2026-10-14): SSR's latency point and its throughput point (rev107p); D = the paper's
+    "Synsus":         dict(color=SYNSUS_COLOR, marker="o"),
+    # Synsus at two round lengths in one figure (E1): one hue, the shorter round dashed
+    "Synsus (8 µs)":  dict(color=SYNSUS_COLOR, marker="o"),
+    "Synsus (4 µs)":  dict(color=SYNSUS_COLOR, marker="^", linestyle="--"),
+    # the baseline comparison (2026-10-14): Synsus's latency point and its throughput point (rev107p); D = the paper's
     # stage count = pipe_depth + 1 (2026-10-29)
-    "SSR (2 µs, D=3)": dict(color=SSR_COLOR, marker="^", linestyle="--"),
-    "SSR (8 µs, D=2)": dict(color=SSR_COLOR, marker="o"),
+    "Synsus (2 µs, D=3)": dict(color=SYNSUS_COLOR, marker="^", linestyle="--"),
+    "Synsus (8 µs, D=2)": dict(color=SYNSUS_COLOR, marker="o"),
     "NOPaxos":     dict(color=SLOTS[1], marker="s"),
     "Waverunner":  dict(color=SLOTS[0], marker="D"),   # FPGA Raft (NSDI'23), bench/baselines/waverunner
     # the same with its control plane in the loop (bench/wvr_raft.c, 2026-10-15): the software keeps the log
@@ -140,7 +140,7 @@ SYSTEMS = {
     "Chora":       dict(color=SLOTS[4], marker="P"),
     "scarHW":      dict(color=SCARHW_COLOR, marker="X"),
     "scarHW-P":    dict(color=SCARHW_COLOR, marker="P", linestyle="--"),   # scarHW pipelined (Fig. 2b), 4 units
-    "SW-SSR":      dict(color=SLOTS[6], marker="o"),   # and its host path alone (S1's selfint)
+    "SW-Synsus":      dict(color=SLOTS[6], marker="o"),   # and its host path alone (S1's selfint)
 }
 
 # How one system's statistics differ: the centre solid with filled markers,
@@ -188,7 +188,7 @@ def figure(name, nrows=1, ncols=1, **kw):
     return plt.subplots(nrows, ncols, figsize=SIZES.get(name, DEFAULT_SIZE), **kw)
 
 
-def line(ax, x, y, system="SSR", stat="p50", label=None, **kw):
+def line(ax, x, y, system="Synsus", stat="p50", label=None, **kw):
     """One statistic of one system, in that system's hue and that statistic's style."""
     s, t = SYSTEMS[system], STATS[stat]
     return ax.plot(x, y, linestyle=s.get("linestyle", t["linestyle"]), linewidth=t["linewidth"], color=s["color"],
@@ -255,23 +255,23 @@ def optimal_line(ax, x_max, y_min, y_top, label="Optimal"):
 
 
 # The system's name as the figures print it (the author, 2026-11-16: the paper's system is Synsus; the APSys
-# version used SSR). Scripts, results and SYSTEMS keys keep "SSR"; every text of a figure is renamed as it is saved.
-DISPLAY_NAME = os.environ.get("SSR_DISPLAY_NAME", "Synsus")
+# version used Synsus). Scripts, results and SYSTEMS keys keep "Synsus"; every text of a figure is renamed as it is saved.
+DISPLAY_NAME = os.environ.get("SYNSUS_DISPLAY_NAME", "Synsus")
 
 
 def _display_name(fig):
     import re
     import matplotlib.text, matplotlib.ticker
-    sub = lambda t: re.sub(r"(?<![A-Za-z0-9_])SSR(?![A-Za-z0-9_])", DISPLAY_NAME, t)
+    sub = lambda t: re.sub(r"(?<![A-Za-z0-9_])Synsus(?![A-Za-z0-9_])", DISPLAY_NAME, t)
     for t in fig.findobj(matplotlib.text.Text):
-        if "SSR" in t.get_text():
+        if "Synsus" in t.get_text():
             t.set_text(sub(t.get_text()))
     for ax in fig.axes:                 # tick labels given as a list are re-read from the formatter at draw time
         for axis in (ax.xaxis, ax.yaxis):
             f = axis.get_major_formatter()
             if isinstance(f, matplotlib.ticker.FixedFormatter):
                 f.seq = [sub(x) for x in f.seq]
-            elif any("SSR" in t.get_text() for t in axis.get_ticklabels()):     # e.g. category names as bar positions
+            elif any("Synsus" in t.get_text() for t in axis.get_ticklabels()):     # e.g. category names as bar positions
                 axis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, pos, f=f: sub(f(x, pos))))
 
 
@@ -281,7 +281,7 @@ def _display_name(fig):
 # so that, printed, axis labels are 8.5 pt, ticks 7.5 pt and nothing is below 7 pt; in a figure printed narrower
 # than 2 in (the half-column pairs, Section 2's row of four) 7.5 / 7 / 6.5 pt, since a longer axis label there no
 # longer fits beside its 1.2-in axes. PRINTED maps a figure's drawn width to its printed one (the paper's
-# \includegraphics widths); SSR_FIG_TEXT=0 keeps the old sizes. A text with gid "dense" (numbers packed on or between
+# \includegraphics widths); SYNSUS_FIG_TEXT=0 keeps the old sizes. A text with gid "dense" (numbers packed on or between
 # bars, where the floor would make neighbours overlap) only grows by a quarter, to at least 5.5 pt.
 PRINTED = {2.0: 0.49 * 3.335, 1.7: 0.24 * 7.0, 3.33: 3.335, 7.0: 7.0}
 TEXT_SIZES = {"small": (6.5, 7.0, 7.5), "large": (7.0, 7.5, 8.5)}    # floor, ticks, axis labels (printed pt)
@@ -289,7 +289,7 @@ TEXT_SIZES = {"small": (6.5, 7.0, 7.5), "large": (7.0, 7.5, 8.5)}    # floor, ti
 
 def _text_for_print(fig):
     import matplotlib.text
-    if os.environ.get("SSR_FIG_TEXT", "1") == "0":
+    if os.environ.get("SYNSUS_FIG_TEXT", "1") == "0":
         return
     w = round(fig.get_figwidth(), 2)
     shrink = PRINTED.get(w, w) / w
@@ -338,8 +338,8 @@ def top_legend(fig, handles, labels, ncol, spread=True, **kw):
                 borderpad=0.1)
     opts.update(kw)
     lg = fig.legend(handles, labels, **opts)
-    lg._ssr_top = True
-    lg._ssr_nospread = not spread      # spread=False: kept compact over the axes' middle (Fig. 13, 2026-11-23)
+    lg._synsus_top = True
+    lg._synsus_nospread = not spread      # spread=False: kept compact over the axes' middle (Fig. 13, 2026-11-23)
     return lg
 
 
@@ -394,11 +394,11 @@ def spread_legends(fig, x0, x1):
     texts were enlarged after it was made, its spacings were not) to measure, once with the wider column spacing."""
     for lg in list(fig.legends):
         ncol = lg._ncols
-        nospread = getattr(lg, "_ssr_nospread", False)   # still remade at the printed size, only not widened
+        nospread = getattr(lg, "_synsus_nospread", False)   # still remade at the printed size, only not widened
         texts = lg.get_texts()
         size = texts[0].get_fontsize()
         keep = [(t.get_fontweight(), t.get_color(), t.get_gid(), t.get_fontsize()) for t in texts]
-        top = getattr(lg, "_ssr_top", False)
+        top = getattr(lg, "_synsus_top", False)
 
         k = lg._fontsize / size      # the spacings in font sizes, kept as long as they were before the enlargement
 
@@ -410,12 +410,12 @@ def spread_legends(fig, x0, x1):
                              borderpad=lg.borderpad * k, columnspacing=cs)
             for t, (w_, c_, g_, z_) in zip(new.get_texts(), keep):
                 t.set_fontweight(w_); t.set_color(c_); t.set_gid(g_); t.set_fontsize(z_)
-            new._ssr_top = top
+            new._synsus_top = top
             return new
 
         lg.remove()
         new = make(lg.columnspacing * k)
-        new._ssr_nospread = nospread
+        new._synsus_nospread = nospread
         if ncol < 2 or nospread:
             continue
         fig.canvas.draw()
@@ -439,7 +439,7 @@ LINE_MAIN = 1.0     # printed pt of every main data line (2026-11-23, the author
 def _lines_for_print(fig):
     """Data lines drawn at 0.85 pt or more (the scripts' 0.9 / 1.2 / 1.4 / 1.6) print at LINE_MAIN; thinner ones
     (fine bins, reference lines, whiskers) are thin on purpose and stay as drawn. Legend handles follow their lines."""
-    if os.environ.get("SSR_FIG_TEXT", "1") == "0":
+    if os.environ.get("SYNSUS_FIG_TEXT", "1") == "0":
         return
     w = round(fig.get_figwidth(), 2)
     shrink = PRINTED.get(w, w) / w
@@ -487,7 +487,7 @@ def line_label(ax, xs, ys, text, at_x, color=None, fontsize=6.5, gap=1.5, below=
     t = ax.annotate(text, (at_x, f(at_x)), xytext=(0, -gap if below else gap), textcoords="offset points", ha="center",
                     va="top" if below else "bottom",
                     color=color or INK_MUTED, fontsize=fontsize, rotation_mode="anchor")
-    t._ssr_slope = (ax, (at_x - dx, f(at_x - dx)), (at_x + dx, f(at_x + dx)))
+    t._synsus_slope = (ax, (at_x - dx, f(at_x - dx)), (at_x + dx, f(at_x + dx)))
     return t
 
 
@@ -495,8 +495,8 @@ def _slope_labels(fig):
     fig.canvas.draw()
     for ax in fig.axes:
         for t in ax.texts:
-            if hasattr(t, "_ssr_slope"):
-                a, p0, p1 = t._ssr_slope
+            if hasattr(t, "_synsus_slope"):
+                a, p0, p1 = t._synsus_slope
                 (x0, y0), (x1, y1) = a.transData.transform([p0, p1])
                 t.set_rotation(np.degrees(np.arctan2(y1 - y0, x1 - x0)))
 
@@ -509,7 +509,7 @@ def save(fig, directory, name, rect=None, center_legend=False, box=None):
     _capitalize_legends(fig)
     _text_for_print(fig)
     _lines_for_print(fig)
-    tops = [lg for lg in fig.legends if getattr(lg, "_ssr_top", False)]
+    tops = [lg for lg in fig.legends if getattr(lg, "_synsus_top", False)]
     if tops:        # top_legend: the figure grows by the legend's height, the axes below it keep their size
         fig.canvas.draw()
         L = max(lg.get_window_extent().height for lg in tops) / fig.dpi + 0.04
@@ -534,7 +534,7 @@ def save(fig, directory, name, rect=None, center_legend=False, box=None):
             lg.set_bbox_to_anchor(((c.x0 + c.x1) / 2 + shift, 1.0), transform=fig.transFigure)
     _headers_center(fig)
     _slope_labels(fig)
-    if os.environ.get("SSR_FIG_DEBUG"):
+    if os.environ.get("SYNSUS_FIG_DEBUG"):
         fig.canvas.draw()
         r = fig.canvas.get_renderer()
         for lg in fig.legends:

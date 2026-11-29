@@ -3,7 +3,7 @@
 `default_nettype none
 
 /*
- * wvr_tx_engine - the frames a node sends, onto ssr_tx_mux.
+ * wvr_tx_engine - the frames a node sends, onto synsus_tx_mux.
  *
  *   APPENDs (leader): as they come out of wvr_retx_ring, header and operation
  *   stored whole there by the packet generator; only the last beat's keep is
@@ -47,7 +47,7 @@ module wvr_tx_engine #
     input  wire [7:0]                   i_reply_dst,
     input  wire [47:0]                  i_reply_index,
 
-    // ---- to ssr_tx_mux
+    // ---- to synsus_tx_mux
     output wire [AXIS_DATA_WIDTH-1:0]   m_axis_tdata,
     output wire [AXIS_KEEP_WIDTH-1:0]   m_axis_tkeep,
     output wire                         m_axis_tvalid,

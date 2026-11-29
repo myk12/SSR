@@ -23,19 +23,19 @@ from cocotbext.pcie.xilinx.us import UltraScalePlusPcieDevice
 
 try:
     import mqnic
-    import ssr_dataplane as ssr
-    import ssr_sim_harness as ssr_sim
-    import ssr_packet
-    import ssr_verdict
+    import synsus_dataplane as synsus
+    import synsus_sim_harness as synsus_sim
+    import synsus_packet
+    import synsus_verdict
 except ImportError:
     # attempt import from current directory
     sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
     try:
         import mqnic
-        import ssr_dataplane as ssr
-        import ssr_sim_harness as ssr_sim
-        import ssr_packet
-        import ssr_verdict
+        import synsus_dataplane as synsus
+        import synsus_sim_harness as synsus_sim
+        import synsus_packet
+        import synsus_verdict
     finally:
         del sys.path[0]
 
@@ -718,72 +718,72 @@ async def run_test_nic(dut):
 
 
 # =============================================================================
-# SSR: the dataplane end to end inside Corundum
+# Synsus: the dataplane end to end inside Corundum
 # =============================================================================
 #
-# These tests run the SSR app block through the real mqnic core: the real PCIe
+# These tests run the Synsus app block through the real mqnic core: the real PCIe
 # DMA engine (cocotbext-pcie's root complex behind it), the real interface and
 # port pipelines, the cocotbext-eth MAC model on the port. Two modelled peers
-# (ssr_sim_harness) put their frames on SSR's port at a real peer's transmit
-# instant; the driver model (ssr_dataplane) does what a driver would.
+# (synsus_sim_harness) put their frames on Synsus's port at a real peer's transmit
+# instant; the driver model (synsus_dataplane) does what a driver would.
 #
 # The exhaustive version of the protocol - the rejection ladder rung by rung,
 # the fence under held completions, DMA errors, stale records - is
-# tb/ssr_dataplane's tb_ssr_dataplane.v against the wrapper alone, in minutes.
+# tb/synsus_dataplane's tb_synsus_dataplane.v against the wrapper alone, in minutes.
 # What is proved here is that the wrapper is wired into Corundum and that
 # Corundum's DMA engine, its DMA RAM, its transmit/receive pipelines and its
 # MAC agree with the models that bench used:
 #
-#   run_test_ssr_dataplane     bring-up, steady state: peer pages byte for
+#   run_test_synsus_dataplane     bring-up, steady state: peer pages byte for
 #                              byte, our proposals as fragments, the arrival
 #                              budget through Corundum's receive path
-#   run_test_ssr_backlog       24 proposals across three doorbells and a ring
+#   run_test_synsus_backlog       24 proposals across three doorbells and a ring
 #                              wrap: in order, <= 5 a round, every byte
-#   run_test_ssr_short_peer    a peer one fragment short: ACK_DISAGREE, its
+#   run_test_synsus_short_peer    a peer one fragment short: ACK_DISAGREE, its
 #                              prefix committed, out of the sound set, its
 #                              later frames on the sound rung
-#   run_test_ssr_halt_recover  both peers silent: halt (reason, witness,
+#   run_test_synsus_halt_recover  both peers silent: halt (reason, witness,
 #                              silent and deaf), then the driver's recovery:
 #                              reboot, a fresh run id, records resume
-#   run_test_ssr_nic_coexist   host traffic on both interfaces while the
+#   run_test_synsus_nic_coexist   host traffic on both interfaces while the
 #                              protocol runs: the other interface untouched,
-#                              SSR's shared with the host, no round lost
+#                              Synsus's shared with the host, no round lost
 #
 # Every test brings the whole NIC up (~30 us of simulation); a round is 4 us
 # and simulates in about four seconds of wall time.
 
-SSR_RUN_ID = 0x77
-SSR_NODE_ID = 0                 # what write_config() gives the DUT
-SSR_MACS = ("02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03")
-SSR_PEERS = (1, 2)
-SSR_PEER_FRAGS = 2              # fragments per peer per round, by default
-SSR_ROUND_NS = 4000
-SSR_CTRL_WINDOW_NS = 646        # CFG_CTRL_DEADLINE_NS: a control frame past it is late
+SYNSUS_RUN_ID = 0x77
+SYNSUS_NODE_ID = 0                 # what write_config() gives the DUT
+SYNSUS_MACS = ("02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03")
+SYNSUS_PEERS = (1, 2)
+SYNSUS_PEER_FRAGS = 2              # fragments per peer per round, by default
+SYNSUS_ROUND_NS = 4000
+SYNSUS_CTRL_WINDOW_NS = 646        # CFG_CTRL_DEADLINE_NS: a control frame past it is late
 
 
-def ssr_peer_stream(node: int, marker: int, frags: int = SSR_PEER_FRAGS) -> bytes:
+def synsus_peer_stream(node: int, marker: int, frags: int = SYNSUS_PEER_FRAGS) -> bytes:
     """A peer's payload for one round: `frags` full fragments whose bytes say
     which node and which marker they belong to."""
-    one = bytes(((node << 4) ^ marker ^ i) & 0xFF for i in range(ssr_packet.FRAG_BYTES))
+    one = bytes(((node << 4) ^ marker ^ i) & 0xFF for i in range(synsus_packet.FRAG_BYTES))
     return one * frags
 
 
-class SSRBench:
-    """One node of a three-node cluster, running: the NIC, its driver, the SSR
+class SynsusBench:
+    """One node of a three-node cluster, running: the NIC, its driver, the Synsus
     driver with its rings, and the two peers on the port."""
 
     def __init__(self, dut):
         self.dut = dut
         self.tb = TB(dut, msix_count=2**len(dut.core_pcie_inst.irq_index))
         self.log = self.tb.log
-        self.dp = dut.core_pcie_inst.core_inst.app.app_block_inst.ssr_dataplane_inst
-        self.dev = ssr.SSRDevice()
+        self.dp = dut.core_pcie_inst.core_inst.app.app_block_inst.synsus_dataplane_inst
+        self.dev = synsus.SynsusDevice()
         self.harness = None
-        self.arrivals = []          # (round_id, ns into the round) of every SSR header at ssr_rx_engine
+        self.arrivals = []          # (round_id, ns into the round) of every Synsus header at synsus_rx_engine
         self._watcher = None
         self.skipped = []           # records of other kinds next_record() passed over
 
-    async def bringup(self, *, run_id=SSR_RUN_ID, peer_frags=SSR_PEER_FRAGS, settle_rounds=3, probe=False,
+    async def bringup(self, *, run_id=SYNSUS_RUN_ID, peer_frags=SYNSUS_PEER_FRAGS, settle_rounds=3, probe=False,
                       pipe_depth=1, frag_delay=0, tx_start_ns=None, ctrl_deadline_ns=None,
                       pay_pre_end_ns=0, frag_early_ns=None, round_offset=0):
         tb = self.tb
@@ -793,10 +793,10 @@ class SSRBench:
         for interface in tb.driver.interfaces:
             await interface.ndevs[0].open()
 
-        # The SSR driver: probe, configure, rings, delivery on BEFORE joining.
-        tb.log.info("Init SSR driver")
+        # The Synsus driver: probe, configure, rings, delivery on BEFORE joining.
+        tb.log.info("Init Synsus driver")
         await self.dev.probe(tb.driver)
-        # What ssrd does: the cluster and the round into the 0x040 block. The
+        # What synsusd does: the cluster and the round into the 0x040 block. The
         # numbers are for 1 KiB frames at 4000 ns (prop 250 in the model: cutoff
         # 4000 - 84 - 250 - 50 - 32, a fragment every 43 cycles = 2 x 83.84 ns x
         # 1.02), and the payload ring cut for 5 fragments: 16 pages a region
@@ -804,35 +804,35 @@ class SSRBench:
         # CFG_PAY_GEOMETRY is exercised.
         # tx_start_ns moves the control frame to offset x (docs/pipeline.md "The
         # control-frame offset x"), the deadline with it and the peers with it.
-        tx_start = ssr_sim.TX_START_NS if tx_start_ns is None else tx_start_ns
-        deadline = SSR_CTRL_WINDOW_NS if ctrl_deadline_ns is None else ctrl_deadline_ns
-        await self.dev.write_config(node_id=SSR_NODE_ID, node_count=3, round_ns=SSR_ROUND_NS,
+        tx_start = synsus_sim.TX_START_NS if tx_start_ns is None else tx_start_ns
+        deadline = SYNSUS_CTRL_WINDOW_NS if ctrl_deadline_ns is None else ctrl_deadline_ns
+        await self.dev.write_config(node_id=SYNSUS_NODE_ID, node_count=3, round_ns=SYNSUS_ROUND_NS,
                                     tx_start_ns=tx_start, ctrl_deadline_ns=deadline,
                                     pay_cutoff_ns=3584, pace_period=43, pay_gap=32, frags_per_round=5,
                                     region_shift=14, pay_depth_log2=6, probe=probe, pipe_depth=pipe_depth,
                                     pay_pre_end_ns=pay_pre_end_ns, round_offset=round_offset)
         ident = await self.dev.read_identity()
-        tb.log.info("SSR identity: %s", ident)
-        assert ident.node_id == SSR_NODE_ID and ident.node_count == 3 and ident.round_ns == SSR_ROUND_NS
+        tb.log.info("Synsus identity: %s", ident)
+        assert ident.node_id == SYNSUS_NODE_ID and ident.node_count == 3 and ident.round_ns == SYNSUS_ROUND_NS
         await self.dev.open()
         await self.dev.start()
         g = self.dev.delivery.geometry
         tb.log.info("delivery geometry: %s", g)
-        assert g.node_count == 3 and g.page_bytes == ssr_packet.FRAME_BYTES
+        assert g.node_count == 3 and g.page_bytes == synsus_packet.FRAME_BYTES
         assert await self.dev.delivery.read_fault() == 0
 
-        # The peers, on SSR's port (interface SSR_IF_INDEX = 0, port 0).
-        self.harness = ssr_sim.SSRSimHarness(
+        # The peers, on Synsus's port (interface SYNSUS_IF_INDEX = 0, port 0).
+        self.harness = synsus_sim.SynsusSimHarness(
             dut_port=tb.port_mac[0],
             round_start_pulse=self.dp.round_start_pulse,
             round_id=self.dp.current_round_id,
             run_id=self.dp.core_rx_run_id,
             sound_set=self.dp.core_rx_sound_set,
-            cluster_config=ssr_sim.ClusterConfig(num_nodes=3, mac_addresses=SSR_MACS,
-                                                 rtl_node_id=SSR_NODE_ID),
+            cluster_config=synsus_sim.ClusterConfig(num_nodes=3, mac_addresses=SYNSUS_MACS,
+                                                 rtl_node_id=SYNSUS_NODE_ID),
             tx_offset_ns=tx_start)
-        for node in SSR_PEERS:
-            self.harness.peer_payload[node] = ssr_peer_stream(node, 0, peer_frags)
+        for node in SYNSUS_PEERS:
+            self.harness.peer_payload[node] = synsus_peer_stream(node, 0, peer_frags)
         self.harness.pipe_depth = pipe_depth
         self.harness.frag_delay = frag_delay
         self.harness.frag_early_ns = frag_early_ns
@@ -894,7 +894,7 @@ class SSRBench:
     def delta(after: dict, before: dict) -> dict:
         return {k: after[k] - before[k] for k in after}
 
-    async def next_record(self, *, round_id=None, within=12, kind=ssr_verdict.KIND_COMMIT):
+    async def next_record(self, *, round_id=None, within=12, kind=synsus_verdict.KIND_COMMIT):
         """The next delivered record of `kind` (a commit unless asked), or the
         one about round_id (bounded). Records of other kinds - a JOIN at an
         activation, say - are logged, kept in self.skipped and passed over
@@ -912,11 +912,11 @@ class SSRBench:
             assert d.record.round_id < round_id, f"round {round_id} was never delivered (saw {d.record.round_id})"
         raise AssertionError(f"no record for round {round_id} within {within}")
 
-    def check_peer_pages(self, delivered, node: int, stream: bytes, frags: int = SSR_PEER_FRAGS):
+    def check_peer_pages(self, delivered, node: int, stream: bytes, frags: int = SYNSUS_PEER_FRAGS):
         rec = delivered.record
         assert rec.frag_counts[node] == frags, f"node {node}: frag_count {rec.frag_counts[node]}, expected {frags}"
         got = b"".join(delivered.pages[node])
-        assert got == stream[:frags * ssr_packet.FRAG_BYTES], f"node {node}'s pages do not match what it sent"
+        assert got == stream[:frags * synsus_packet.FRAG_BYTES], f"node {node}'s pages do not match what it sent"
 
     async def collect_fragments(self, n: int, *, limit: int = 400):
         """The next n fragments the RTL node transmits: (round_id, frag_idx, payload),
@@ -925,11 +925,11 @@ class SSRBench:
         last = None
         for _ in range(limit):
             frame = await self.harness.recv()
-            assert frame.node_id == SSR_NODE_ID and frame.run_id == self.dev.consensus._last_run_id
+            assert frame.node_id == SYNSUS_NODE_ID and frame.run_id == self.dev.consensus._last_run_id
             if frame.is_ctrl:
                 assert frame.length == 0 and frame.frag_idx == 0
                 continue
-            assert frame.length == ssr_packet.FRAG_BYTES
+            assert frame.length == synsus_packet.FRAG_BYTES
             assert all(a == 0 for a in frame.ack), "a fragment carries no ack"
             want = 0 if last is None or last[0] != frame.round_id else last[1] + 1
             assert frame.frag_idx == want, f"round {frame.round_id} fragment {frame.frag_idx}, expected {want}"
@@ -948,7 +948,7 @@ class SSRBench:
         while True:
             try:
                 d = await self.dev.delivery.recv(timeout_polls=20)
-            except ssr.SSRTimeoutError:
+            except synsus.SynsusTimeoutError:
                 return last
             self.drained.append(d.record)
             last = d.record.seq
@@ -963,16 +963,16 @@ class SSRBench:
 
 
 @cocotb.test()
-async def run_test_ssr_dataplane(dut):
+async def run_test_synsus_dataplane(dut):
     """Bring-up and steady state. Peer pages land byte for byte and every round
     is decided and delivered; our proposals leave as fragments and the records
     say so; control frames arrive inside the control window through Corundum's
     receive path; nothing is dropped on the way."""
-    b = await SSRBench(dut).bringup()
+    b = await SynsusBench(dut).bringup()
     dev, harness, tb = b.dev, b.harness, b.tb
 
     # The receive budget through Corundum: peers transmit at 332 ns, their
-    # control frames must reach ssr_rx_engine before 646 ns. The peers send
+    # control frames must reach synsus_rx_engine before 646 ns. The peers send
     # both control frames first, so the first two arrivals of a round are them.
     await b.quiet()
     rx0 = await b.rx_counters()
@@ -982,15 +982,15 @@ async def run_test_ssr_dataplane(dut):
     by_round = {}
     for rid, ns in b.arrivals:
         by_round.setdefault(rid, []).append(round(ns))
-    tb.log.info("SSR frame headers at ssr_rx_engine, ns into their round: %s", by_round)
-    full = [v for v in by_round.values() if len(v) == 2 + 2 * SSR_PEER_FRAGS]
-    assert len(full) >= 2, f"expected whole rounds of 2 control + {2*SSR_PEER_FRAGS} payload frames: {by_round}"
+    tb.log.info("Synsus frame headers at synsus_rx_engine, ns into their round: %s", by_round)
+    full = [v for v in by_round.values() if len(v) == 2 + 2 * SYNSUS_PEER_FRAGS]
+    assert len(full) >= 2, f"expected whole rounds of 2 control + {2*SYNSUS_PEER_FRAGS} payload frames: {by_round}"
     for v in full:
-        assert v[0] >= ssr_sim.TX_START_NS and v[1] < SSR_CTRL_WINDOW_NS, \
+        assert v[0] >= synsus_sim.TX_START_NS and v[1] < SYNSUS_CTRL_WINDOW_NS, \
             f"control frames must land in [332, 646): {v}"
     d = b.delta(await b.rx_counters(), rx0)
     tb.log.info("rx counters over 4 steady rounds: %s", d)
-    assert d["rx_ctrl"] == 8 and d["rx_accept"] == 8 + 8 * SSR_PEER_FRAGS and d["rx_frames"] == d["rx_accept"]
+    assert d["rx_ctrl"] == 8 and d["rx_accept"] == 8 + 8 * SYNSUS_PEER_FRAGS and d["rx_frames"] == d["rx_accept"]
     for k in ("rx_malformed", "rx_ctrl_late", "rx_window_drop", "rx_member_drop", "rx_sound_drop",
               "rx_run_drop", "rx_round_drop", "rx_ack_disagree", "rx_host_frames"):
         assert d[k] == 0, f"{k} moved in steady state: {d}"
@@ -999,11 +999,11 @@ async def run_test_ssr_dataplane(dut):
     for _ in range(4):
         delivered = await b.next_record()
         rec = delivered.record
-        assert rec.run_id == SSR_RUN_ID and rec.node_count == 3 and rec.self_index == SSR_NODE_ID
+        assert rec.run_id == SYNSUS_RUN_ID and rec.node_count == 3 and rec.self_index == SYNSUS_NODE_ID
         assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
-        for node in SSR_PEERS:
-            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
-        assert rec.frag_counts[SSR_NODE_ID] == 0, "nothing proposed yet"
+        for node in SYNSUS_PEERS:
+            b.check_peer_pages(delivered, node, synsus_peer_stream(node, 0))
+        assert rec.frag_counts[SYNSUS_NODE_ID] == 0, "nothing proposed yet"
     # and the records are one per round, in order
     seq0 = rec.seq
     nxt = await b.next_record()
@@ -1013,7 +1013,7 @@ async def run_test_ssr_dataplane(dut):
     # wire carrying exactly those bytes, beats 1..63 of each entry.
     await b.quiet()
     tx0 = await b.tx_counters()
-    pieces = [bytes((0xA0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(3)]
+    pieces = [bytes((0xA0 + i + j) & 0xFF for j in range(synsus_packet.FRAG_BYTES)) for i in range(3)]
     res = await dev.proposal.propose(pieces)
     assert res.count == 3 and res.consumer == dev.proposal.producer
     frags = await b.collect_fragments(3)
@@ -1025,13 +1025,13 @@ async def run_test_ssr_dataplane(dut):
     for _ in range(8):
         delivered = await b.next_record()
         rec = delivered.record
-        if rec.frag_counts[SSR_NODE_ID]:
+        if rec.frag_counts[SYNSUS_NODE_ID]:
             assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
-        ours += rec.frag_counts[SSR_NODE_ID]
+        ours += rec.frag_counts[SYNSUS_NODE_ID]
         if ours >= 3:
             break
     assert ours == 3, f"the records committed {ours} of our fragments, expected 3"
-    assert delivered.record.own_first + delivered.record.frag_counts[SSR_NODE_ID] == dev.proposal.producer
+    assert delivered.record.own_first + delivered.record.frag_counts[SYNSUS_NODE_ID] == dev.proposal.producer
     assert await dev.proposal.read_next() == dev.proposal.producer
     await b.quiet()
     dt = b.delta(await b.tx_counters(), tx0)
@@ -1043,10 +1043,10 @@ async def run_test_ssr_dataplane(dut):
     harness.peer_payload[2] = b""
     await harness.midround()
     empty_round = b.round_id()
-    harness.peer_payload[2] = ssr_peer_stream(2, 0)
+    harness.peer_payload[2] = synsus_peer_stream(2, 0)
     delivered = await b.next_record(round_id=empty_round)
     rec = delivered.record
-    assert rec.frag_counts[2] == 0 and rec.frag_counts[1] == SSR_PEER_FRAGS
+    assert rec.frag_counts[2] == 0 and rec.frag_counts[1] == SYNSUS_PEER_FRAGS
     assert rec.commit_set == 0b111 and rec.present_set == 0b111
     assert 2 not in delivered.pages
 
@@ -1061,16 +1061,16 @@ async def run_test_ssr_dataplane(dut):
 
 
 @cocotb.test()
-async def run_test_ssr_backlog(dut):
+async def run_test_synsus_backlog(dut):
     """A backlog deeper than a round, across three doorbells and a wrap of the
     16-entry proposal ring: every entry leaves as exactly one fragment, in
     posting order, at most five a round, with its bytes intact; the records
     count all of them and the ring's consumer catches up."""
-    b = await SSRBench(dut).bringup()
+    b = await SynsusBench(dut).bringup()
     dev, tb = b.dev, b.tb
 
     total = 24
-    pieces = [bytes(((0x10 * (i + 1)) + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(total)]
+    pieces = [bytes(((0x10 * (i + 1)) + j) & 0xFF for j in range(synsus_packet.FRAG_BYTES)) for i in range(total)]
     await b.quiet()
     tx0 = await b.tx_counters()
     posted = 0
@@ -1097,16 +1097,16 @@ async def run_test_ssr_backlog(dut):
     for _ in range(12):
         delivered = await b.next_record()
         rec = delivered.record
-        if rec.frag_counts[SSR_NODE_ID]:
+        if rec.frag_counts[SYNSUS_NODE_ID]:
             assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
-        ours += rec.frag_counts[SSR_NODE_ID]
+        ours += rec.frag_counts[SYNSUS_NODE_ID]
         assert rec.commit_set == 0b111 and rec.present_set == 0b111
         if ours >= total:
             break
     assert ours == total, f"the records committed {ours} of our fragments, expected {total}"
-    assert delivered.record.own_first + delivered.record.frag_counts[SSR_NODE_ID] == total
+    assert delivered.record.own_first + delivered.record.frag_counts[SYNSUS_NODE_ID] == total
     assert await dev.proposal.read_consumer() == total
-    assert await dev.proposal.read_status() & ssr.ProposalStatus.IDLE
+    assert await dev.proposal.read_status() & synsus.ProposalStatus.IDLE
     await b.quiet()
     dt = b.delta(await b.tx_counters(), tx0)
     assert dt["tx_pay_frames"] == total and dt["tx_overrun"] == 0 and dt["tx_missed"] == 0
@@ -1115,7 +1115,7 @@ async def run_test_ssr_backlog(dut):
 
 
 @cocotb.test()
-async def run_test_ssr_short_peer(dut):
+async def run_test_synsus_short_peer(dut):
     """A peer that delivers one fragment fewer than it says it sent (its own
     transmit path lost the last one). In the next round its ack differs from
     ours - ACK_DISAGREE - and it is no witness; the other peer's agrees, two
@@ -1124,7 +1124,7 @@ async def run_test_ssr_short_peer(dut):
     frame only in the round after (a real one, with no witness, would halt
     there) and then falls silent; when it speaks again its frames land on the
     sound rung and the set does not grow back."""
-    b = await SSRBench(dut).bringup()
+    b = await SynsusBench(dut).bringup()
     dev, harness, tb = b.dev, b.harness, b.tb
     victim, other = 2, 1
     assert await dev.consensus.read_sound_set() == 0b111
@@ -1132,7 +1132,7 @@ async def run_test_ssr_short_peer(dut):
     rx0 = await b.rx_counters()
 
     await harness.midround()
-    harness.peer_short[victim] = SSR_PEER_FRAGS - 1        # S: one fragment short
+    harness.peer_short[victim] = SYNSUS_PEER_FRAGS - 1        # S: one fragment short
     await harness.midround()
     short_round = b.round_id()
     harness.peer_short[victim] = None
@@ -1145,15 +1145,15 @@ async def run_test_ssr_short_peer(dut):
     delivered = await b.next_record(round_id=short_round)
     rec = delivered.record
     assert rec.commit_set == 0b111 & ~(1 << victim), f"commit_set 0x{rec.commit_set:02x}: the short peer must leave the sound set"
-    assert rec.frag_counts[victim] == SSR_PEER_FRAGS - 1, f"frag_count {rec.frag_counts[victim]}: the prefix everybody holds"
+    assert rec.frag_counts[victim] == SYNSUS_PEER_FRAGS - 1, f"frag_count {rec.frag_counts[victim]}: the prefix everybody holds"
     assert rec.present_set == 0b111, "the page it did send reached the host"
     assert rec.departed_nodes() == [victim]
-    b.check_peer_pages(delivered, victim, ssr_peer_stream(victim, 0), frags=SSR_PEER_FRAGS - 1)
-    b.check_peer_pages(delivered, other, ssr_peer_stream(other, 0))
+    b.check_peer_pages(delivered, victim, synsus_peer_stream(victim, 0), frags=SYNSUS_PEER_FRAGS - 1)
+    b.check_peer_pages(delivered, other, synsus_peer_stream(other, 0))
 
     nxt = await b.next_record(round_id=short_round + 1)
     assert nxt.record.commit_set == 0b111 & ~(1 << victim) and nxt.record.frag_counts[victim] == 0
-    assert nxt.record.frag_counts[other] == SSR_PEER_FRAGS
+    assert nxt.record.frag_counts[other] == SYNSUS_PEER_FRAGS
 
     await b.quiet()
     assert await dev.consensus.read_sound_set() == 0b111 & ~(1 << victim)
@@ -1169,13 +1169,13 @@ async def run_test_ssr_short_peer(dut):
     rx1 = await b.rx_counters()
     await harness.midround()
     harness.peer_enabled[victim] = True
-    harness.peer_payload[victim] = ssr_peer_stream(victim, 1)
+    harness.peer_payload[victim] = synsus_peer_stream(victim, 1)
     await harness.midround()
     harness.peer_enabled[victim] = False
     await b.quiet()
     d = b.delta(await b.rx_counters(), rx1)
     tb.log.info("rx counters over the departed peer's round: %s", d)
-    assert d["rx_sound_drop"] == 1 + SSR_PEER_FRAGS, f"its control frame and fragments must all land on the sound rung: {d}"
+    assert d["rx_sound_drop"] == 1 + SYNSUS_PEER_FRAGS, f"its control frame and fragments must all land on the sound rung: {d}"
     assert d["rx_ack_disagree"] == 0
     assert await dev.consensus.read_sound_set() == 0b111 & ~(1 << victim), "the sound set grew back"
     assert not await dev.consensus.read_halt()
@@ -1185,47 +1185,47 @@ async def run_test_ssr_short_peer(dut):
 
 
 @cocotb.test()
-async def run_test_ssr_halt_recover(dut):
+async def run_test_synsus_halt_recover(dut):
     """Both peers fall silent: at the next evaluation we are our only witness,
     one of three is no quorum, the node halts - and a halted node is silent
     and deaf. Then what a driver does about it: read the halt record, reboot,
     activate a FRESH run id; the node rejoins, the peers follow its run id,
     records resume with their seq where it left off."""
-    b = await SSRBench(dut).bringup()
+    b = await SynsusBench(dut).bringup()
     dev, harness, tb = b.dev, b.harness, b.tb
 
     await b.next_record()
     assert await dev.consensus.read_halt_count() == 0
 
     await harness.midround()
-    for node in SSR_PEERS:
+    for node in SYNSUS_PEERS:
         harness.peer_enabled[node] = False
     assert await dev.consensus.wait_halt(timeout_polls=400), "the node should halt within a few rounds"
     hrec = await dev.consensus.read_halt_record()
     tb.log.info("halt record: %s", hrec)
-    assert hrec.reason == ssr.HALT_NO_AGREED_ROW
-    assert hrec.witness == 1 << SSR_NODE_ID, "nobody but ourselves agreed"
+    assert hrec.reason == synsus.HALT_NO_AGREED_ROW
+    assert hrec.witness == 1 << SYNSUS_NODE_ID, "nobody but ourselves agreed"
     assert hrec.sound_set_before == 0b111 and hrec.membership == 0b111
     assert await dev.consensus.read_halt_count() == 1
     status = await dev.consensus.read_status()
-    assert status & ssr.CoreStatus.HALTED
+    assert status & synsus.CoreStatus.HALTED
     last_seq = await b.drain_records()          # the rounds decided before the halt
     assert last_seq >= 0
     # ... and then the halt itself, as the last record, with the HALT_* record's
     # contents (docs/count_ack.md section 12): the host learns of it in the
     # stream it already polls.
     last = b.drained[-1]
-    assert last.kind == ssr_verdict.KIND_HALT, f"the last record should be the HALT, is kind {last.kind}"
+    assert last.kind == synsus_verdict.KIND_HALT, f"the last record should be the HALT, is kind {last.kind}"
     assert last.reason == hrec.reason and last.round_id == hrec.round_id
     assert last.present_set == hrec.witness and last.commit_set == hrec.sound_set and last.used_set == hrec.sound_set_before
     assert tuple(last.frag_counts) == tuple(hrec.self_ack), f"HALT record row {last.frag_counts}, HALT_SELF_ACK {hrec.self_ack}"
     # Local delivery: nothing of ours was proposed, so the rounds the halt
     # leaves unjudged sent nothing, own_first is where the ring stands, and
     # sent(U) equals our own count in the row.
-    assert last.event_sent == (0, 0, 0, 0) and last.event_sent[0] == last.frag_counts[SSR_NODE_ID]
+    assert last.event_sent == (0, 0, 0, 0) and last.event_sent[0] == last.frag_counts[SYNSUS_NODE_ID]
     assert last.own_first == dev.proposal.producer == await dev.proposal.read_next()
 
-    # Silent: no SSR frame leaves the port for three rounds. Deaf: the peers'
+    # Silent: no Synsus frame leaves the port for three rounds. Deaf: the peers'
     # frames (they speak again) land on the window rungs, not in the protocol.
     while not harness._received.empty():
         harness._received.get_nowait()
@@ -1233,7 +1233,7 @@ async def run_test_ssr_halt_recover(dut):
     tx0 = await b.tx_counters()
     rx0 = await b.rx_counters()
     await harness.midround()
-    for node in SSR_PEERS:
+    for node in SYNSUS_PEERS:
         harness.peer_enabled[node] = True
     await b.rounds(2)
     await b.quiet()
@@ -1248,13 +1248,13 @@ async def run_test_ssr_halt_recover(dut):
     # Recovery. A fresh run id: the old one has spoken for rounds it cannot
     # take back. The peers read the run id out of the RTL, so they follow.
     now_round = await dev.consensus.read_round_id()
-    hrec2 = await dev.consensus.recover(run_id=SSR_RUN_ID + 1, membership=0b111, effective_round=now_round + 8)
+    hrec2 = await dev.consensus.recover(run_id=SYNSUS_RUN_ID + 1, membership=0b111, effective_round=now_round + 8)
     assert hrec2 == hrec
-    await dev.consensus.wait_running(run_id=SSR_RUN_ID + 1)
+    await dev.consensus.wait_running(run_id=SYNSUS_RUN_ID + 1)
     tb.log.info("recovered: %s", await dev.consensus._diagnose())
-    join = await b.next_record(kind=ssr_verdict.KIND_JOIN, within=4)
+    join = await b.next_record(kind=synsus_verdict.KIND_JOIN, within=4)
     assert join.record.seq == last_seq + 1, f"JOIN seq {join.record.seq} after the HALT's {last_seq}"
-    assert join.record.run_id == SSR_RUN_ID + 1 and join.record.commit_set == 0b111 and join.record.round_id >= now_round + 8
+    assert join.record.run_id == SYNSUS_RUN_ID + 1 and join.record.commit_set == 0b111 and join.record.round_id >= now_round + 8
     assert join.record.own_first == dev.proposal.producer, "a JOIN says where the run's own entries start"
     assert not await dev.consensus.read_halt()
     assert await dev.consensus.read_sound_set() == 0b111
@@ -1263,15 +1263,15 @@ async def run_test_ssr_halt_recover(dut):
     for k in range(3):
         delivered = await b.next_record()
         rec = delivered.record
-        assert rec.run_id == SSR_RUN_ID + 1, f"record run 0x{rec.run_id:x} after recovery"
+        assert rec.run_id == SYNSUS_RUN_ID + 1, f"record run 0x{rec.run_id:x} after recovery"
         assert rec.commit_set == 0b111 and rec.present_set == 0b111
-        for node in SSR_PEERS:
-            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+        for node in SYNSUS_PEERS:
+            b.check_peer_pages(delivered, node, synsus_peer_stream(node, 0))
         if k == 0:
             assert rec.seq == join.record.seq + 1, f"seq {rec.seq} after the JOIN's {join.record.seq}: the sequence must continue"
     assert await dev.consensus.read_halt_count() == 1
     # and the node proposes again under the new run
-    pieces = [bytes((0xC0 + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES))]
+    pieces = [bytes((0xC0 + j) & 0xFF for j in range(synsus_packet.FRAG_BYTES))]
     await dev.proposal.propose(pieces)
     frags = await b.collect_fragments(1)
     assert frags[0][2] == pieces[0]
@@ -1279,16 +1279,16 @@ async def run_test_ssr_halt_recover(dut):
 
 
 @cocotb.test()
-async def run_test_ssr_probe(dut):
+async def run_test_synsus_probe(dut):
     """CFG_PROBE: the dataplane stamps its PHC times into the first payload
-    beat of every fragment (ssr_packet.vh, THE LATENCY PROBE; 4-byte stamps,
+    beat of every fragment (synsus_packet.vh, THE LATENCY PROBE; 4-byte stamps,
     docs/rev104.md 4). Ours leave with ts_db / ts_issue / ts_arrive / ts_tx and
     the receiver's two left as written; a peer's page carries ts_mac_rx and
     ts_rx with the rest of the beat untouched; the record carries decide_ts,
     landed_ts, last_frag_ts and last_ctrl_ts; all are ordered and plausible."""
-    b = await SSRBench(dut).bringup(probe=True)
+    b = await SynsusBench(dut).bringup(probe=True)
     dev, tb = b.dev, b.tb
-    P = ssr_packet
+    P = synsus_packet
     S0, S1 = P.PROBE_OFF_TS_DB, P.PROBE_OFF_TS_MAC_RX          # the sender's stamps: 32..47
     R0, R1 = P.PROBE_OFF_TS_MAC_RX, P.PROBE_OFF_TS_RX + 4      # the receiver's: 48..55
     ts, diff = P.ts_ns, P.ts_diff
@@ -1299,8 +1299,8 @@ async def run_test_ssr_probe(dut):
     # A peer's pages: only the receiver's stamps differ from what it sent.
     delivered = await b.next_record()
     rx = []
-    for node in SSR_PEERS:
-        stream = ssr_peer_stream(node, 0)
+    for node in SYNSUS_PEERS:
+        stream = synsus_peer_stream(node, 0)
         for i, page in enumerate(delivered.pages[node]):
             sent = stream[i * P.FRAG_BYTES:(i + 1) * P.FRAG_BYTES]
             assert outside(page) == outside(sent), f"node {node} frag {i}: bytes outside the stamps changed"
@@ -1314,11 +1314,11 @@ async def run_test_ssr_probe(dut):
     rx_last = max(rx, key=lambda v: diff(v, rx[0]))
     tb.log.info("probe record: last ts_rx %d, last_frag %d, landed %d, last_ctrl %d, decide %d",
                 rx_last, rec.last_frag_ts, rec.landed_ts, rec.last_ctrl_ts, rec.decide_ts)
-    assert 0 < diff(rec.decide_ts, rx_last) < 3 * SSR_ROUND_NS, \
+    assert 0 < diff(rec.decide_ts, rx_last) < 3 * SYNSUS_ROUND_NS, \
         f"decide_ts {rec.decide_ts} vs the last ts_rx {rx_last}: the round is decided one round later"
-    assert 0 <= diff(rec.last_frag_ts, rx_last) < SSR_ROUND_NS, "last_frag_ts: the last fragment counted after it reached the engine"
+    assert 0 <= diff(rec.last_frag_ts, rx_last) < SYNSUS_ROUND_NS, "last_frag_ts: the last fragment counted after it reached the engine"
     assert diff(rec.landed_ts, rec.last_frag_ts) >= 0, "landed_ts: the last page lands after it was counted"
-    assert 0 <= diff(rec.decide_ts, rec.last_ctrl_ts) < SSR_ROUND_NS, "last_ctrl_ts: the last witness before the decision"
+    assert 0 <= diff(rec.decide_ts, rec.last_ctrl_ts) < SYNSUS_ROUND_NS, "last_ctrl_ts: the last witness before the decision"
 
     # Our fragment on the wire: the four sender stamps, the rest as we wrote it
     # (the receiver's stamps included: the sender leaves them alone).
@@ -1336,21 +1336,21 @@ async def run_test_ssr_probe(dut):
     # are placed against the PHC times already seen: the peers' ts_rx of the
     # record above came one to two rounds before the piece was posted.
     tb.log.info("probe: ts_db %d, ts_issue %d, ts_arrive %d, ts_tx %d (last ts_rx %d)", db, issue, arrive, tx, rx_last)
-    assert 0 <= diff(issue, db) and 0 < diff(arrive, issue) and 0 < diff(tx, arrive) < SSR_ROUND_NS, \
+    assert 0 <= diff(issue, db) and 0 < diff(arrive, issue) and 0 < diff(tx, arrive) < SYNSUS_ROUND_NS, \
         "ts_db <= ts_issue < ts_arrive < ts_tx, and the slot waits at most a round for its window"
-    assert 0 < diff(db, rx_last) < 6 * SSR_ROUND_NS, "ts_db is not within a few rounds of the stamps before it"
+    assert 0 < diff(db, rx_last) < 6 * SYNSUS_ROUND_NS, "ts_db is not within a few rounds of the stamps before it"
     await b.finish()
 
 
 @cocotb.test()
-async def run_test_ssr_nic_coexist(dut):
-    """The NIC stays a NIC while the protocol runs. Interface 1 is not SSR's:
+async def run_test_synsus_nic_coexist(dut):
+    """The NIC stays a NIC while the protocol runs. Interface 1 is not Synsus's:
     host frames, jumbo included, cross it untouched in both directions and
     their completions come back. Interface 0 is shared: host frames go out
-    through ssr_tx_mux between SSR's, host-bound frames come in through
-    ssr_rx_demux. Meanwhile every round still commits and nothing lands on a
+    through synsus_tx_mux between Synsus's, host-bound frames come in through
+    synsus_rx_demux. Meanwhile every round still commits and nothing lands on a
     rejection rung."""
-    b = await SSRBench(dut).bringup()
+    b = await SynsusBench(dut).bringup()
     dev, harness, tb = b.dev, b.harness, b.tb
     if0, if1 = tb.driver.interfaces[0], tb.driver.interfaces[1]
     await b.quiet()
@@ -1381,7 +1381,7 @@ async def run_test_ssr_nic_coexist(dut):
             await if0.ndevs[0].start_xmit(p, 0)
         for k, p in enumerate(pkts):
             raw = await harness.recv_host()
-            assert raw == bytes(p), f"host frame {k} on SSR's interface altered by ssr_tx_mux"
+            assert raw == bytes(p), f"host frame {k} on Synsus's interface altered by synsus_tx_mux"
         return len(pkts)
 
     async def host_rx_shared():
@@ -1394,7 +1394,7 @@ async def run_test_ssr_nic_coexist(dut):
             await tb.port_mac[0].rx.send(bytes(pkt))
         for k, pkt in enumerate(pkts):
             got = await if0.ndevs[0].recv()
-            assert Ether(got.data).build() == pkt.build(), f"host-bound frame {k} altered by ssr_rx_demux"
+            assert Ether(got.data).build() == pkt.build(), f"host-bound frame {k} altered by synsus_rx_demux"
         return n
 
     t_other = cocotb.start_soon(host_tx_other())
@@ -1404,38 +1404,38 @@ async def run_test_ssr_nic_coexist(dut):
     for _ in range(6):
         delivered = await b.next_record()
         assert delivered.record.commit_set == 0b111 and delivered.record.present_set == 0b111
-        for node in SSR_PEERS:
-            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+        for node in SYNSUS_PEERS:
+            b.check_peer_pages(delivered, node, synsus_peer_stream(node, 0))
     n_other = await t_other
     n_shared = await t_shared
     n_rx = await t_rx
-    tb.log.info("host traffic: %d frames on interface 1, %d out and %d in on SSR's", n_other, n_shared, n_rx)
+    tb.log.info("host traffic: %d frames on interface 1, %d out and %d in on Synsus's", n_other, n_shared, n_rx)
 
     await b.quiet()
     d = b.delta(await b.rx_counters(), rx0)
     dt = b.delta(await b.tx_counters(), tx0)
     tb.log.info("rx %s\ntx %s", d, dt)
     assert d["rx_host_frames"] == n_rx, "the demux must hand every host-bound frame to the host, and only those"
-    assert dt["tx_host_frames"] == n_shared, "the mux must pass every host frame on SSR's interface, and only those"
+    assert dt["tx_host_frames"] == n_shared, "the mux must pass every host frame on Synsus's interface, and only those"
     for k in ("rx_malformed", "rx_ctrl_late", "rx_window_drop", "rx_sound_drop", "rx_run_drop",
               "rx_round_drop", "rx_ack_disagree", "rx_member_drop"):
         assert d[k] == 0, f"{k} moved under host traffic: {d}"
     # six commits, and no record lost; the JOIN of the bring-up's activation
     # is the only other record in the stream
     assert dev.delivery._next_seq - seq0 == 6 + len(b.skipped)
-    assert all(r.kind == ssr_verdict.KIND_JOIN for r in b.skipped)
+    assert all(r.kind == synsus_verdict.KIND_JOIN for r in b.skipped)
     assert not await dev.consensus.read_halt()
     await b.finish()
 
 
 @cocotb.test()
-async def run_test_ssr_round_offset(dut):
+async def run_test_synsus_round_offset(dut):
     """CFG_ROUND_OFFSET (docs/run_timebase.md 6): every round id the dataplane
     produces is PHC ns / round_ns + O - the core's round, the frames on the wire,
     the verdict records - and the cluster runs on it exactly as with O = 0. O is
     large enough to set bit 33 and wrap the low word, so a 32-bit slip shows."""
     O = (5 << 32) | 0x8000_1234
-    b = await SSRBench(dut).bringup(round_offset=O)
+    b = await SynsusBench(dut).bringup(round_offset=O)
     dev, harness, tb = b.dev, b.harness, b.tb
     dp = b.dp
 
@@ -1443,7 +1443,7 @@ async def run_test_ssr_round_offset(dut):
     await b.quiet()
     sec, ns = int(dp.core_ptp_tod_sec.value), int(dp.core_ptp_tod_ns.value)
     rid = b.round_id()
-    phc_round = (sec * 1_000_000_000 + ns) // SSR_ROUND_NS
+    phc_round = (sec * 1_000_000_000 + ns) // SYNSUS_ROUND_NS
     assert rid == phc_round + O, f"round {rid} != PHC round {phc_round} + O"
     assert await dev.consensus.read_round_id() in (rid, rid + 1)
 
@@ -1461,14 +1461,14 @@ async def run_test_ssr_round_offset(dut):
         rec = delivered.record
         assert rec.round_id >= O, f"record round {rec.round_id} does not carry O"
         assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
-        for node in SSR_PEERS:
-            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+        for node in SYNSUS_PEERS:
+            b.check_peer_pages(delivered, node, synsus_peer_stream(node, 0))
         if prev is not None:
             assert rec.round_id == prev + 1, "the count steps by one"
         prev = rec.round_id
 
     # Our fragments carry the offset round ids on the wire.
-    pieces = [bytes((0xC0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(2)]
+    pieces = [bytes((0xC0 + i + j) & 0xFF for j in range(synsus_packet.FRAG_BYTES)) for i in range(2)]
     await dev.proposal.propose(pieces)
     frags = await b.collect_fragments(2)
     for i, (frid, _, payload) in enumerate(frags):
@@ -1479,15 +1479,15 @@ async def run_test_ssr_round_offset(dut):
 
 
 @cocotb.test()
-async def run_test_ssr_pipeline(dut):
+async def run_test_synsus_pipeline(dut):
     """The pipeline at D = 2 (docs/pipeline.md; needs a dataplane built with
     always built since rev111). The peers' fragments of round R arrive in
     R+1, after R+1's control frames: they are taken (one round back is inside D)
     and counted for R; every node's ack about R goes out in R+2 and R is decided
     at R+2's control deadline, so its record arrives two rounds on. A fragment
     two rounds late is past D: dropped, and the node whose ack lacks it halts."""
-    depth = int(os.environ.get("SSR_PIPE_D", "2"))                    # D = 3: SSR_PIPE_D=3
-    b = await SSRBench(dut).bringup(pipe_depth=depth, frag_delay=depth - 1, settle_rounds=depth + 3)
+    depth = int(os.environ.get("SYNSUS_PIPE_D", "2"))                    # D = 3: SYNSUS_PIPE_D=3
+    b = await SynsusBench(dut).bringup(pipe_depth=depth, frag_delay=depth - 1, settle_rounds=depth + 3)
     dev, harness, tb = b.dev, b.harness, b.tb
 
     await b.quiet()
@@ -1496,7 +1496,7 @@ async def run_test_ssr_pipeline(dut):
     await b.quiet()
     d = b.delta(await b.rx_counters(), rx0)
     tb.log.info("rx counters over 5 pipelined rounds: %s", d)
-    assert d["rx_ctrl"] == 10 and d["rx_accept"] == 10 + 10 * SSR_PEER_FRAGS, d
+    assert d["rx_ctrl"] == 10 and d["rx_accept"] == 10 + 10 * SYNSUS_PEER_FRAGS, d
     for k in ("rx_malformed", "rx_ctrl_late", "rx_round_drop", "rx_ack_disagree", "rx_sound_drop"):
         assert d[k] == 0, f"{k} moved with fragments one round late at D = 2: {d}"
 
@@ -1507,14 +1507,14 @@ async def run_test_ssr_pipeline(dut):
         now = b.round_id()
         assert now >= rec.round_id + depth, f"round {rec.round_id} delivered in round {now}: decided before R+{depth}"
         assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
-        for node in SSR_PEERS:
-            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+        for node in SYNSUS_PEERS:
+            b.check_peer_pages(delivered, node, synsus_peer_stream(node, 0))
     seq0 = rec.seq
     nxt = await b.next_record()
     assert nxt.record.seq == seq0 + 1 and nxt.record.round_id == rec.round_id + 1, "one record per round, in order"
 
     # Our own proposals go out in their round and are committed two rounds on.
-    pieces = [bytes((0xB0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(3)]
+    pieces = [bytes((0xB0 + i + j) & 0xFF for j in range(synsus_packet.FRAG_BYTES)) for i in range(3)]
     res = await dev.proposal.propose(pieces)
     assert res.count == 3
     frags = await b.collect_fragments(3)
@@ -1524,9 +1524,9 @@ async def run_test_ssr_pipeline(dut):
     for _ in range(10):
         delivered = await b.next_record()
         rec = delivered.record
-        if rec.frag_counts[SSR_NODE_ID]:          # local delivery: which entries, in ring order
+        if rec.frag_counts[SYNSUS_NODE_ID]:          # local delivery: which entries, in ring order
             assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
-        ours += rec.frag_counts[SSR_NODE_ID]
+        ours += rec.frag_counts[SYNSUS_NODE_ID]
         if ours >= 3:
             break
     assert ours == 3, f"the records committed {ours} of our fragments, expected 3"
@@ -1549,7 +1549,7 @@ async def run_test_ssr_pipeline(dut):
 
 
 @cocotb.test()
-async def run_test_ssr_ctrl_offset(dut):
+async def run_test_synsus_ctrl_offset(dut):
     """The control frame at offset x mid-round, D = 1 (docs/pipeline.md "The
     control-frame offset x"): the two-stage pipeline send |
     flight + ack. With x = 2000 ns the peers' fragments of round R arrive early in
@@ -1560,9 +1560,9 @@ async def run_test_ssr_ctrl_offset(dut):
     numbering. A peer whose fragments of R arrive after x in R+1 is past the ack:
     they are dropped, and the node whose ack lacks them halts."""
     x, pre_end = 2000, 1500
-    deadline = x + (SSR_CTRL_WINDOW_NS - ssr_sim.TX_START_NS)
+    deadline = x + (SYNSUS_CTRL_WINDOW_NS - synsus_sim.TX_START_NS)
     quiet_at = deadline + 100
-    b = await SSRBench(dut).bringup(pipe_depth=1, frag_delay=1, tx_start_ns=x, ctrl_deadline_ns=deadline,
+    b = await SynsusBench(dut).bringup(pipe_depth=1, frag_delay=1, tx_start_ns=x, ctrl_deadline_ns=deadline,
                                     pay_pre_end_ns=pre_end, frag_early_ns=600, settle_rounds=5)
     dev, harness, tb = b.dev, b.harness, b.tb
 
@@ -1572,7 +1572,7 @@ async def run_test_ssr_ctrl_offset(dut):
     await b.quiet(quiet_at)
     d = b.delta(await b.rx_counters(), rx0)
     tb.log.info("rx counters over 5 rounds, control frames at %d ns: %s", x, d)
-    assert d["rx_ctrl"] == 10 and d["rx_accept"] == 10 + 10 * SSR_PEER_FRAGS, d
+    assert d["rx_ctrl"] == 10 and d["rx_accept"] == 10 + 10 * SYNSUS_PEER_FRAGS, d
     for k in ("rx_malformed", "rx_ctrl_late", "rx_round_drop", "rx_ack_disagree", "rx_sound_drop"):
         assert d[k] == 0, f"{k} moved with fragments landing before x in the next round: {d}"
 
@@ -1580,8 +1580,8 @@ async def run_test_ssr_ctrl_offset(dut):
         delivered = await b.next_record()
         rec = delivered.record
         assert rec.commit_set == 0b111 and rec.present_set == 0b111 and delivered.lost_nodes == []
-        for node in SSR_PEERS:
-            b.check_peer_pages(delivered, node, ssr_peer_stream(node, 0))
+        for node in SYNSUS_PEERS:
+            b.check_peer_pages(delivered, node, synsus_peer_stream(node, 0))
     assert b.round_id() >= rec.round_id + 1, "a round decided before the round after it"
 
     # The pre-window: proposals posted just after a boundary go out before the
@@ -1589,7 +1589,7 @@ async def run_test_ssr_ctrl_offset(dut):
     await RisingEdge(b.dp.round_start_pulse)
     while not harness._received.empty():
         harness._received.get_nowait()
-    pieces = [bytes((0xC0 + i + j) & 0xFF for j in range(ssr_packet.FRAG_BYTES)) for i in range(3)]
+    pieces = [bytes((0xC0 + i + j) & 0xFF for j in range(synsus_packet.FRAG_BYTES)) for i in range(3)]
     res = await dev.proposal.propose(pieces)
     assert res.count == 3
     ctrl_seen, pre, got = set(), 0, 0
@@ -1610,9 +1610,9 @@ async def run_test_ssr_ctrl_offset(dut):
     for _ in range(10):
         delivered = await b.next_record()
         rec = delivered.record
-        if rec.frag_counts[SSR_NODE_ID]:          # local delivery: which entries, in ring order
+        if rec.frag_counts[SYNSUS_NODE_ID]:          # local delivery: which entries, in ring order
             assert rec.own_first == ours, f"round {rec.round_id}: own_first {rec.own_first}, expected entry {ours}"
-        ours += rec.frag_counts[SSR_NODE_ID]
+        ours += rec.frag_counts[SYNSUS_NODE_ID]
         if ours >= 3:
             break
     assert ours == 3, f"the records committed {ours} of our fragments, expected 3"

@@ -5,11 +5,11 @@
   sloc.py FILE ...   any files (C, C++, Verilog, proto: // and /* */ comments)
 
 The paper's counts:
-  dataplane  fpga/rtl/*.v *.vh without mqnic_app_block_ssr_dataplane.v (Corundum's application-block shell:
-             its port list and the wiring to ssr_dataplane, no logic of ours)
+  dataplane  fpga/rtl/*.v *.vh without mqnic_app_block_synsus_dataplane.v (Corundum's application-block shell:
+             its port list and the wiring to synsus_dataplane, no logic of ours)
   driver     kernel/*.c *.h
-  daemon     control/ssrd.cpp
-The library (control/ssr_dev.*), the clock helper (control/ssr_clock.*) and ssrctl are printed for reference.
+  daemon     control/synsusd.cpp
+The library (control/synsus_dev.*), the clock helper (control/synsus_clock.*) and synsusctl are printed for reference.
 
 A comment marker inside a string literal is not a comment; a line that holds code and a comment counts.
 """
@@ -63,13 +63,13 @@ if len(sys.argv) > 1:
 else:
     top = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     g = lambda *pats: sorted(f for p in pats for f in glob.glob(os.path.join(top, p)))
-    shell = os.path.join(top, "fpga/rtl/mqnic_app_block_ssr_dataplane.v")
+    shell = os.path.join(top, "fpga/rtl/mqnic_app_block_synsus_dataplane.v")
     rtl = g("fpga/rtl/*.v", "fpga/rtl/*.vh")
     report("dataplane (paper)", [f for f in rtl if f != shell])
     report("driver (paper)", g("kernel/*.c", "kernel/*.h"))
-    report("daemon (paper)", g("control/ssrd.cpp"))
+    report("daemon (paper)", g("control/synsusd.cpp"))
     print()
     report("dataplane with the app-block shell", rtl)
-    report("library ssr_dev", g("control/ssr_dev.c", "control/ssr_dev.h"))
-    report("clock helper ssr_clock", g("control/ssr_clock.c", "control/ssr_clock.h"))
-    report("ssrctl", g("control/ssrctl.cpp"))
+    report("library synsus_dev", g("control/synsus_dev.c", "control/synsus_dev.h"))
+    report("clock helper synsus_clock", g("control/synsus_clock.c", "control/synsus_clock.h"))
+    report("synsusctl", g("control/synsusctl.cpp"))

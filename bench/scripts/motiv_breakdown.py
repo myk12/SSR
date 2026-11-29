@@ -4,8 +4,8 @@ latency is predictable.
 
   motiv_breakdown.py LABEL=SOURCE [LABEL=SOURCE ...] [--name m_breakdown] [--exp motivation] [--nicprobe CSV] [--ccdf]
 
-A SOURCE that is a directory is an SSR run of collect.sh (selfint_ssr.sh: SSR's own stamps under the host's bulk
-traffic, see SSR_PARTS); a file is one vartest MEAS run (ncs-fabric experiments/vartest results/meas/*.csv: per probe the kernel, PCIe/DMA,
+A SOURCE that is a directory is a Synsus run of collect.sh (selfint_synsus.sh: Synsus's own stamps under the host's bulk
+traffic, see SYNSUS_PARTS); a file is one vartest MEAS run (testbed-fabric experiments/vartest results/meas/*.csv: per probe the kernel, PCIe/DMA,
 NIC and switch parts in ns, transmit and receive summed as in plot_apsys_latency_ccdf.py). One row a part, one range a
 run: a thick bar from p1 to p99.99, a dot at the median, a tick at the maximum, on a log axis (the parts span 300 ns to
 ms, so the 2x2 CCDF of the APSys paper needed four axes; at a quarter of the text width four axes are unreadable).
@@ -15,7 +15,7 @@ instead (bench/baselines/nicprobe, an if-tap run: the FPGA's own probe, 1 KiB, o
 sending NIC's interface tx up to its CMAC tx stamp + the receiving NIC's CMAC rx stamp up to its interface; Switch =
 CMAC tx stamp to CMAC rx stamp (serialisation, RS-FEC, cables, switch). The probe never touches the host, so those
 two rows are one grey bar, not one a run. --ccdf (2026-10-30): the APSys paper's 2 x 2 CCDF instead, one panel a part
-(host and PCIe/DMA on a log axis in us, NIC and switch on a linear axis in ns), the same runs and colours. Writes $SSR_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
+(host and PCIe/DMA on a log axis in us, NIC and switch on a linear axis in ns), the same runs and colours. Writes $SYNSUS_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
 """
 import argparse, glob, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,12 +36,12 @@ os.makedirs(out, exist_ok=True)
 
 PARTS = {"Kernel": ("tx_kernel_ns", "rx_kernel_ns"), "PCIe/DMA": ("tx_pcie_ns", "rx_pcie_ns"),
          "NIC": ("tx_nic_ns", "rx_nic_ns"), "Switch": ("switch_ns",)}
-# SSR's own stamps (collect.sh CSV, every peer row; all on the PHC but t0 / t6, the bench's raw clock mapped onto it).
+# Synsus's own stamps (collect.sh CSV, every peer row; all on the PHC but t0 / t6, the bench's raw clock mapped onto it).
 # Every part is real hardware (vartest's NIC stamps came from the FPGA simulation): host software = the sender's
 # application up to the NIC seeing the doorbell + the receiver's record written back and polled; PCIe/DMA = the
 # NIC's read of the request; NIC = the receiver's MAC to its rx engine; switch = the sender's tx engine to the
 # receiver's MAC (sender NIC tx ~0.17 us + links + switch). The round's own waits (window, deadline) are no part.
-SSR_PARTS = {"Host": lambda d: (d.t_db - d.t0_app) + (d.t6_seen - d.t5_decide),
+SYNSUS_PARTS = {"Host": lambda d: (d.t_db - d.t0_app) + (d.t6_seen - d.t5_decide),
              "PCIe/DMA": lambda d: d.t2_nic - d.t_issue,
              "NIC": lambda d: d.t4_rx - d.t_mac_rx,
              "Switch": lambda d: d.t_mac_rx - d.t3_wire}
@@ -55,8 +55,8 @@ for r in a.runs:
         # until 2026-10-30; the bench's CSV has full ns)
         d = pd.concat([pd.read_csv(f, usecols=cols, dtype="Int64") for f in sorted(glob.glob(os.path.join(path, "*.csv")))])
         d = d.dropna().astype("int64")             # own rows carry no NIC stamps
-        PARTS = SSR_PARTS
-        runs.append((label, {p: fn(d).to_numpy(dtype=np.int64) for p, fn in SSR_PARTS.items()}))
+        PARTS = SYNSUS_PARTS
+        runs.append((label, {p: fn(d).to_numpy(dtype=np.int64) for p, fn in SYNSUS_PARTS.items()}))
         continue
     d = pd.read_csv(path, usecols=["received"] + [c for cs in PARTS.values() for c in cs])
     d = d[d["received"] == True]

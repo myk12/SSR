@@ -2,7 +2,7 @@
 """kv_tsv.py RUN LOAD HOST ... - the key-value store's KVSUMMARY lines of one load point (docs/kvstore.md) appended
 to RUN/kv_sweep.tsv, one row a host that printed one: load_pct, host, then the line's fields in its order (the same
 fields on every system: kv.c's kv_print_fields, after a few of the system's own). The baselines' sweeps call it
-with KV=1 (bench/baselines/*/); ssr-kv's kv_sweep.sh writes sweep.tsv from its SUMMARY lines itself. Prints one
+with KV=1 (bench/baselines/*/); synsus-kv's kv_sweep.sh writes sweep.tsv from its SUMMARY lines itself. Prints one
 line a host."""
 import os, sys
 

@@ -55,25 +55,25 @@ VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/stats_dma_if_pcie.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/stats_dma_latency.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/mqnic_tx_scheduler_block_rr.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/tx_scheduler_rr.v
-# Application block sources. The authoritative list is tb/ssr_dataplane/Makefile's
-# SSR_DATAPLANE_SRC; keep this one identical to it.
-VERILOG_SOURCES += ../../rtl/mqnic_app_block_ssr_dataplane.v
-VERILOG_SOURCES += ../../rtl/ssr_dataplane.v
-VERILOG_SOURCES += ../../rtl/ssr_csr.v
-VERILOG_SOURCES += ../../rtl/ssr_core.v
-VERILOG_SOURCES += ../../rtl/ssr_tx_engine.v
-VERILOG_SOURCES += ../../rtl/ssr_rx_engine.v
-VERILOG_SOURCES += ../../rtl/ssr_tx_mux.v
-VERILOG_SOURCES += ../../rtl/ssr_rx_demux.v
-VERILOG_SOURCES += ../../rtl/ssr_proposal_dma_reader.v
-VERILOG_SOURCES += ../../rtl/ssr_proposal_buffer.v
-VERILOG_SOURCES += ../../rtl/ssr_own_log.v
-VERILOG_SOURCES += ../../rtl/ssr_fragment_stage.v
-VERILOG_SOURCES += ../../rtl/ssr_fragment_dma_writer.v
-VERILOG_SOURCES += ../../rtl/ssr_dma_tag_pool.v
-VERILOG_SOURCES += ../../rtl/ssr_presence_tracker.v
-VERILOG_SOURCES += ../../rtl/ssr_probe.v
-VERILOG_SOURCES += ../../rtl/ssr_verdict_dma_writer.v
+# Application block sources. The authoritative list is tb/synsus_dataplane/Makefile's
+# SYNSUS_DATAPLANE_SRC; keep this one identical to it.
+VERILOG_SOURCES += ../../rtl/mqnic_app_block_synsus_dataplane.v
+VERILOG_SOURCES += ../../rtl/synsus_dataplane.v
+VERILOG_SOURCES += ../../rtl/synsus_csr.v
+VERILOG_SOURCES += ../../rtl/synsus_core.v
+VERILOG_SOURCES += ../../rtl/synsus_tx_engine.v
+VERILOG_SOURCES += ../../rtl/synsus_rx_engine.v
+VERILOG_SOURCES += ../../rtl/synsus_tx_mux.v
+VERILOG_SOURCES += ../../rtl/synsus_rx_demux.v
+VERILOG_SOURCES += ../../rtl/synsus_proposal_dma_reader.v
+VERILOG_SOURCES += ../../rtl/synsus_proposal_buffer.v
+VERILOG_SOURCES += ../../rtl/synsus_own_log.v
+VERILOG_SOURCES += ../../rtl/synsus_fragment_stage.v
+VERILOG_SOURCES += ../../rtl/synsus_fragment_dma_writer.v
+VERILOG_SOURCES += ../../rtl/synsus_dma_tag_pool.v
+VERILOG_SOURCES += ../../rtl/synsus_presence_tracker.v
+VERILOG_SOURCES += ../../rtl/synsus_probe.v
+VERILOG_SOURCES += ../../rtl/synsus_verdict_dma_writer.v
 # Ethernet sources
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/lib/eth/rtl/mac_ctrl_rx.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/lib/eth/rtl/mac_ctrl_tx.v
@@ -248,7 +248,7 @@ export PARAM_DMA_IMM_ENABLE := 0
 export PARAM_DMA_IMM_WIDTH := 32
 export PARAM_DMA_LEN_WIDTH := 16
 export PARAM_DMA_TAG_WIDTH := 16
-# 19, not clog2(RAM_SIZE) = 17: SSR's 512 KiB staging RAM (config.tcl)
+# 19, not clog2(RAM_SIZE) = 17: Synsus's 512 KiB staging RAM (config.tcl)
 export PARAM_RAM_ADDR_WIDTH := 18
 export PARAM_RAM_PIPELINE := 2
 
@@ -289,7 +289,7 @@ export PARAM_STAT_ID_WIDTH := 12
 ifeq ($(SIM), icarus)
 	PLUSARGS += -fst
 
-	# ssr_packet.vh and ssr_verdict.vh are `include-d from rtl/
+	# synsus_packet.vh and synsus_verdict.vh are `include-d from rtl/
 	COMPILE_ARGS += -I ../../rtl
 
 	COMPILE_ARGS += $(foreach v,$(filter PARAM_%,$(.VARIABLES)),-P $(TOPLEVEL).$(subst PARAM_,,$(v))=$($(v)))
@@ -314,7 +314,7 @@ export COCOTB_RESULTS_FILE ?= $(SIM_BUILD)/results.xml
 export PYTHONDONTWRITEBYTECODE := 1
 
 # THE PIPELINE (docs/pipeline.md) is always built (CFG_PIPE_DEPTH 1..3; until
-# rev111 make PIPE=1). run_test_ssr_pipeline and run_test_ssr_ctrl_offset use
+# rev111 make PIPE=1). run_test_synsus_pipeline and run_test_synsus_ctrl_offset use
 # it, every other test runs at D = 1.
 
 include $(shell cocotb-config --makefiles)/Makefile.sim

@@ -1,12 +1,12 @@
 #!/bin/bash
 # nicmeas/run.sh TAG SECONDS [LOAD_GBPS] - one nicmeas run on the testbed (DESIGN.md sections 3 and 8).
 #
-#   TAG        the run's name: $SSR_RESULTS/nicmeas/<stamp>_<TAG>/
+#   TAG        the run's name: $SYNSUS_RESULTS/nicmeas/<stamp>_<TAG>/
 #   SECONDS    how long the measured flow runs
 #   LOAD_GBPS  each load card's rate of wire (100 = back to back); 0 or absent = idle (no load)
 #
-# Runs on inet-p4lab-14 (fpga4, the measuring card; -14 refuses ssh to itself, so its tool runs
-# locally). The load cards are fpga1/2/3 on -11/-12/-13, reached by ssh; every card is ca:00.0 and
+# Runs on replica-s4 (fpga4, the measuring card; S4 refuses ssh to itself, so its tool runs
+# locally). The load cards are fpga1/2/3 on S2/S1/S3, reached by ssh; every card is ca:00.0 and
 # must carry the nicmeas bitstream, and the switch must have manifest.yaml applied.
 #
 # Order matters: the measuring card clears its counters and prints READY, and only then do the load
@@ -27,12 +27,12 @@ DELAY_S=${DELAY_S:-2}
 DRAIN_MS=${DRAIN_MS:-3000}
 BDF=${BDF:-0000:ca:00.0}
 MEAS_P2_MAC=${MEAS_P2_MAC:-00:0a:35:06:50:95}   # fpga4:p2, where every flow goes
-LOAD_HOSTS=(${LOAD_HOSTS:-inet-p4lab-11 inet-p4lab-12 inet-p4lab-13})
+LOAD_HOSTS=(${LOAD_HOSTS:-replica-s2 replica-s1 replica-s3})
 
-SSR=$(cd "$(dirname "$0")/.." && pwd)
-BIN=$SSR/build/nicmeas/bin/nicmeas
-[ -x "$BIN" ] || { echo "no $BIN: make -C $SSR/nicmeas/host" >&2; exit 1; }
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/nicmeas/$(date +%Y%m%d_%H%M%S)_$TAG
+SYNSUS=$(cd "$(dirname "$0")/.." && pwd)
+BIN=$SYNSUS/build/nicmeas/bin/nicmeas
+[ -x "$BIN" ] || { echo "no $BIN: make -C $SYNSUS/nicmeas/host" >&2; exit 1; }
+OUT=${SYNSUS_RESULTS:-$HOME/synsus-results}/nicmeas/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
 {
     echo "started  $(date -Iseconds)"
@@ -40,7 +40,7 @@ mkdir -p "$OUT"
     echo "command  run.sh $*"
     echo "meas     $(hostname) $BDF port 0 -> $MEAS_P2_MAC, len $LEN, every $PERIOD_NS ns, records 1 in 2^$SAMPLE_LOG2, $SECONDS_RUN s"
     echo "load     ${LOAD_HOSTS[*]} at $LOAD_GBPS Gb/s each (0 = idle)"
-    echo "tree     $(git -C "$SSR" rev-parse --short HEAD) $(git -C "$SSR" status --porcelain | grep -q . && echo '+ uncommitted changes')"
+    echo "tree     $(git -C "$SYNSUS" rev-parse --short HEAD) $(git -C "$SYNSUS" status --porcelain | grep -q . && echo '+ uncommitted changes')"
 } > "$OUT/meta.txt"
 
 # the measuring card: flow 0, records to meas.csv; READY once the counters are cleared

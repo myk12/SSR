@@ -152,16 +152,16 @@ index b5b3207..40d8075 100644
  add_executable(stats stats.cpp)
  add_executable(fifo fifo.cpp)
 +
-+# main-ol with SSR's key-value store (MU_KV=1, docs/kvstore.md): bench/kv.c, the same code on every system;
-+# SSR_BENCH = SSR's bench/ (default: this tree is bench/build/mu/mu)
++# main-ol with Synsus's key-value store (MU_KV=1, docs/kvstore.md): bench/kv.c, the same code on every system;
++# SYNSUS_BENCH = Synsus's bench/ (default: this tree is bench/build/mu/mu)
 +enable_language(C)
-+if(NOT SSR_BENCH)
-+  set(SSR_BENCH ${CMAKE_SOURCE_DIR}/../../../../../..)
++if(NOT SYNSUS_BENCH)
++  set(SYNSUS_BENCH ${CMAKE_SOURCE_DIR}/../../../../../..)
 +endif()
-+add_executable(main-ol main-ol.cpp ${SSR_BENCH}/kv.c)
++add_executable(main-ol main-ol.cpp ${SYNSUS_BENCH}/kv.c)
 +# kv.c is plain C shared with the other systems: Mu's -Wconversion -Werror profile is not its style
-+set_source_files_properties(${SSR_BENCH}/kv.c PROPERTIES COMPILE_OPTIONS "-w;-Wno-error")
-+target_include_directories(main-ol PRIVATE ${SSR_BENCH})
++set_source_files_properties(${SYNSUS_BENCH}/kv.c PROPERTIES COMPILE_OPTIONS "-w;-Wno-error")
++target_include_directories(main-ol PRIVATE ${SYNSUS_BENCH})
 +target_link_libraries(main-ol ${CRASH_CONSENSUS} pthread)
 +
 +add_executable(main-fo main-fo.cpp)
@@ -172,7 +172,7 @@ index 0000000..8526909
 --- /dev/null
 +++ b/crash-consensus/demo/src/main-fo.cpp
 @@ -0,0 +1,208 @@
-+// main-fo.cpp - Mu's leader fail-over, for the SSR evaluation's failure comparison (2026-10-14, redone 2026-10-27).
++// main-fo.cpp - Mu's leader fail-over, for the Synsus evaluation's failure comparison (2026-10-14, redone 2026-10-27).
 +//
 +//   main-fo <id> <payload_size> <interval_ns> <seconds> <crash_at_s>
 +//
@@ -386,7 +386,7 @@ index 0000000..ec72f51
 --- /dev/null
 +++ b/crash-consensus/demo/src/main-ol.cpp
 @@ -0,0 +1,603 @@
-+// main-ol: Mu under an open-loop load, for the SSR evaluation's E1 (added to
++// main-ol: Mu under an open-loop load, for the Synsus evaluation's E1 (added to
 +// Mu's demos; main-st-lat is the closed-loop original it follows).
 +//
 +//   main-ol <id> <payload_size> <interval_ns> <seconds> [poisson=1] [hist_file]
@@ -397,14 +397,14 @@ index 0000000..ec72f51
 +// environment (the same for every process of a run):
 +//
 +//   MU_SPREAD  0 (default): only the leader proposes, the followers replicate -
-+//              Mu's own evaluation, and the comparison the SSR paper reports
++//              Mu's own evaluation, and the comparison the Synsus paper reports
 +//              (decided 2026-10-14 evening: every system at its most favourable
 +//              client placement). 1: every process proposes, the followers
 +//              forward to the leader (below).
 +//   MU_FULL    reject (default): a request created while its queue is full -
 +//              the leader's FIFO of QDEPTH, a follower's ring of R at the leader -
 +//              is REJECTED and counted, and the schedule goes on (a bounded
-+//              admission queue, as SSR's proposal ring and every system of the
++//              admission queue, as Synsus's proposal ring and every system of the
 +//              comparison: the system needs to know nothing about its capacity).
 +//              wait: the schedule waits for room (its lag becomes latency).
 +//
@@ -419,7 +419,7 @@ index 0000000..ec72f51
 +// propose() returns once the request is on a majority.
 +//
 +// Latency = when the request's OWN process knows it is committed - its time
-+// on the schedule (ssr-bench's t6 - t0): at the leader, propose()'s return;
++// on the schedule (synsus-bench's t6 - t0): at the leader, propose()'s return;
 +// at a follower, the leader's reply. After every forwarded request's
 +// propose() returns (it is on a majority: committed) the leader RDMA-writes
 +// the number of that follower's requests it has committed into the
@@ -485,7 +485,7 @@ index 0000000..ec72f51
 +         static_cast<uint64_t>(t.tv_nsec);
 +}
 +
-+// 10 ns bins to 4 ms, as ssr-bench and wvr-bench
++// 10 ns bins to 4 ms, as synsus-bench and wvr-bench
 +struct Hist {
 +  static constexpr uint64_t B = 10, N = 400000;
 +  std::vector<uint64_t> b = std::vector<uint64_t>(N, 0);
@@ -530,7 +530,7 @@ index 0000000..ec72f51
 +    throw std::runtime_error(
 +        "main-ol <id> <payload_size> <interval_ns> <seconds> [poisson=1] [hist_file]");
 +  }
-+  // the number of replicas from MU_NPROCS (default 3): the SSR evaluation's scalability runs (2026-10-14)
++  // the number of replicas from MU_NPROCS (default 3): the Synsus evaluation's scalability runs (2026-10-14)
 +  const int nr_procs = getenv("MU_NPROCS") ? atoi(getenv("MU_NPROCS")) : 3;
 +  const int id = atoi(argv[1]);
 +  if (id < 1 || id > nr_procs || nr_procs > MAXP) throw std::runtime_error("Invalid id");
@@ -545,7 +545,7 @@ index 0000000..ec72f51
 +  const bool reject = !(getenv("MU_FULL") && std::string(getenv("MU_FULL")) == "wait");
 +  const uint64_t S = (static_cast<uint64_t>(payload_size) + 8 + 63) / 64 * 64;   // a ring slot
 +
-+  // MU_KV=1 (2026-11-03, docs/kvstore.md): SSR's key-value store. A request is one piece of the store (960 B, the
++  // MU_KV=1 (2026-11-03, docs/kvstore.md): Synsus's key-value store. A request is one piece of the store (960 B, the
 +  // payload as without), made by kv_client_poll at 1e9 / interval_ns commands/s (Poisson) into the leader's FIFO
 +  // (QDEPTH pieces; full: rejected). The leader applies a piece when propose() returns (it is then on a majority;
 +  // Mu's commit handler at the leader runs a proposal later), the followers in the commit handler. MU_KV_PARTS,
@@ -676,7 +676,7 @@ index 0000000..ec72f51
 +
 +  uint64_t created = 0, committed = 0, rejected = 0, fwd_in = 0, sched_late = 0, lag_max = 0;
 +  uint64_t rng = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(id);
-+  // the first request 300 ms on (warm cores, as ssr-bench's lead-in)
++  // the first request 300 ms on (warm cores, as synsus-bench's lead-in)
 +  const bool probe = getenv("MU_PROBE") && atoi(getenv("MU_PROBE"));
 +  double ns_per_tick = 0;
 +  if (probe) {                                       // TSC -> ns over 200 ms
@@ -1012,7 +1012,7 @@ index 53771b1..33ab679 100644
    using namespace units;
  
 -  allocated_size = 2_GiB;
-+  // MU_LOG_GIB (the SSR evaluation's long runs, 2026-10-27): the log's size, the same on every replica (default
++  // MU_LOG_GIB (the Synsus evaluation's long runs, 2026-10-27): the log's size, the same on every replica (default
 +  // the released 2 GiB). The released leader never reaches the recycling check while it stays on the fast path
 +  // (propose()'s first branch returns before it), so a run must end before the log is full; a larger log lets
 +  // the incast runs last minutes without recycling (recycling, when reached, zeroes the whole log synchronously).
@@ -1073,7 +1073,7 @@ index 9b3f538..bf89a1c 100644
    inline int potentialLeader() { return potential_leader; }
  
 +  // true once this process holds the leader's permissions (set by the consensus thread when
-+  // the switch completes, before any propose()); added for the SSR evaluation's fail-over runs
++  // the switch completes, before any propose()); added for the Synsus evaluation's fail-over runs
 +  inline bool amILeader() { return am_I_leader.load(); }
 +
    inline std::pair<uint64_t, uint64_t> proposedReplicatedRange() {
@@ -1111,7 +1111,7 @@ index 7f6d26a..637c209 100644
  namespace dory {
  class RdmaConsensus;
  
-+// The latency probe of the SSR evaluation (2026-10-27): with probe_on, propose()'s fast path stamps the TSC at
++// The latency probe of the Synsus evaluation (2026-10-27): with probe_on, propose()'s fast path stamps the TSC at
 +// [0] entry, [1] the slot written into the local log, [2] the RDMA writes to every follower posted, [3] the
 +// quorum's completions polled, [4] the commit bookkeeping done; probe_ts[5] = 1 if the fast path ran. main-ol
 +// sets probe_on (MU_PROBE=1) and reads them after each propose(). Off, a predictable branch and nothing else.
@@ -1186,7 +1186,7 @@ index ca561f4..4295e0c 100644
 +#include <cstdlib>
 +
 +namespace dory {
-+// The failure detector's constants, overridable from the environment for the SSR evaluation's
++// The failure detector's constants, overridable from the environment for the Synsus evaluation's
 +// fail-over runs (2026-10-27); the defaults are the released code's. The paper (OSDI'20, 5.1) gives
 +// a score capped at 0..15 and does not say how often the counters are read; the released code
 +// caps it at 50 and reads every 1 ms (the leader) / 51 ms (a follower: +50 ms of sleep).
@@ -1358,7 +1358,7 @@ index 239f658..c7bebf5 100644
    quorum::Kind kind;
    std::vector<ID> scoreboard;
    int quorum_size;
-+  // MU_FAIL_TOLERATE=minority (the SSR evaluation's fail-over runs, 2026-10-27): a replica whose write
++  // MU_FAIL_TOLERATE=minority (the Synsus evaluation's fail-over runs, 2026-10-27): a replica whose write
 +  // completes with an error (or cannot be posted: a crashed peer never acks, its send queue fills) is
 +  // marked failed, skipped by fastWrite from then on, and the request fails only when more than a
 +  // minority has failed - the paper's 4.2 confirmed-followers set, which the released code does not
@@ -1450,7 +1450,7 @@ index 6b0a750..66ac86c 100644
        port_id = i;
        port_lid = port_attr.lid;
  
-+      // RoCE port (added for the SSR testbed, which has no InfiniBand): the
++      // RoCE port (added for the Synsus testbed, which has no InfiniBand): the
 +      // connections carry a GRH, so pick the RoCE v2 GID of the port's IPv4
 +      // address - DORY_GID_INDEX if set, else the first such entry.
 +      if (port_attr.link_layer == IBV_LINK_LAYER_ETHERNET) {

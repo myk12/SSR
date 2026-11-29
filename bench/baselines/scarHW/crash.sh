@@ -6,17 +6,17 @@
 # (Alg. 2) needs no reconfiguration: the survivors suspect it at their round timeout and decide
 # without it. What this measures is the survivors' service gap: their maximum latency (a request in
 # flight at the crash waits for the suspicion) against the same run's p99.9, and whether a survivor
-# halted. ENGINES / ROUND / ADJ / BOOT / VALUE as sweep.sh. Output: $SSR_RESULTS/e5_failures/<stamp>_TAG/.
+# halted. ENGINES / ROUND / ADJ / BOOT / VALUE as sweep.sh. Output: $SYNSUS_RESULTS/e5_failures/<stamp>_TAG/.
 set -u
 TAG=$1 REPS=$2 LOAD=$3 VICTIM=${4:-2}
 VALUE=${VALUE:-960} ROUND=${ROUND:-2700} ADJ=${ADJ:-1600} BOOT=${BOOT:-1600} ENGINES=${ENGINES:-1}
 SECS=${SECS:-10} CRASH_AT=${CRASH_AT:-5}
-HOSTS=(inet-p4lab-11 inet-p4lab-12 inet-p4lab-13)
+HOSTS=(replica-s2 replica-s1 replica-s3)
 MACS=00:0a:35:06:09:3c,00:0a:35:06:0b:72,00:0a:35:06:0b:84
 CORES=(33,31 33,31 41,39)
 N=3
 CAP=$((1000000000 * ENGINES / (2 * ROUND)))
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/e5_failures/$(date +%Y%m%d_%H%M%S)_$TAG
+OUT=${SYNSUS_RESULTS:-$HOME/synsus-results}/e5_failures/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
 cat > "$OUT/meta.txt" <<META
 started  $(date -Iseconds)
@@ -26,7 +26,7 @@ round    round_ns=$ROUND adj_ns=$ADJ boot_ns=$BOOT engines=$ENGINES value=$VALUE
 load     $LOAD % of $CAP values/s per node; $SECS s a run, node $VICTIM disabled at $CRASH_AT s
 META
 B=/tmp/scar-bench
-for h in "${HOSTS[@]}"; do ssh $h "cp ~/SSR/bench/bin/scar-bench $B" || exit 1; done
+for h in "${HOSTS[@]}"; do ssh $h "cp ~/Synsus/bench/bin/scar-bench $B" || exit 1; done
 iv=$(python3 -c "print(1e9 / ($CAP * $LOAD / 100))")
 for r in $(seq 1 $REPS); do
     for i in 0 1 2; do

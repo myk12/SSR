@@ -2,7 +2,7 @@
  *
  * The device gives three rings and the register page by mmap()
  * (kernel/scar_uapi.h); this is the thin layer every tool uses on top. A
- * process proposes the way SSR's zero-copy path does: an entry into the
+ * process proposes the way Synsus's zero-copy path does: an entry into the
  * proposal ring, the producer index to the doorbell register. Decisions are
  * read the way the Waverunner baseline reads its log: a completion
  * descriptor says one more record has landed, then the record is read from

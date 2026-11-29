@@ -1,8 +1,8 @@
-# scarHW baseline on the SSR Corundum shell
+# scarHW baseline on the Synsus Corundum shell
 
 scarHW (arXiv 2608.24622, `paper.pdf`): POPUC, a leaderless synchronous
 consensus, on the NIC; every replica proposes, instances run back to back
-(POPTOB). Rebuilt on SSR's shell (same AU200 Corundum build, same `if`
+(POPTOB). Rebuilt on Synsus's shell (same AU200 Corundum build, same `if`
 interface tap, same DMA engines) as the paper describes "scarHW vanilla" (one
 consensus engine), the plain version wherever the paper is silent, no
 optimisation of our own.
@@ -13,10 +13,10 @@ optimisation of our own.
 fpga/rtl/          scar_dataplane (top), scar_csr, scar_engine (POPUC, POPTOB, round timer,
                    sync-start), scar_tx (packet broadcaster), scar_rx_demux (parser front),
                    scar_s2mm (decision records), scar_proposal_dma_reader + scar_req_buffer
-                   (SSR's request intake), scar_packet.vh, scar_hdr.vh; plus SSR's ssr_tx_mux
+                   (Synsus's request intake), scar_packet.vh, scar_hdr.vh; plus Synsus's synsus_tx_mux
                    (../../../../fpga/rtl). APP_ID 0x53434801, RB version 0x200.
 fpga/tb/cluster/   cocotb: three (make N=5: five) replicas, host DMA, PHCs and the switch in Python
-fpga/Makefile      the AU200 build, as SSR's (make fpga [BUILD=dir] -> bench/build/scarHW/fpga/<dir>/fpga.bit)
+fpga/Makefile      the AU200 build, as Synsus's (make fpga [BUILD=dir] -> bench/build/scarHW/fpga/<dir>/fpga.bit)
 kernel/            mqnic_app_scar.ko: proposal ring, record ring, completion ring and the
                    register page by mmap (scar_uapi.h, scar_regs.h)
 scar_dev.{h,c}     the user-space handle
@@ -35,7 +35,7 @@ make -C ../..                             # bench/bin/scar-bench (from bench/sca
 
 ## Running (three nodes)
 
-1. Flash the bitstream on the three cards (`ops.fpga_flash`, as SSR's), load
+1. Flash the bitstream on the three cards (`ops.fpga_flash`, as Synsus's), load
    `mqnic.ko` then `bench/build/scarHW/kernel/<release>/mqnic_app_scar.ko`: `/dev/scar0`.
 2. The data domain on the switch must forward unicast (every scarHW frame is unicast).
 3. On every node, `scar-bench configure --node I --count 3 --value 64 --round-ns R

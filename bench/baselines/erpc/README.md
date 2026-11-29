@@ -1,6 +1,6 @@
 # eRPC's Raft (baseline, 2026-10-21)
 
-eRPC (Kalia et al., NSDI'19) over RoCE on the ConnectX-6 Dx ports (ssr-topo.yaml rdma1-4), running its own
+eRPC (Kalia et al., NSDI'19) over RoCE on the ConnectX-6 Dx ports (synsus-topo.yaml rdma1-4), running its own
 replicated key-value store `apps/smr`: willemt/raft with eRPC as the transport, as in the eRPC paper's SMR
 experiment. The leader keeps ONE entry in flight: a request enters Raft, the leader busy-waits until it is
 committed, then takes the next (upstream's design, kept).
@@ -27,6 +27,6 @@ committed, then takes the next (upstream's design, kept).
     bench/baselines/erpc/fetch.sh
     cd bench/build/erpc/eRPC && cmake . -DTRANSPORT=infiniband -DROCE=on -DPERF=ON -DLOG_LEVEL=warn && make -j8 smr
 
-Needs 2-MB hugepages on the NIC's NUMA node (~1.5 GB a process). Smoke test 2026-10-21, three processes on -14
+Needs 2-MB hugepages on the NIC's NUMA node (~1.5 GB a process). Smoke test 2026-10-21, three processes on S4
 sharing mlx5_1: 50 k req/s, p50 7.3 us; 100 k req/s near saturation on one host. Not yet run across hosts (the GPU
 servers, rdma3/rdma4, were down that night).

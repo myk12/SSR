@@ -1,25 +1,25 @@
 #!/bin/bash
 # nicmeas/run_x.sh TAG SECONDS - the measured flow across two servers (DESIGN.md section 13): nmhost --mode tx sends
-# UDP frames through the kernel out of fpga4 p1 on inet-p4lab-14 (this host), the switch takes them to fpga5 p1 on
-# inet-p4lab-gpu-01, where nmhost --mode rx receives them. Each end stamps on its own host and card; the two cards'
-# PHCs follow SSR's grandmaster through ptp4l on their p2 ports (started by hand before, see DESIGN.md 13), so only
+# UDP frames through the kernel out of fpga4 p1 on replica-s4 (this host), the switch takes them to fpga5 p1 on
+# replica-s5, where nmhost --mode rx receives them. Each end stamps on its own host and card; the two cards'
+# PHCs follow Synsus's grandmaster through ptp4l on their p2 ports (started by hand before, see DESIGN.md 13), so only
 # the Switch part spans two clocks. nm_join.py joins the ends, nm_host_parts.py splits them into the four parts.
 #
-#   TAG        the run's name: $SSR_RESULTS/nicmeas/<stamp>_x_<TAG>/
+#   TAG        the run's name: $SYNSUS_RESULTS/nicmeas/<stamp>_x_<TAG>/
 #   SECONDS    how long the measured flow runs
 #   STEER      1 = keep a receive load off the measured flow on the receiver (nm_rss.py's weights on fpga5 p1; the
 #              measured queue's interrupt on RX_IRQ_CPU, the load queues' on LOAD_IRQ_CPUS; restored at exit)
-#   RX         the receiving card: fpga5 (inet-p4lab-gpu-01, the default) or fpga1 (inet-p4lab-11, 2026-11-25: the
-#              receiver on one of SSR's own Xeon hosts, away from gpu-01's periodic stalls)
+#   RX         the receiving card: fpga5 (replica-s5, the default) or fpga1 (replica-s2, 2026-11-25: the
+#              receiver on one of Synsus's own Xeon hosts, away from S5's periodic stalls)
 #   IPERF_HOSTS  switch congestion: "HOST:IF[:NETNS] ..." hosts that send iperf2 UDP (IPERF_P x IPERF_BW, IPERF_LEN B)
 #              from IF (in NETNS if given, e.g. an FPGA port through the kernel) to IPERF_DST, whose neighbour is the
 #              receiving port's MAC (the switch domain lists those ports as senders or members); this host itself
-#              (inet-p4lab-14, the sender) may be one of them: the busy host's line-rate load, run locally
+#              (replica-s4, the sender) may be one of them: the busy host's line-rate load, run locally
 #   IPERF_CPUS taskset list for the iperf clients (default: any cpu)
 #   LOAD_THREADS / LOAD_PERIOD_NS  the host's own load: unmeasured flows sent and received by nmhost on both hosts
 #   MEMHOG_TX / MEMHOG_RX  space-separated cpus on the sender / the receiver that build/nicmeas/bin/memhog keeps busy
 #              copying memory for the whole run (the busy host, as section 12's level 3)
-#   TX_CPUS / TX_AUX     sender (-14, the card on NUMA node 1): the sending threads, then the clock sampler + error queues
+#   TX_CPUS / TX_AUX     sender (S4, the card on NUMA node 1): the sending threads, then the clock sampler + error queues
 #   RX_CPUS / RX_AUX     receiver: the receiving threads, the clock sampler (defaults per RX below)
 #
 # The switch must carry the nicmeas-x domain (fpga4:p1 and the receiving card's p1) and both cards the nicmeas bitstream.
@@ -36,12 +36,12 @@ TX_CPUS=${TX_CPUS:-13,15,17,19}
 TX_AUX=${TX_AUX:-21,23}
 RX=${RX:-fpga5}
 case $RX in
-fpga5)  RX_HOST=inet-p4lab-gpu-01; RX_BDF=0000:01:00.0; RX_NS=fpga5_p1; RX_IF=enp1s0np0; RX_IP=177.0.5.1
+fpga5)  RX_HOST=replica-s5; RX_BDF=0000:01:00.0; RX_NS=fpga5_p1; RX_IF=enp1s0np0; RX_IP=177.0.5.1
         RX_MAC=00:0a:35:06:09:8a; RX_NS2=fpga5_p2; RX_PMC=pmc
         D_RX_CPUS=11,12,13,14; D_RX_AUX=13; D_RX_IRQ=9; D_LOAD_IRQS=0,1,2,3,4,5,6,7 ;;
-fpga1)  # Xeon Gold 5317, two NUMA nodes, the card on node 1 (odd cpus), as -14
-        RX_HOST=inet-p4lab-11; RX_BDF=0000:ca:00.0; RX_NS=fpga1_p1; RX_IF=enp202s0np0; RX_IP=177.0.1.1
-        RX_MAC=00:0a:35:06:09:3c; RX_NS2=fpga1_p2; RX_PMC=$HOME/SSR/opt/bin/pmc
+fpga1)  # Xeon Gold 5317, two NUMA nodes, the card on node 1 (odd cpus), as S4
+        RX_HOST=replica-s2; RX_BDF=0000:ca:00.0; RX_NS=fpga1_p1; RX_IF=enp202s0np0; RX_IP=177.0.1.1
+        RX_MAC=00:0a:35:06:09:3c; RX_NS2=fpga1_p2; RX_PMC=$HOME/Synsus/opt/bin/pmc
         D_RX_CPUS=15,17,19,21; D_RX_AUX=23; D_RX_IRQ=13; D_LOAD_IRQS=25,27,29,31,33,35,37,39 ;;
 *)      echo "RX: fpga5 or fpga1" >&2; exit 1 ;;
 esac
@@ -61,9 +61,9 @@ MEMHOG_RX=${MEMHOG_RX:-}
 
 TX_BDF=0000:ca:00.0; TX_NS=fpga4_p1; TX_IF=enp202s0np0; TX_IP=177.0.4.1; TX_MAC=00:0a:35:06:50:94
 
-SSR=$(cd "$(dirname "$0")/.." && pwd)
-BIN=$SSR/build/nicmeas/bin
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/nicmeas/$(date +%Y%m%d_%H%M%S)_x_$TAG
+SYNSUS=$(cd "$(dirname "$0")/.." && pwd)
+BIN=$SYNSUS/build/nicmeas/bin
+OUT=${SYNSUS_RESULTS:-$HOME/synsus-results}/nicmeas/$(date +%Y%m%d_%H%M%S)_x_$TAG
 RTMP=/var/tmp/$USER/nmx_$TAG                    # the receiver writes locally: root cannot write the NFS tree
 mkdir -p "$OUT"
 {
@@ -76,7 +76,7 @@ mkdir -p "$OUT"
     echo "steer    $STEER"
     echo "hostload $LOAD_THREADS unmeasured flows, each a frame every $LOAD_PERIOD_NS ns"
     echo "memhog   tx cpus ${MEMHOG_TX:-none}; rx cpus ${MEMHOG_RX:-none}"
-    echo "tree     $(git -C "$SSR" rev-parse --short HEAD) $(git -C "$SSR" status --porcelain | grep -q . && echo '+ uncommitted changes')"
+    echo "tree     $(git -C "$SYNSUS" rev-parse --short HEAD) $(git -C "$SYNSUS" status --porcelain | grep -q . && echo '+ uncommitted changes')"
 } > "$OUT/meta.txt"
 # the PTP state of both cards at the start
 PMC="-u -b 0 -s /var/run/ptp4l-nm 'GET TIME_STATUS_NP'"
@@ -86,7 +86,7 @@ echo "ptp rx   $(ssh $RX_HOST "sudo -n ip netns exec $RX_NS2 sh -c \"$RX_PMC $PM
 
 RESTORE=()
 PIDS=()
-# run a command on HOST: locally if HOST is this host (-14 refuses ssh to itself), else over ssh
+# run a command on HOST: locally if HOST is this host (S4 refuses ssh to itself), else over ssh
 on() { if [ "$1" = "$(hostname)" ]; then bash -c "$2"; else ssh "$1" "$2"; fi; }
 
 cleanup() {
@@ -104,8 +104,8 @@ steer() {
     nq=$(ssh $RX_HOST "sudo -n ip netns exec $RX_NS ethtool -x $RX_IF" | awk '/^ *[0-9]+:/{for(i=2;i<=NF;i++) if($i+1>n) n=$i+1} END{print n}')
     dev=$(ssh $RX_HOST "grep -h \"^ *\$(ls /sys/bus/pci/devices/$RX_BDF/msi_irqs | head -1):\" /proc/interrupts" | awk '{print $NF}')
     dev=${dev%-*}
-    read -r m q w <<< "$(python3 "$SSR/nicmeas/host/nm_rss.py" $TX_IP $RX_IP 5000 6070 --queues $nq | head -1)"
-    loadq=$(python3 "$SSR/nicmeas/host/nm_rss.py" $TX_IP $RX_IP 5000 6070 --queues $nq | tail -1)
+    read -r m q w <<< "$(python3 "$SYNSUS/nicmeas/host/nm_rss.py" $TX_IP $RX_IP 5000 6070 --queues $nq | head -1)"
+    loadq=$(python3 "$SYNSUS/nicmeas/host/nm_rss.py" $TX_IP $RX_IP 5000 6070 --queues $nq | tail -1)
     RESTORE+=("sudo -n ip netns exec $RX_NS ethtool -X $RX_IF equal $nq")
     ssh $RX_HOST "sudo -n ip netns exec $RX_NS ethtool -X $RX_IF weight $w"
     for lq in $q $loadq; do
@@ -156,6 +156,6 @@ for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
 PIDS=()
 scp -q "$RX_HOST:$RTMP/rx.csv" "$RX_HOST:$RTMP/rx_clk.csv" "$OUT/"
 ssh $RX_HOST "rm -rf $RTMP"
-python3 "$SSR/nicmeas/host/nm_join.py" "$OUT"
-python3 "$SSR/nicmeas/host/nm_host_parts.py" "$OUT/host.csv" | tee "$OUT/parts.txt"
+python3 "$SYNSUS/nicmeas/host/nm_join.py" "$OUT"
+python3 "$SYNSUS/nicmeas/host/nm_host_parts.py" "$OUT/host.csv" | tee "$OUT/parts.txt"
 echo "results in $OUT"

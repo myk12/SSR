@@ -339,7 +339,7 @@ module mqnic_app_block #
     // Fixed widths, not PTP_TS_WIDTH: mqnic_ptp always drives a 64-bit relative
     // time and a 96-bit ToD {sec[47:0], ns[31:0], fns[15:0]}. Corundum's
     // template declares both PTP_TS_WIDTH wide, which at 48 bits cuts the
-    // seconds off the ToD. SSR takes its rounds from the ToD.
+    // seconds off the ToD. Synsus takes its rounds from the ToD.
     input  wire [63:0]                                    ptp_sync_ts_rel,
     input  wire                                           ptp_sync_ts_rel_step,
     input  wire [95:0]                                    ptp_sync_ts_tod,
@@ -847,7 +847,7 @@ axil_reg_if_inst (
     .reg_rd_ack(ctrl_reg_rd_ack)
 );
 
-// Which interface SSR runs on: 0 is the first QSFP28 cage, 1 the second. The
+// Which interface Synsus runs on: 0 is the first QSFP28 cage, 1 the second. The
 // other interface is passed straight through and stays a normal NIC port.
 // mqnic_core does not know this parameter, so it lives here; change it here.
 localparam WVR_IF_INDEX = 0;

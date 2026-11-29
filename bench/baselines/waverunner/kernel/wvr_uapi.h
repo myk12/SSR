@@ -6,7 +6,7 @@
  * user-space log, the log's completion descriptors), programs their bases and
  * depths, and maps them, with the register page, into whoever opens the
  * device. Everything else - configuration, enabling, proposing, reading the
- * log - is user space writing registers and memory directly, as SSR's
+ * log - is user space writing registers and memory directly, as Synsus's
  * zero-copy path does (control/wvr_dev.c).
  */
 #ifndef WVR_UAPI_H

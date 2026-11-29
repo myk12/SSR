@@ -7,7 +7,7 @@ The run is the newest tagged TAG (default zc) in results/e3_breakdown (runs.py;
 collect.sh e3_breakdown/zc 60 250000: zero-copy, 4000 Poisson req/s per node). Every peer row
 carries the stamps of one request on the PHC: the application's (t0 created,
 t1 handed over, t6 its record seen; the bench's CLOCK_MONOTONIC_RAW mapped onto
-the PHC), and the NICs' (rev104, ssr_packet.vh THE LATENCY PROBE):
+the PHC), and the NICs' (rev104, synsus_packet.vh THE LATENCY PROBE):
 
   t_db      the sender's NIC saw the doorbell that covers the request
   t_issue   its proposal reader issued the DMA read
@@ -39,7 +39,7 @@ timing; given the phase of the round at which the NIC had the request it is
 known to ~0.1 us (e3_phase), and it is bounded by a round plus the deadline.
 The control period inside it is a constant (F -> t5 = 2.164 us, sd 1 ns, at 8 us, D = 1;
 F the instant the request's round's counts freeze: (round + D) x round_ns + (x - settle),
-D = pipe_depth and x = ctrl_offset_ns of the run's ssr.cfg, docs/pipeline.md; with D = 1
+D = pipe_depth and x = ctrl_offset_ns of the run's synsus.cfg, docs/pipeline.md; with D = 1
 and the control frame at the round's start, the boundary ending the request's round).
 --exp names the experiment directory (default e3_breakdown). The finer
 segments (doorbell, DMA read, MAC to rx engine, ...) are in breakdown.tsv.
@@ -89,7 +89,7 @@ SETTLE = 32     # BUILD: the tracker's settle (derive_round)
 
 
 def geometry(d):
-    """The round's shape from the run's ssr.cfg, as derive_round derives it (bench/scripts/derive.py):
+    """The round's shape from the run's synsus.cfg, as derive_round derives it (bench/scripts/derive.py):
     round, D, x, the control deadline (offset in a round), the cutoff, the pre-window's end, the
     first start after the control frame."""
     def opt(k, dflt):
@@ -100,7 +100,7 @@ def geometry(d):
     T, D, x = cfg_value(d, "round_ns"), opt("pipe_depth", 1), opt("ctrl_offset_ns", SETTLE)
     prop, guard = cfg_value(d, "prop_ns"), cfg_value(d, "guard_ns")
     ctrl_prop = opt("ctrl_prop_ns", prop)
-    n = sum(1 for line in open(os.path.join(d, "ssr.cfg")) if line.strip().startswith("[node"))
+    n = sum(1 for line in open(os.path.join(d, "synsus.cfg")) if line.strip().startswith("[node"))
     wire_bits = wire_bytes(d) * 8
     frame = -(-wire_bits // 100)
     period = int(np.ceil(wire_bits * (n - 1) / 100 * 250 / 1000 * 1.02)) * 4
@@ -173,10 +173,10 @@ def main():
     ap.add_argument("--window", type=int, default=200, help="consecutive requests in e3_series")
     ap.add_argument("--start", type=float, default=None,
                     help="where in the run the window starts, 0..1; default: where the host varies most")
-    ap.add_argument("--exp", default="e3_breakdown", help="the experiment directory under $SSR_RESULTS")
+    ap.add_argument("--exp", default="e3_breakdown", help="the experiment directory under $SYNSUS_RESULTS")
     ap.add_argument("--prefix", default="e3", help="the figures' file names: PREFIX_series, PREFIX_ccdf, PREFIX_phase")
     ap.add_argument("--sender", type=int, help="only the requests this node proposed (seen at every other node): keeps "
-                    "one host's noise as sender out (2026-11-22: -13's producer stalled in the 90 %% run)")
+                    "one host's noise as sender out (2026-11-22: S3's producer stalled in the 90 %% run)")
     a = ap.parse_args()
     d = run_dir(a.exp, a.tag, a.stamp)
     out = exp_dir(a.exp)

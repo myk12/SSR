@@ -3,7 +3,7 @@
 
   motiv_nicmeas.py [--runs DIR] [--exp motivation] [--ccdf-tags idle load33 congested]
 
---runs is $SSR_RESULTS/nicmeas (one directory a run, <stamp>_<tag>, written by nicmeas/run.sh: meta.txt, meas.csv,
+--runs is $SYNSUS_RESULTS/nicmeas (one directory a run, <stamp>_<tag>, written by nicmeas/run.sh: meta.txt, meas.csv,
 meas.log, load_<host>.log); the newest run of each tag is used. The measured flow: 1 KiB every 10 us (+0..1 us) from
 fpga4 p1 through the switch to fpga4 p2; the load: fpga1/2/3 send periodic 1 KiB frames from their p1 into fpga4 p2,
 so the switch's egress queue towards p2 is the one contended. Parts, both from stamps on one card's PHC:
@@ -15,7 +15,7 @@ m_nic_ccdf: CCDF of the switch, one colour a load (idle, the highest load withou
             and of the NIC at every one of those loads in one grey dashed style (its curves coincide); log x in us.
 m_nic_load: the switch's p50 and max against the offered load at the contended port (all three load cards + the
             measured flow, in % of 100 Gb/s), log y; the measured flow's loss in the table.
-Writes $SSR_RESULTS/<exp>/m_nic_{ccdf,load}.{pdf,png} and m_nic_table.tsv.
+Writes $SYNSUS_RESULTS/<exp>/m_nic_{ccdf,load}.{pdf,png} and m_nic_table.tsv.
 """
 import argparse, glob, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

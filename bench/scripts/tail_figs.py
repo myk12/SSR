@@ -8,7 +8,7 @@ compares systems at very different throughputs).
                p99.99 never meets a target has no bar there.
   e1_tail_load p50 / p99 / p99.9 / p99.99 / max (one panel each) at 10, 30, 70, 90 % and full load (the 110 %
                point), one line a system, on a linear latency axis shared by the panels and cut at --load-ymax
-               (default 1000 us; the values above it are written under the top edge); --load-ylog: log. A point a system could not run at (SW-SSR halts from 80 %) is left out.
+               (default 1000 us; the values above it are written under the top edge); --load-ylog: log. A point a system could not run at (SW-Synsus halts from 80 %) is left out.
 
 Percentiles come from the runs' whole histograms (<host>_<load>.hist, 10 ns bins), all nodes' requests
 together; the max is the largest of any node. Throughput: the nodes' committed requests x 15 commands.
@@ -22,10 +22,10 @@ import numpy as np
 from runs import exp_dir, run_dir
 import figstyle as fs
 
-DEFAULT = ["SSR (2 µs, D=3)=e1_configs/s_r2000d2x32_irq", "SSR (8 µs, D=2)=e1_configs/s_r8000d1x2932_irq",
+DEFAULT = ["Synsus (2 µs, D=3)=e1_configs/s_r2000d2x32_irq", "Synsus (8 µs, D=2)=e1_configs/s_r8000d1x2932_irq",
            "Waverunner=wvr_e1_long", "Mu=mu_e1", "scarHW=scarhw_e1", "scarHW-P=scarhw_p4_e1", "NOPaxos=nopaxos_e1"]
-# SW-SSR left out (the author, 2026-10-15: at ~300-400 us everywhere and halting from 80 % it says nothing here);
-# --system SW-SSR=swssr_e1 brings it back
+# SW-Synsus left out (the author, 2026-10-15: at ~300-400 us everywhere and halting from 80 % it says nothing here);
+# --system SW-Synsus=swsynsus_e1 brings it back
 ap = argparse.ArgumentParser()
 ap.add_argument("--system", action="append", default=[])
 # Waverunner is wvr_e1_long: its hardware path without the control plane (wvr-bench), the best case Waverunner
@@ -34,7 +34,7 @@ ap.add_argument("--system", action="append", default=[])
 # p99 20 vs 14 us at 90 %, and at 110 % it commits the hardware's 3.91 M requests/s with its producer 81 s behind.
 # NOPaxos:110: the replicas stopped committing ~6.5 s into the 20-s point (a replica crashed in a view change,
 # HandleStartView), the point measures the stall, not the system at full load (2026-10-15)
-ap.add_argument("--skip", action="append", default=["SW-SSR:50", "SW-SSR:80", "SW-SSR:90", "SW-SSR:95", "SW-SSR:110", "NOPaxos:110",
+ap.add_argument("--skip", action="append", default=["SW-Synsus:50", "SW-Synsus:80", "SW-Synsus:90", "SW-Synsus:95", "SW-Synsus:110", "NOPaxos:110",
                                                      ],
                 metavar="NAME:LOAD", help="points a system did not complete (halted)")
 ap.add_argument("--targets", default="12,15,20,25,50", help="latency targets in us; inf = unbounded")
@@ -43,7 +43,7 @@ ap.add_argument("--loads", default="10,20,30,40,50,60,70,80,90,95,110",
 ap.add_argument("--bar-log", action="store_true", help="e1_slo_bar: log throughput axis and no numbers on the bars "
                 "(2026-10-24, the author: the baselines' bars readable without them)")
 ap.add_argument("--label-only", default="", help="e1_slo_bar: numbers only on the bars of the systems whose name starts "
-                "with one of these (comma-separated; with --bar-log, e.g. SSR,Waverunner)")
+                "with one of these (comma-separated; with --bar-log, e.g. Synsus,Waverunner)")
 ap.add_argument("--label-below", type=float, help="e1_slo_bar: numbers only on bars below this many Mops/s (the ones "
                 "too short to read on the linear axis; 2026-10-24, the author: 1)")
 ap.add_argument("--label-rotate", type=float, default=0, help="e1_slo_bar: the numbers' angle (90: upright, one a bar, "
@@ -52,7 +52,7 @@ ap.add_argument("--legend-rows", type=int, help="e1_slo_bar: the legend in this 
 ap.add_argument("--pct", choices=("p999", "p9999"), default="p9999",
                 help="e1_slo_bar: the percentile the target bounds (2026-10-24, the author: p999 at 10 / 20 / 50 / 100 us)")
 ap.add_argument("--host", action="append", default=[], metavar="NAME:HOST",
-                help="that system's percentiles from HOST's histogram alone (SSR on -11, where Waverunner's leader is); "
+                help="that system's percentiles from HOST's histogram alone (Synsus on S2, where Waverunner's leader is); "
                      "its throughput stays the cluster's")
 ap.add_argument("--load-ylog", action="store_true", help="e1_tail_load: log latency axis (default linear, the author 2026-10-15)")
 ap.add_argument("--load-ymax", type=float, default=1000,
@@ -104,8 +104,8 @@ for spec in a.system or DEFAULT:
     systems.append(dict(name=name, dir=d, pts=pts))
     print("%-16s %s" % (name, os.path.basename(d)))
 out = exp_dir("e1_comparison")
-ssr = [s for s in systems if s["name"].startswith("SSR")]
-base = [s for s in systems if not s["name"].startswith("SSR")]
+synsus = [s for s in systems if s["name"].startswith("Synsus")]
+base = [s for s in systems if not s["name"].startswith("Synsus")]
 
 # ---- e1_slo_bar
 targets = [float(t) for t in a.targets.split(",")]

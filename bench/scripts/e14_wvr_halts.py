@@ -3,7 +3,7 @@
 
     e14_wvr_halts.py RUN_DIR [OFFSETS]
 
-RUN_DIR is one xtraffic_base.sh wvr run at 50 % (the trace's fourth column picks the victim port, -12 / -13 / -11);
+RUN_DIR is one xtraffic_base.sh wvr run at 50 % (the trace's fourth column picks the victim port, S1 / S3 / S2);
 OFFSETS the card - RDMA PHC samples taken during it (the run's offsets.log). Prints every hw_off event by host, cause
 and role; the triggers (a leader's hw_halt_retx / append_reject, a follower's election on silence) and how many fall
 inside a burst's window [on, min(next on, on + 200 ms)); per burst, by the victim's hardware role when it starts and
@@ -17,7 +17,7 @@ import e14_common as c
 
 d = sys.argv[1]
 offs = sys.argv[2] if len(sys.argv) > 2 else None
-HOSTS = ("inet-p4lab-12", "inet-p4lab-13", "inet-p4lab-11")
+HOSTS = ("replica-s1", "replica-s3", "replica-s2")
 B, P = c.trace_bursts(d, ports=True)
 W = {h: c.wvr_node(d, h, 50, offs, timeline=False) for h in HOSTS}
 

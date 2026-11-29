@@ -7,12 +7,12 @@ MQNIC_DIR ?= $(src)/../mqnic
 KBUILD_EXTRA_SYMBOLS := $(MQNIC_DIR)/Module.symvers
 
 # mqnic.h from the patched mqnic tree next to us; our sources and headers
-# are symlinked into the build directory by prepare-ssr.
+# are symlinked into the build directory by prepare-synsus.
 ccflags-y += -I$(MQNIC_DIR)
 ccflags-y += -I$(src)
 
-obj-m += mqnic_app_ssr.o
-mqnic_app_ssr-y := ssr_main.o ssr_rings.o ssr_datapath.o ssr_control.o
+obj-m += mqnic_app_synsus.o
+mqnic_app_synsus-y := synsus_main.o synsus_rings.o synsus_datapath.o synsus_control.o
 
 else
 
@@ -30,7 +30,7 @@ CORUNDUM_MQNIC_DIR := $(PROJECT_ROOT)/fpga/corundum/modules/mqnic
 # Everything built lands in build/kernel/<kernel release>/ at the top of the
 # repository (kernel/ holds sources only). A module
 # is per host kernel and the tree is shared over NFS between hosts that do not
-# all run the same kernel (2026-09-28: -12 is 6.1.178, -14/-13 are 6.1.157),
+# all run the same kernel (2026-09-28: S1 is 6.1.178, S4/S3 are 6.1.157),
 # so each kernel gets its own directory and a build on one host cannot
 # overwrite what another host loads. kbuild is entered with -C, so the path
 # handed to it as M= has to be absolute.
@@ -38,10 +38,10 @@ KREL      := $(shell uname -r)
 BUILD_DIR ?= ../build/kernel/$(KREL)
 BUILD_DIR := $(abspath $(BUILD_DIR))
 MQNIC_DIR := $(BUILD_DIR)/mqnic
-SSR_BUILD_DIR := $(BUILD_DIR)/mqnic_app_ssr
+SYNSUS_BUILD_DIR := $(BUILD_DIR)/mqnic_app_synsus
 PATCH_DIR := $(PWD)/patches
 
-.PHONY: all prepare-mqnic patch-mqnic mqnic prepare-ssr modules clean clean-ssr clean-mqnic distclean help
+.PHONY: all prepare-mqnic patch-mqnic mqnic prepare-synsus modules clean clean-synsus clean-mqnic distclean help
 
 all: modules
 
@@ -62,19 +62,19 @@ patch-mqnic: prepare-mqnic
 mqnic: patch-mqnic
 	$(MAKE) -C $(MQNIC_DIR) KDIR=$(KDIR)
 
-SSR_SOURCES := ssr_main.c ssr_rings.c ssr_datapath.c ssr_control.c \
-               ssr_drv.h ssr_regs.h ssr_uapi.h Makefile
+SYNSUS_SOURCES := synsus_main.c synsus_rings.c synsus_datapath.c synsus_control.c \
+               synsus_drv.h synsus_regs.h synsus_uapi.h Makefile
 
-prepare-ssr:
-	mkdir -p $(SSR_BUILD_DIR)
-	for f in $(SSR_SOURCES); do ln -sf $(PWD)/$$f $(SSR_BUILD_DIR)/$$f; done
+prepare-synsus:
+	mkdir -p $(SYNSUS_BUILD_DIR)
+	for f in $(SYNSUS_SOURCES); do ln -sf $(PWD)/$$f $(SYNSUS_BUILD_DIR)/$$f; done
 
-modules: mqnic prepare-ssr
-	$(MAKE) -C $(KDIR) M=$(SSR_BUILD_DIR) modules
+modules: mqnic prepare-synsus
+	$(MAKE) -C $(KDIR) M=$(SYNSUS_BUILD_DIR) modules
 
-clean-ssr:
-	@if [ -d "$(SSR_BUILD_DIR)" ]; then \
-		$(MAKE) -C $(KDIR) M=$(SSR_BUILD_DIR) clean; \
+clean-synsus:
+	@if [ -d "$(SYNSUS_BUILD_DIR)" ]; then \
+		$(MAKE) -C $(KDIR) M=$(SYNSUS_BUILD_DIR) clean; \
 	fi
 
 clean-mqnic:
@@ -82,12 +82,12 @@ clean-mqnic:
 		$(MAKE) -C $(MQNIC_DIR) KDIR=$(KDIR) clean; \
 	fi
 
-clean: clean-ssr
+clean: clean-synsus
 
 distclean:
 	rm -rf $(BUILD_DIR)
 
 help:
-	$(MAKE) -C $(KDIR) M=$(SSR_BUILD_DIR) help
+	$(MAKE) -C $(KDIR) M=$(SYNSUS_BUILD_DIR) help
 
 endif

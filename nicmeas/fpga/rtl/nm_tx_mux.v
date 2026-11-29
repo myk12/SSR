@@ -10,7 +10,7 @@
  * holding back host frames would change the NIC's own traffic.
  *
  * Only a generated frame carries ID/DEST: it goes to queue 0 / port 0
- * of the interface, as SSR's frames do.
+ * of the interface, as Synsus's frames do.
  */
 
 `resetall

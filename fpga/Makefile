@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Views
-# Compilation Corundum NIC with SSR application
+# Compilation Corundum NIC with Synsus application
 
 BUILD ?= build
 # Every product lives in build/ at the top of the repository (fpga/ holds sources only):
@@ -21,7 +21,7 @@ CORUNDUM_ROOT ?= $(FPGA_DIR)/corundum/
 CORUNDUM_BOARD ?= $(CORUNDUM_ROOT)/fpga/mqnic/Alveo/fpga_100g
 CORUNDUM_COMMON ?= $(CORUNDUM_ROOT)/fpga/common
 CORUNDUM_LIB ?= $(CORUNDUM_ROOT)/fpga/lib/
-SSR_APP_DIR := $(PROJECT_ROOT)/fpga/
+SYNSUS_APP_DIR := $(PROJECT_ROOT)/fpga/
 
 # Local paths
 LOCAL_RTL_DIR := $(FPGA_DIR)/rtl
@@ -85,29 +85,29 @@ SYN_FILES += $(CORUNDUM_COMMON)/rtl/tx_scheduler_rr.v
 SYN_FILES += $(CORUNDUM_COMMON)/rtl/cmac_pad.v
 SYN_FILES += $(CORUNDUM_COMMON)/rtl/mac_ts_insert.v
 
-# Application-specific files: the app block, the SSR wrapper and every
-# module it instantiates (the same list as tb/ssr_dataplane's SSR_DATAPLANE_SRC).
-# Every SSR module is ssr_<name>: Corundum has its own tx_engine and rx_engine
+# Application-specific files: the app block, the Synsus wrapper and every
+# module it instantiates (the same list as tb/synsus_dataplane's SYNSUS_DATAPLANE_SRC).
+# Every Synsus module is synsus_<name>: Corundum has its own tx_engine and rx_engine
 # in this same list.
-SYN_FILES += $(SSR_APP_DIR)/rtl/mqnic_app_block_ssr_dataplane.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_dataplane.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_csr.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_core.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_tx_engine.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_rx_engine.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_tx_mux.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_rx_demux.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_proposal_dma_reader.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_proposal_buffer.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_own_log.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_fragment_stage.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_fragment_dma_writer.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_dma_tag_pool.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_presence_tracker.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_probe.v
-SYN_FILES += $(SSR_APP_DIR)/rtl/ssr_verdict_dma_writer.v
-INC_FILES += $(SSR_APP_DIR)/rtl/ssr_packet.vh
-INC_FILES += $(SSR_APP_DIR)/rtl/ssr_verdict.vh
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/mqnic_app_block_synsus_dataplane.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_dataplane.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_csr.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_core.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_tx_engine.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_rx_engine.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_tx_mux.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_rx_demux.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_proposal_dma_reader.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_proposal_buffer.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_own_log.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_fragment_stage.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_fragment_dma_writer.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_dma_tag_pool.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_presence_tracker.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_probe.v
+SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_verdict_dma_writer.v
+INC_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_packet.vh
+INC_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_verdict.vh
 
 # Library files
 SYN_FILES += $(CORUNDUM_LIB)/eth/rtl/ptp_td_phc.v
@@ -192,7 +192,7 @@ XDC_FILES += $(CORUNDUM_COMMON)/syn/vivado/cmac_gty_wrapper.tcl
 XDC_FILES += $(CORUNDUM_COMMON)/syn/vivado/cmac_gty_ch_wrapper.tcl
 
 # Application-specific constraints
-XDC_FILES += $(SSR_APP_DIR)/syn/vivado/ssr_core.tcl
+XDC_FILES += $(SYNSUS_APP_DIR)/syn/vivado/synsus_core.tcl
 
 # IP
 IP_TCL_FILES = $(CORUNDUM_BOARD)/ip/pcie4_uscale_plus_0.tcl
@@ -208,14 +208,14 @@ CONFIG_TCL_FILES = $(LOCAL_CONFIG_TCL)
 # (Until rev111 a build option, make fpga PIPE=1; every bitstream since rev106p
 # was built with it.)
 # THE PRODUCT BUILD (docs/product_build.md): make fpga PRODUCT=1 BUILD=build_product
-# leaves out the latency stamps, ssr_probe and port 0's host path (ssr_dataplane
-# SSR_PRODUCT). The define reaches the RTL as the fileset's verilog_define
-# (config.tcl reads SSR_PRODUCT from the environment): Corundum's DEFS go into a
+# leaves out the latency stamps, synsus_probe and port 0's host path (synsus_dataplane
+# SYNSUS_PRODUCT). The define reaches the RTL as the fileset's verilog_define
+# (config.tcl reads SYNSUS_PRODUCT from the environment): Corundum's DEFS go into a
 # defines.v that Vivado compiles as a file of its own, and its `define never
 # reaches the app block (rev106pa, 2026-10-12, with the pipeline's define).
 PRODUCT ?= 0
 ifeq ($(PRODUCT),1)
-export SSR_PRODUCT := 1
+export SYNSUS_PRODUCT := 1
 endif
 
 include $(CORUNDUM_BOARD)/common/vivado.mk

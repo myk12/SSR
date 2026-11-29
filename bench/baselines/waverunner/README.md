@@ -1,7 +1,7 @@
-# Waverunner baseline on the SSR Corundum shell
+# Waverunner baseline on the Synsus Corundum shell
 
 Waverunner (NSDI'23, `paper.pdf`): Raft's common case in the NIC, software for the
-rest. Rebuilt on SSR's shell (same AU200 Corundum build, same `if` interface tap, same
+rest. Rebuilt on Synsus's shell (same AU200 Corundum build, same `if` interface tap, same
 DMA engines) exactly as the paper describes it, the plain version wherever the paper
 is silent, no optimisation of our own.
 
@@ -10,10 +10,10 @@ is silent, no optimisation of our own.
 ```
 fpga/rtl/          wvr_dataplane (top), wvr_csr, wvr_leader, wvr_rx_engine, wvr_rx_demux,
                    wvr_tx_engine, wvr_retx_ring, wvr_mcdma, wvr_proposal_dma_reader,
-                   wvr_req_buffer, wvr_packet.vh, wvr_hdr.vh; plus SSR's ssr_tx_mux
+                   wvr_req_buffer, wvr_packet.vh, wvr_hdr.vh; plus Synsus's synsus_tx_mux
                    (../../../../fpga/rtl). APP_ID 0x57565201, RB version 0x300.
 fpga/tb/cluster/   cocotb: three replicas, host DMA and the switch in Python
-fpga/Makefile      the AU200 build, as SSR's (make fpga -> bench/build/waverunner/fpga/build/fpga.bit)
+fpga/Makefile      the AU200 build, as Synsus's (make fpga -> bench/build/waverunner/fpga/build/fpga.bit)
 kernel/            mqnic_app_wvr.ko: proposal ring, log, completion ring and the register
                    page by mmap (wvr_uapi.h, wvr_regs.h)
 wvr_dev.{h,c}      the user-space handle
@@ -31,7 +31,7 @@ make -C ../..                             # bench/bin/wvr-bench (from bench/wvr_
 
 ## Running (three nodes)
 
-1. Flash the bitstream on the three cards (`ops.fpga_flash`, as SSR's), load
+1. Flash the bitstream on the three cards (`ops.fpga_flash`, as Synsus's), load
    `mqnic.ko` then `bench/build/waverunner/kernel/<release>/mqnic_app_wvr.ko`: `/dev/wvr0`.
 2. The data domain on the switch must forward unicast (every Waverunner frame is unicast).
 3. On every node, `wvr-bench configure --node I --count 3 --leader 0 --op B

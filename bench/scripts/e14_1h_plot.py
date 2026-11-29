@@ -5,9 +5,9 @@ burst) and the runs' latency histograms.
     e14_1h_plot.py [--exp e14_incast_1h] [--load 50]
 
   e14h_lost   per burst, the time each system lost against the burst's duration (0.5-ms classes, the median line and
-              the 10-90 % band): SSR's victim (its outage; the other replicas go on), SSR's system (the log at a normal
+              the 10-90 % band): Synsus's victim (its outage; the other replicas go on), Synsus's system (the log at a normal
               replica below half its rate; ~0), Waverunner's system (its client's commits below half their rate), split
-              by -12's role when the burst starts if both roles occur; the dotted diagonal is the burst itself.
+              by S1's role when the burst starts if both roles occur; the dotted diagonal is the burst itself.
   e14h_ccdf   every committed request's latency over the hour, with and without the incast.
 """
 import argparse, os
@@ -20,8 +20,8 @@ import e14_common as c
 ap = argparse.ArgumentParser()
 ap.add_argument("--exp", default="e14_incast_1h")
 ap.add_argument("--load", type=int, default=50)
-ap.add_argument("--ssr-tag", default="e14_shared_c4m500_incast_shared_ptrace_50mops_rand")
-ap.add_argument("--ssr-none-tag", default="e14_shared_c4m500_none_shared_ptrace_50mops")
+ap.add_argument("--synsus-tag", default="e14_shared_c4m500_incast_shared_ptrace_50mops_rand")
+ap.add_argument("--synsus-none-tag", default="e14_shared_c4m500_none_shared_ptrace_50mops")
 ap.add_argument("--wvr-tag", default="wvr_xtr_shared")
 ap.add_argument("--suffix", default="", help="e14h_bursts<SUFFIX>.tsv in, figures e14h_*<SUFFIX> out")
 ap.add_argument("--min-n", type=int, default=30, help="a duration class needs this many bursts to be drawn")
@@ -35,7 +35,7 @@ a = ap.parse_args()
 out = exp_dir(a.exp)
 OS = a.suffix if a.out_suffix is None else a.out_suffix
 L = a.load
-SSR_C, WVR_C = fs.SYSTEMS["SSR"]["color"], fs.SYSTEMS["Waverunner"]["color"]
+SYNSUS_C, WVR_C = fs.SYSTEMS["Synsus"]["color"], fs.SYSTEMS["Waverunner"]["color"]
 R = pd.read_csv(os.path.join(out, "e14h_bursts%s.tsv" % a.suffix), sep="\t")
 edges = np.arange(0, 21, 0.5)
 cls = np.digitize(R["dur"], edges) - 1
@@ -55,15 +55,15 @@ def band(ax, y, sel, color, label, ls="-"):
 
 
 fig, ax = fs.figure("e14h_lost_small" if a.small else "e14h_lost")
-LB = (dict(burst="Burst", vic="SSR victim", sys="SSR log", wl="Waverunner, leader", wf="Waverunner, follower") if a.small else
-      dict(burst="The burst", vic="SSR victim", sys="SSR system", wl="Waverunner system, victim leads",
+LB = (dict(burst="Burst", vic="Synsus victim", sys="Synsus log", wl="Waverunner, leader", wf="Waverunner, follower") if a.small else
+      dict(burst="The burst", vic="Synsus victim", sys="Synsus system", wl="Waverunner system, victim leads",
            wf="Waverunner system, victim follows"))
 allk = np.ones(len(R), bool)
 if not a.small:      # 2026-11-23 (the author): no burst diagonal in the paper's small figure
     ax.plot([0, 20], [0, 20], color=fs.INK_MUTED, lw=0.8, linestyle=":", label=LB["burst"])
-if "ssr_out" in R:
-    band(ax, R["ssr_out"].to_numpy(), allk, SSR_C, LB["vic"])
-    band(ax, R["ssr_sys_stall"].to_numpy(), allk, SSR_C, LB["sys"], ls="--")
+if "synsus_out" in R:
+    band(ax, R["synsus_out"].to_numpy(), allk, SYNSUS_C, LB["vic"])
+    band(ax, R["synsus_sys_stall"].to_numpy(), allk, SYNSUS_C, LB["sys"], ls="--")
 if "wvr_sys_stall" in R:
     roles = R["wvr_role"].astype(str)
     both = (roles == "leader").sum() >= a.min_n and (roles == "follower").sum() >= a.min_n
@@ -113,12 +113,12 @@ else:
     fs.save(fig, out, "e14h_lost" + OS, rect=(0, 0, 1, 0.72 if a.mu else 0.80), center_legend=True)
 
 fig, ax = fs.figure("e14h_ccdf")
-sd, sn = c.newest(out, "%s_l%d" % (a.ssr_tag, L)), c.newest(out, "%s_l%d" % (a.ssr_none_tag, L))
+sd, sn = c.newest(out, "%s_l%d" % (a.synsus_tag, L)), c.newest(out, "%s_l%d" % (a.synsus_none_tag, L))
 wd, wn = c.newest(out, "%s_l%d" % (a.wvr_tag, L)), c.newest(out, "wvr_none_l%d" % L)
-H3 = ("inet-p4lab-12", "inet-p4lab-13", "inet-p4lab-11")
-for label, d, hosts, col, ls in (("SSR, no incast", sn, H3, SSR_C, ":"), ("SSR, incast", sd, H3, SSR_C, "-"),
-                                 ("Waverunner, no incast", wn, ("inet-p4lab-12",), WVR_C, ":"),
-                                 ("Waverunner, incast", wd, ("inet-p4lab-12",), WVR_C, "-")):
+H3 = ("replica-s1", "replica-s3", "replica-s2")
+for label, d, hosts, col, ls in (("Synsus, no incast", sn, H3, SYNSUS_C, ":"), ("Synsus, incast", sd, H3, SYNSUS_C, "-"),
+                                 ("Waverunner, no incast", wn, ("replica-s1",), WVR_C, ":"),
+                                 ("Waverunner, incast", wd, ("replica-s1",), WVR_C, "-")):
     xy = c.hist_ccdf(d, hosts, L) if d else None
     if xy is None:
         continue
@@ -129,7 +129,7 @@ if a.mu:
     ax.plot((z["hist_lo"] + 5) / 1e3, 1.0 - cum / cum[-1] + 1e-12, color=fs.SYSTEMS["Mu"]["color"], lw=1.2,
             label="Mu, incast (2.85 Mops/s)")
     mn = c.newest(out, "mu_none_l90")                     # the 90-s run without cross traffic
-    xy = c.hist_ccdf(mn, ("inet-p4lab-14",), 90) if mn else None
+    xy = c.hist_ccdf(mn, ("replica-s4",), 90) if mn else None
     if xy is not None:
         ax.plot(*xy, color=fs.SYSTEMS["Mu"]["color"], linestyle=":", lw=1.2, label="Mu, no incast (2.85 Mops/s)")
 ax.set_xscale("log")

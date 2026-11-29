@@ -7,8 +7,8 @@
  * and the packet generator.
  *
  * Waverunner's requests arrive from the network; ours come from the leader's
- * host through SSR's proposal ring (wvr_packet.vh), and this is where they
- * land: SSR's ssr_proposal_buffer (fpga/rtl: RAM layout, out-of-order
+ * host through Synsus's proposal ring (wvr_packet.vh), and this is where they
+ * land: Synsus's synsus_proposal_buffer (fpga/rtl: RAM layout, out-of-order
  * DMA completions, the reader-side pointers), so that the request intake is
  * the same code in both systems. Two differences, both for the packet
  * generator: a slot is streamed as many times as asked (once into the log

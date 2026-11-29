@@ -3,11 +3,11 @@
 
   motiv_hop.py CSV [CSV ...] [--name m_hop] [--exp motivation]
 
-Each CSV is one vartest HOPVar run (ncs-fabric experiments/vartest results/hopvar/hopvar_pktsize_<S>B.csv: per packet
+Each CSV is one vartest HOPVar run (testbed-fabric experiments/vartest results/hopvar/hopvar_pktsize_<S>B.csv: per packet
 ts0 at the first switch ingress and ts1..ts9 after each traversal). Latency at hop k = ts_k - ts0, as in
 plot_apsys_hopvar.py. One line a packet size: the mean at every hop, with the linear fit's slope in the legend; the
 spread (max - min at each hop) goes to the table, it is ~100-250 ns and invisible at this scale.
-Writes $SSR_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
+Writes $SYNSUS_RESULTS/<exp>/<name>.{pdf,png} and <name>_table.tsv.
 """
 import argparse, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

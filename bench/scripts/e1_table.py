@@ -6,15 +6,15 @@ throughputs; instead, a few throughput levels, and at each the systems that ran 
 A level takes, for each system, its measured point closest to it (on a log scale), if within a factor of
 --tolerance (default 1.4); a point serves one level at most (the closest). Only the load points 10, 30, 50, 70,
 90, 95 % count (the author, 2026-11-01: every comparison from now on). The runs and per-system choices are those of
-Figures 9 / 10 (figs of 2026-10-29): SSR's latency from -11's histogram alone (where Waverunner's leader measured in
-its E1 run), every other system all its nodes' requests; the points the figures leave out (SW-SSR halted) are
+Figures 9 / 10 (figs of 2026-10-29): Synsus's latency from S2's histogram alone (where Waverunner's leader measured in
+its E1 run), every other system all its nodes' requests; the points the figures leave out (SW-Synsus halted) are
 left out. Throughput and mean come from sweep.tsv as e1_plot.py computes them (runs.sweep_points: the log's rate a
 replica delivers, x 15 commands; the nodes' mean of their means); the percentiles and the max from the whole
 histograms (<host>_<load>.hist, 10 ns bins), as tail_figs.py computes them.
 
 --extra adds a run of one load point to a system's candidates, marked in the table (the 2-h runs of E16, which
 sit at exactly 50 Mops/s):
-    --extra "SSR (2 µs, D=3)|e16_longrun/ssr_pilot|50|*" --extra "Waverunner|e16_longrun/wvr_pilot|50|\\dagger"
+    --extra "Synsus (2 µs, D=3)|e16_longrun/synsus_pilot|50|*" --extra "Waverunner|e16_longrun/wvr_pilot|50|\\dagger"
 
     e1_table.py [--levels 0.8,1.5,2.5,6,20,50] [--system NAME=[EXP/]TAG[@STAMP] ...] [--extra ...]
 Writes results/e1_comparison/e1_eqtp.tsv and paper/tables/e1_eqtp.tex.
@@ -27,27 +27,27 @@ import argparse, glob, math, os
 import numpy as np
 from runs import exp_dir, run_dir, sweep_points, frag_bytes
 
-DEFAULT = ["SSR (2 µs, D=3)=e1_comparison/ssr_r2000d2x32", "SSR (8 µs, D=2)=e1_comparison/ssr_r8000d1x2932",
+DEFAULT = ["Synsus (2 µs, D=3)=e1_comparison/synsus_r2000d2x32", "Synsus (8 µs, D=2)=e1_comparison/synsus_r8000d1x2932",
            "Waverunner=e1_comparison/wvr@20261102_071120", "scarHW=e1_comparison/scarhw_e1@20261015_005030",
-           "scarHW-P=e1_comparison/scarhw_p4_e1@20261015_005538", "SW-SSR=e1_comparison/swssr_e1_recovery@20261128_151110",
+           "scarHW-P=e1_comparison/scarhw_p4_e1@20261015_005538", "SW-Synsus=e1_comparison/swsynsus_e1_recovery@20261128_151110",
            "Mu=e1_comparison/mu_e1@20261015_001010", "eRPC=e1_comparison/erpc@20261022_003610",
            "NOPaxos=e1_comparison/nopaxos_e1@20261128_140836"]
-# the runs of figs_e1_cmp.sh (2026-11-02: SSR rev110p, Waverunner 20261102_071120); the order is --by-load's
-# the paper's names (2026-11-28, the author: the table said SSR where the paper says \\name): the system as the
+# the runs of figs_e1_cmp.sh (2026-11-02: Synsus rev110p, Waverunner 20261102_071120); the order is --by-load's
+# the paper's names (2026-11-28, the author: the table said Synsus where the paper says \\name): the system as the
 # macro, the configuration as the text gives it, eRPC as Raft/eRPC (figstyle SYSTEMS)
-SHORT = {"SSR (2 µs, D=3)": "\\name 2\\,\\textmu s, $D{=}3$", "SSR (8 µs, D=2)": "\\name 8\\,\\textmu s, $D{=}2$",
-         "SW-SSR": "SW-\\name", "eRPC": "Raft/eRPC"}
+SHORT = {"Synsus (2 µs, D=3)": "\\name 2\\,\\textmu s, $D{=}3$", "Synsus (8 µs, D=2)": "\\name 8\\,\\textmu s, $D{=}2$",
+         "SW-Synsus": "SW-\\name", "eRPC": "Raft/eRPC"}
 ap = argparse.ArgumentParser()
 ap.add_argument("--system", action="append", default=[])
-ap.add_argument("--host", action="append", default=["SSR (2 µs, D=3):inet-p4lab-11", "SSR (8 µs, D=2):inet-p4lab-11"])
-# SW-SSR's 50 / 80 / 90 / 95 / 110 % were skipped until 2026-11-28 (the 10-15 run halted there); its run of
+ap.add_argument("--host", action="append", default=["Synsus (2 µs, D=3):replica-s2", "Synsus (8 µs, D=2):replica-s2"])
+# SW-Synsus's 50 / 80 / 90 / 95 / 110 % were skipped until 2026-11-28 (the 10-15 run halted there); its run of
 # 2026-11-28 recovers from every halt and has every point
 ap.add_argument("--skip", action="append", default=[])
 # NOPaxos:110 was skipped until 2026-11-28 (the 10-15 run stopped committing there); the 11-28 run ran through it
 # with its clients behind schedule, so sweep_points marks it saturated and the table says so
 ap.add_argument("--loads", help="default 10,30,50,70,90,95; with --by-load also 110")
 ap.add_argument("--by-load", action="store_true")
-ap.add_argument("--split", default="SW-SSR", help="--by-load: the first system of the right-hand table")
+ap.add_argument("--split", default="SW-Synsus", help="--by-load: the first system of the right-hand table")
 # --column (2026-11-28, the author: Table 5 in one column, a system's name on a row of its own so seven columns fit
 # 3.33 in; --drop leaves systems out of it)
 ap.add_argument("--column", action="store_true", help="--by-load: one table for one column")
@@ -58,7 +58,7 @@ ap.add_argument("--extra", action="append", default=[], metavar="NAME|[EXP/]TAG[
 ap.add_argument("--tex")
 a = ap.parse_args()
 a.loads = a.loads or ("10,30,50,70,90,95,110" if a.by_load else "10,30,50,70,90,95")
-a.tex = a.tex or os.path.expanduser("~/SSR/paper/tables/%s.tex" % ("e1_loads" if a.by_load else "e1_eqtp"))
+a.tex = a.tex or os.path.expanduser("~/Synsus/paper/tables/%s.tex" % ("e1_loads" if a.by_load else "e1_eqtp"))
 QS = (.99, .999, .9999)
 hosts = dict(h.rsplit(":", 1) for h in a.host)
 LOADS = {int(x) for x in a.loads.split(",")}
@@ -144,7 +144,7 @@ if a.by_load:
                 f.write("%s\t%d\t" % (name, p["load"]) + "\t".join("%.2f" % p[c] for c in cols) + "\t%s\n" % p["run"])
     # two tables side by side for a table* (the author, 2026-11-02: one column was full): the hardware systems
     # left, from --split on right; every load point gets a row, "halted" where the system did not run through it (the author, 2026-11-02:
-    # SW-SSR halted, NOPaxos at 110 % stopped committing)
+    # SW-Synsus halted, NOPaxos at 110 % stopped committing)
     loads = sorted(LOADS)
     halves = [order[:order.index(a.split)], order[order.index(a.split):]]
     if a.column:

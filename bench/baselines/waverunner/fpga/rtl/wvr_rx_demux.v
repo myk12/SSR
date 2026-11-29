@@ -5,7 +5,7 @@
 /*
  * wvr_rx_demux - Waverunner's packet parser in front of the NIC (paper, 4.1,
  * Figure 3 step 2): IPv4 / UDP to port 5555 goes to the protocol handler,
- * everything else to the host's DMA path untouched. ssr_rx_demux's shape
+ * everything else to the host's DMA path untouched. synsus_rx_demux's shape
  * (route decided on the first beat, held to tlast, no registers on the data
  * path) with Waverunner's match instead of an ethertype. When acceleration is
  * disabled (i_enable low) every frame goes to the host, as the paper's parser

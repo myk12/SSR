@@ -7,7 +7,7 @@
 # (the log ring of the driver holds 2^11 messages; the leader needs the entries to bring a follower up to date).
 #
 # Each point starts the replicas afresh (an election in software, then the hardware, before the schedule
-# starts). Output: $SSR_RESULTS/EXP/<stamp>_TAG/ with meta.txt, per point <host>_<load>.out / .events and the
+# starts). Output: $SYNSUS_RESULTS/EXP/<stamp>_TAG/ with meta.txt, per point <host>_<load>.out / .events and the
 # proposer's <host>_<load>.hist, and sweep.tsv in wvr-bench's sweep.sh columns (one row a point, the proposer's).
 #   raft_sweep.sh e1_comparison/wvr_raft_e1 3897000 10:30 20:30 30:30 40:30 50:600 60:30 70:600 80:600 90:600 95:600 110:600
 #
@@ -25,27 +25,27 @@ EXP=${SPEC%/*} TAG=${SPEC##*/}
 OP=${OP:-960} BATCH=${BATCH:-16} BATCH_TO=${BATCH_TO:-2000}
 ELECTION_MS=${ELECTION_MS:-150} HEARTBEAT_MS=${HEARTBEAT_MS:-15}
 # PREFER=I: replica I wins the first election (wvr-raft --prefer-leader): the leader's host is the
-# measurement's (a Xeon leader holds 3.9 M requests/s, gpu-02's EPYC 3.6 M)
+# measurement's (a Xeon leader holds 3.9 M requests/s, S6's EPYC 3.6 M)
 PREFER=${PREFER:-}
-# the replicas (E1's cluster); HOSTS / CARDS / MACS / IPS in the environment move it (xtraffic_base.sh: -12 / -13 / gpu-02)
-read -ra HOSTS <<< "${HOSTS:-inet-p4lab-11 inet-p4lab-12 inet-p4lab-13}"
+# the replicas (E1's cluster); HOSTS / CARDS / MACS / IPS in the environment move it (xtraffic_base.sh: S1 / S3 / S6)
+read -ra HOSTS <<< "${HOSTS:-replica-s2 replica-s1 replica-s3}"
 read -ra CARDS <<< "${CARDS:-fpga1 fpga2 fpga3}"
 MACS=${MACS:-00:0a:35:06:09:3c,00:0a:35:06:0b:72,00:0a:35:06:0b:84}
 IPS=${IPS:-177.0.1.1,177.0.2.1,177.0.3.1}
 # CTL=1 (2026-11-05, E14): the software Raft's TCP over each card's p2 (namespace <card>_p2, address 177.0.K.2 for
-# fpgaK, ssrd's), the raw socket of a replica left out of RequestVoteFPGA stays on p1 (wvr-raft --ctl-netns).
+# fpgaK, synsusd's), the raw socket of a replica left out of RequestVoteFPGA stays on p1 (wvr-raft --ctl-netns).
 CTL=${CTL:-0}
 # RETX_KB=K (2026-11-07, E14's buffer study): wvr-raft --retx-kb K, only K KiB of the bitstream's retransmission buffer
 RETX_KB=${RETX_KB:-}
 CTL_IPS=${CTL_IPS:-$(for c in ${CARDS[*]}; do printf '177.0.%s.2,' "${c#fpga}"; done | sed 's/,$//')}
-# producer, consumer, Raft, copier (wvr_raft.c), off the mqnic vectors; gpu-02: one NUMA node, its NIC interrupts moved to 0-7,16-23
-declare -A CORES=([inet-p4lab-11]=33,31,35,37 [inet-p4lab-12]=33,31,35,37 [inet-p4lab-13]=41,39,43,45 [inet-p4lab-14]=33,31,35,37 [inet-p4lab-gpu-01]=10,8,12,14 [inet-p4lab-gpu-02]=10,8,12,14)
+# producer, consumer, Raft, copier (wvr_raft.c), off the mqnic vectors; S6: one NUMA node, its NIC interrupts moved to 0-7,16-23
+declare -A CORES=([replica-s2]=33,31,35,37 [replica-s1]=33,31,35,37 [replica-s3]=41,39,43,45 [replica-s4]=33,31,35,37 [replica-s5]=10,8,12,14 [replica-s6]=10,8,12,14)
 N=${#HOSTS[@]}
 KV=${KV:-0} KV_PARTS=${KV_PARTS:-8} KV_KEYS=${KV_KEYS:-10000000} KV_ZIPF=${KV_ZIPF:-0.99} KV_READ=${KV_READ:-50}
 # the apply threads: NIC-node cores clear of CORES (the GPU servers: their bench half's free cores)
-declare -A KV_CORES=([inet-p4lab-11]=17,19,21,23,25,27,29,39 [inet-p4lab-12]=17,19,21,23,25,27,29,39 [inet-p4lab-13]=17,19,21,23,25,27,29,31 [inet-p4lab-14]=17,19,21,23,25,27,29,39 [inet-p4lab-gpu-01]=9,11,13,15,25,27,29,31 [inet-p4lab-gpu-02]=9,11,13,15,25,27,29,31)
+declare -A KV_CORES=([replica-s2]=17,19,21,23,25,27,29,39 [replica-s1]=17,19,21,23,25,27,29,39 [replica-s3]=17,19,21,23,25,27,29,31 [replica-s4]=17,19,21,23,25,27,29,39 [replica-s5]=9,11,13,15,25,27,29,31 [replica-s6]=9,11,13,15,25,27,29,31)
 on() { local h=$1; shift; if [ "$h" = "$(hostname)" ]; then bash -c "$*"; else ssh -o BatchMode=yes "$h" "$*"; fi; }
-OUT=${SSR_RESULTS:-$HOME/ssr-results}/$EXP/$(date +%Y%m%d_%H%M%S)_$TAG
+OUT=${SYNSUS_RESULTS:-$HOME/synsus-results}/$EXP/$(date +%Y%m%d_%H%M%S)_$TAG
 mkdir -p "$OUT"
 cat > "$OUT/meta.txt" <<META
 started  $(date -Iseconds)
@@ -65,7 +65,7 @@ for i in "${!HOSTS[@]}"; do
     on ${HOSTS[$i]} "IF=\$(sudo -n ip netns exec ${CARDS[$i]}_p1 ip -br link | awk '\$1 != \"lo\" {print \$1}' | head -1);
         for j in \$(seq 0 $((N - 1))); do [ \$j = $i ] && continue; ip=\$(echo $IPS | cut -d, -f\$((j+1))); mac=\$(echo $MACS | cut -d, -f\$((j+1)));
             sudo -n ip netns exec ${CARDS[$i]}_p1 ip neigh replace \$ip lladdr \$mac dev \$IF nud permanent; done;
-        cp ~/SSR/bench/bin/wvr-raft /tmp/wvr-raft; sudo -n rm -f /tmp/wvr_raft_out.*" || exit 1
+        cp ~/Synsus/bench/bin/wvr-raft /tmp/wvr-raft; sudo -n rm -f /tmp/wvr_raft_out.*" || exit 1
 done
 printf 'load_pct\thost\tnode\tmode\tarrivals\tinterval_ns\tseconds\tproposed\trejected\tcommitted\toffered_rps\tcommitted_rps\trecords\tlost\town_unmatched\town_synced\ttorn\tseen_late\tsched_late\tsched_stalls\tsched_lag_max_us\tsched_lag_max_at_s\tpeers\tlat_min\tlat_p50\tlat_p90\tlat_p99\tlat_p999\tlat_max\tlat_mean\n' > "$OUT/sweep.tsv"
 for pt in "$@"; do

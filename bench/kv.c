@@ -123,7 +123,7 @@ static void make_key(uint8_t *key, uint64_t id, uint64_t h)
 /* A buffer the store keeps for the whole run, populated now with 2-MB pages. Mapped PROT_NONE first: the benches
  * mlockall(MCL_FUTURE), which populates a new writable mapping at mmap() with 4-KB pages before madvise can ask for
  * 2-MB ones; khugepaged then collapsed them ~10 s later, holding the thread that touched the range 1.1-1.4 ms
- * (ssr-kv 2026-11-04: partition 7 lapped by the payload ring on all three nodes). mprotect populates the locked range
+ * (synsus-kv 2026-11-04: partition 7 lapped by the payload ring on all three nodes). mprotect populates the locked range
  * after the advice, so the faults take 2-MB pages. Left advised HUGEPAGE, the ranges still stalled a thread once:
  * wvr-raft --kv's apply thread of the last partition held 1.2-1.5 ms ~16 s into every point (2026-11-04), with
  * ~all of the store in 2-MB pages already (kv_start's line), so khugepaged's pass over the advised ranges, not a

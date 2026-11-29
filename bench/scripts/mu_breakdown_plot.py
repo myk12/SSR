@@ -19,7 +19,7 @@ ap.add_argument("--name", default="mu_breakdown")
 a = ap.parse_args()
 out = exp_dir(a.exp)
 run = sorted(glob.glob(os.path.join(out, "*_probe_on")))[-1]
-log = open(glob.glob(os.path.join(run, "inet-p4lab-14_*.log"))[0]).read()
+log = open(glob.glob(os.path.join(run, "replica-s14_*.log"))[0]).read()
 m = {k: float(v) for k, v in re.findall(r"^PROBE part=(\w+) n=\d+ mean_us=([0-9.]+)", log, re.M)}
 pt = open(os.path.join(out, "perftest_gpu01_gpu02.txt")).read()
 w1k = float(re.search(r"ib_write_lat size 1024 \| min \S+ typical ([0-9.]+)", pt).group(1))

@@ -2,7 +2,7 @@
  *
  * The device gives three rings and the register page by mmap()
  * (kernel/wvr_uapi.h); this is the thin layer every tool uses on top. The
- * leader proposes the way SSR's zero-copy path does: an entry into the
+ * leader proposes the way Synsus's zero-copy path does: an entry into the
  * proposal ring, the producer index to the doorbell register. Every node
  * reads its user-space log the way the paper's software reads the MCDMA's
  * (4.1, 4.3): a completion descriptor says how many more messages have
@@ -28,7 +28,7 @@ struct wvr_dev {
 	unsigned msg_bytes;             /* the run's message slot: wvr_msg_beats(op) x 64 */
 	/* the consumer's cursors on a cache line of their own (2026-10-14): wvr-bench's producer reads
 	 * prop / info on every post, and with these two in the same line every consumer poll took the
-	 * line away from it (the bug ssr_dev.h had until 2026-10-12, ~250 ns a post) */
+	 * line away from it (the bug synsus_dev.h had until 2026-10-12, ~250 ns a post) */
 	uint64_t cpl_seq __attribute__((aligned(64)));  /* descriptors read */
 	uint64_t msg_seq;               /* messages made available by them */
 };

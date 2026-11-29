@@ -3,12 +3,12 @@
 `default_nettype none
 
 /*
- * scar_proposal_dma_reader - ssr_proposal_dma_reader with a run-time read length.
+ * scar_proposal_dma_reader - synsus_proposal_dma_reader with a run-time read length.
  *
- * A copy of SSR's reader (fpga/rtl/ssr_proposal_dma_reader.v, whose
+ * A copy of Synsus's reader (fpga/rtl/synsus_proposal_dma_reader.v, whose
  * header explains the ring, the doorbell, the in-flight reads, errors and
  * flush) so that the scarHW engine fetches its requests exactly the way
- * SSR does. The one change: the read length is i_read_len (64 + the run's
+ * Synsus does. The one change: the read length is i_read_len (64 + the run's
  * payload bytes) instead of the whole 2 KiB slot, so a 64-byte entry costs a
  * 128-byte read, not 2048 - a small value would otherwise
  * be bounded by PCIe reads it does not need. The entry stride in host memory
@@ -38,7 +38,7 @@ module scar_proposal_dma_reader #
     input  wire                                     clk,
     input  wire                                     rst,
 
-    // The host's settings (ssr_csr). i_flush and i_clear_error are one-cycle
+    // The host's settings (synsus_csr). i_flush and i_clear_error are one-cycle
     // requests; the rest are levels, i_producer is the doorbell.
     input  wire                                     i_enable,
     input  wire                                     i_flush,
@@ -51,7 +51,7 @@ module scar_proposal_dma_reader #
     // The PHC, {sec[15:0], ns[31:0]}: ts_db and ts_issue (docs/rev104.md 4.3).
     input  wire [47:0]                              i_ptp_tod,
 
-    // What the host can see (ssr_csr)
+    // What the host can see (synsus_csr)
     output wire                                     o_idle,        // no read in flight
     output wire                                     o_error,
     output wire                                     o_pending,     // a flush or clear not yet carried out
@@ -74,7 +74,7 @@ module scar_proposal_dma_reader #
     input  wire [3:0]                               s_axis_dma_read_desc_status_error,
     input  wire                                     s_axis_dma_read_desc_status_valid,
 
-    // ssr_proposal_buffer's reader side
+    // synsus_proposal_buffer's reader side
     input  wire                                     i_resv_ready,
     input  wire [SLOT_PTR_WIDTH-1:0]                i_resv_slot,
     input  wire [RAM_ADDR_WIDTH-1:0]                i_resv_addr,

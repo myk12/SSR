@@ -9,8 +9,8 @@
  *   wvr-bench [--dev D] lead --seconds S --interval-ns I [--cores P,C] [--poisson 0|1] [--burst K] [--hist FILE] [--warmup S]
  *             [--full reject|wait] [--solo]
  *
- * lead is the measurement, ssr-bench's own commit latency, and runs on EVERY
- * replica (rev 4, 2026-10-14: the load is spread over the replicas as SSR's
+ * lead is the measurement, synsus-bench's own commit latency, and runs on EVERY
+ * replica (rev 4, 2026-10-14: the load is spread over the replicas as Synsus's
  * is): an open-loop schedule of requests (Poisson by default), each written
  * into the proposal ring as one entry (zero copy, doorbell by MMIO write,
  * batched when behind schedule). The leader's FPGA appends its own host's
@@ -18,7 +18,7 @@
  * (wvr_packet.vh). Every operation starts with {node << 56 | k, due}, so each
  * replica tells its own requests in the log apart (they appear in the order
  * made: one FIFO from the ring to the leader). A request's latency is from its
- * creation on the open-loop schedule (ssr-bench's t0) to the moment ITS OWN
+ * creation on the open-loop schedule (synsus-bench's t0) to the moment ITS OWN
  * replica's application knows it is committed (the same definition for every
  * system of E1): at the leader, the COMMIT message covering its index (paper,
  * 4.1); at a follower, the first later ENTRY whose commitIndex covers it (how
@@ -51,7 +51,7 @@
 #include <unistd.h>
 
 #include "wvr_dev.h"
-#include "ssr_clock.h"
+#include "synsus_clock.h"
 
 static struct {
 	const char *dev, *hist;
@@ -223,7 +223,7 @@ static uint64_t full_waits OWN_LINE, full_wait_max OWN_LINE;
 static uint64_t max_lag_at OWN_LINE;      /* when the producer was furthest behind, ns into the schedule */
 /* --warmup S (default 0): the schedule runs S seconds before what is measured; requests created before
  * t_meas are proposed and committed like every other, but neither their latency nor the producer's lag is
- * recorded. Default 0 since 2026-10-14 (the author): SSR's bench excludes nothing, and the 2-4 ms queue
+ * recorded. Default 0 since 2026-10-14 (the author): Synsus's bench excludes nothing, and the 2-4 ms queue
  * Waverunner builds in the first ~20 ms at 60-80 % is part of what it does (with 0.5 s it was hidden). */
 static uint64_t polls_hit, poll_max;
 static uint64_t ser_sec, ser_n, ser_sum, ser_max;
@@ -235,7 +235,7 @@ static uint32_t *ent_ts;
 static uint64_t *ent_host;                /* the consumer's time when entry i's ENTRY message was read */
 static struct hist *h_intake, *h_gap;
 /* PHC now - a descriptor's PHC stamp, when the consumer read it: how long a finished transfer waited for
- * the consumer (control/ssr_clock.h maps CLOCK_MONOTONIC_RAW onto the card's PHC) */
+ * the consumer (control/synsus_clock.h maps CLOCK_MONOTONIC_RAW onto the card's PHC) */
 static struct hist *h_cons;
 static uint32_t *ent_cdel;
 static volatile sig_atomic_t clock_stop;     /* due -> ENTRY read; ENTRY read -> COMMIT read (both host clock) */
@@ -305,7 +305,7 @@ static void *consumer(void *arg)
 		uint32_t dns = 0, cdel = 0;
 		if (o.split) {
 			dns = *(const volatile uint32_t *)(desc + 16);
-			cdel = (uint32_t)((ssr_clock_now() % 1000000000ull + 1000000000ull - dns) % 1000000000ull);
+			cdel = (uint32_t)((synsus_clock_now() % 1000000000ull + 1000000000ull - dns) % 1000000000ull);
 		}
 		polls_hit++;
 		if (dev.msg_seq - k > poll_max) poll_max = dev.msg_seq - k;
@@ -422,9 +422,9 @@ static void cmd_lead(void)
 	ent_cdel = calloc(TQ, sizeof(uint32_t));
 	char phc[64];
 	if (o.split && wvr_phc_path(o.dev, phc, sizeof phc) == 0) {
-		ssr_clock_open(phc);
+		synsus_clock_open(phc);
 		pthread_t clk;
-		pthread_create(&clk, NULL, ssr_clock_thread, (void *)&clock_stop);
+		pthread_create(&clk, NULL, synsus_clock_thread, (void *)&clock_stop);
 	}
 	h_lat = hist_new();
 	h_rtt = hist_new();
@@ -472,14 +472,14 @@ static void cmd_lead(void)
 			measured++;
 		}
 		/* A full ring REJECTS the request (--full reject, the default since 2026-10-14 evening, the
-		 * author: one admission policy for every system of the comparison - SSR's proposal ring, Mu's
+		 * author: one admission policy for every system of the comparison - Synsus's proposal ring, Mu's
 		 * FIFO, this ring, 256 entries each, a request that finds it full rejected and counted, the
 		 * schedule going on; no system needs to know its capacity for it). With --full wait (the
 		 * afternoon's runs) the producer waits and the request keeps its due time, so the wait is
 		 * latency and a producer that cannot catch up shows as schedule lag. Room is judged by the
 		 * NIC's PROP_CONSUMER (advanced when the leader has taken an entry into its log), read only
 		 * when the cached value says the ring is full, and then at most once a microsecond (a PCIe
-		 * read is ~1 us; one per rejected request put ssr-bench's producer seconds behind at 110 %).
+		 * read is ~1 us; one per rejected request put synsus-bench's producer seconds behind at 110 %).
 		 * The ENTRY messages the consumer thread sees (the gate until 2026-10-14) come later and
 		 * stall with that thread: every stall rejected requests below saturation. */
 		/* the ring's fill in 32 bits on both sides (2026-10-24): with the 64-bit k against the 32-bit
@@ -514,14 +514,14 @@ static void cmd_lead(void)
 		{
 			uint8_t *e = wvr_prop_entry(&dev, prod0 + (uint32_t)k);
 			/* latency from the request's creation on the open-loop schedule
-			 * (ssr-bench's t0 = due), not from when the producer got to it */
+			 * (synsus-bench's t0 = due), not from when the producer got to it */
 			uint64_t due = (t0 + (uint64_t)next);
 			uint64_t hdr[2] = { (uint64_t)self_node << 56 | k, due };
 			memcpy(e + 64, hdr, sizeof hdr < (size_t)o.op ? sizeof hdr : (size_t)o.op);
 			t_post[k % TQ] = due;
 			k++;
 			__atomic_store_n(&posted, k, __ATOMIC_RELEASE);
-			/* ring now if on schedule, else every 8 posts (ssr-bench's DB_BATCH) */
+			/* ring now if on schedule, else every 8 posts (synsus-bench's DB_BATCH) */
 			/* --db-min-ns D (2026-10-14, the 55-70 % latency bump): at most one doorbell every D ns, the
 			 * posts in between rung together (also while the producer idles); 0 = the old rule */
 			if (o.db_min_ns ? (now - last_db_t >= o.db_min_ns || k - last_db >= 8) : (lag < 1000 || k - last_db >= 8)) {
@@ -532,7 +532,7 @@ static void cmd_lead(void)
 		}
 next_req:
 		/* --burst K (2026-10-17): a compound process, K requests due at each instant, the instants K intervals
-		 * apart on average (ssr-bench's --burst): the same mean rate, burstier */
+		 * apart on average (synsus-bench's --burst): the same mean rate, burstier */
 		if (o.burst > 1 && ++burst_i % (uint64_t)o.burst)
 			continue;
 		if (o.poisson) {
@@ -663,7 +663,7 @@ int main(int argc, char **argv)
 	int ret = wvr_open(&dev, o.dev);
 	if (ret) { fprintf(stderr, "%s: %s\n", o.dev, strerror(-ret)); return 1; }
 
-	/* memory on the NIC's node and resident, as ssr-bench (NUMA balancing stalls) */
+	/* memory on the NIC's node and resident, as synsus-bench (NUMA balancing stalls) */
 	if (dev.info.numa_node >= 0) {
 		unsigned long mask = 1ul << dev.info.numa_node;
 		if (set_mempolicy(MPOL_BIND, &mask, 8 * sizeof mask + 1)) perror("set_mempolicy");

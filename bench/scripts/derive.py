@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""derive.py - control/ssrd.cpp's derive_round, offline: the round's instants and
-the most fragments a round can carry, for choosing frags_per_round in ssr.cfg.
+"""derive.py - control/synsusd.cpp's derive_round, offline: the round's instants and
+the most fragments a round can carry, for choosing frags_per_round in synsus.cfg.
 
     derive.py ROUND_NS PROP_NS [--ctrl-prop NS] [--depth D] [--ctrl-offset NS|scan]
               [--page 1024] [--nodes 3]

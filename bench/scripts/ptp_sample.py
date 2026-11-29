@@ -3,7 +3,7 @@
 
   sudo ptp_sample.py OUT.csv SECONDS [--hz 16] [--uds /var/run/ptp4l]
 
-Asks the node's ptp4l (the one ssrd runs on the FPGA's control port) for TIME_STATUS_NP through pmc at --hz and
+Asks the node's ptp4l (the one synsusd runs on the FPGA's control port) for TIME_STATUS_NP through pmc at --hz and
 writes one line a sample: seconds since the start (CLOCK_MONOTONIC), master_offset (ns, the servo's last
 measurement of this clock against the grandmaster), gmPresent. The grandmaster itself reports 0. 16 Hz is ptp4l's
 Sync rate here (--logSyncInterval=-4): a sample may repeat the previous measurement or skip one, which a scatter
@@ -13,17 +13,17 @@ import argparse, shutil, subprocess, time, os
 ap = argparse.ArgumentParser()
 ap.add_argument("out"); ap.add_argument("seconds", type=float)
 ap.add_argument("--hz", type=float, default=16); ap.add_argument("--uds", default="/var/run/ptp4l")
-ap.add_argument("--domain", type=int, default=0, help="the PTP domain of that ptp4l (ssrd's: 0)")
-ap.add_argument("--phc", help="also stamp each sample with this PHC's time (a /dev/ptpN, or auto = the SSR card's): "
-                "places the samples on SSR's time base, e.g. against the incast's bursts (2026-10-29)")
+ap.add_argument("--domain", type=int, default=0, help="the PTP domain of that ptp4l (synsusd's: 0)")
+ap.add_argument("--phc", help="also stamp each sample with this PHC's time (a /dev/ptpN, or auto = the Synsus card's): "
+                "places the samples on Synsus's time base, e.g. against the incast's bursts (2026-10-29)")
 a = ap.parse_args()
 phc = None
 if a.phc:
-    dev = a.phc if a.phc != "auto" else "/dev/" + os.listdir("/sys/class/ssr/ssr0/device/../ptp")[0]
+    dev = a.phc if a.phc != "auto" else "/dev/" + os.listdir("/sys/class/synsus/synsus0/device/../ptp")[0]
     phc = ((~os.open(dev, os.O_RDONLY)) << 3) | 3          # FD_TO_CLOCKID
 pmc = shutil.which("pmc") or "/usr/sbin/pmc"
 if not os.path.exists(pmc):
-    pmc = os.path.expanduser("~yukema/SSR/opt/bin/pmc")
+    pmc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../opt/bin/pmc")   # the repository's opt/ (git-ignored)
 # one pmc for the whole run, a command a sample on its stdin (a pmc each cost ~100 ms: 10 Hz at most)
 cmd = [pmc, "-u", "-b", "0", "-d", str(a.domain), "-s", a.uds]
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)

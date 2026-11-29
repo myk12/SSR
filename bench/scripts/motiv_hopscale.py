@@ -12,7 +12,7 @@ CSV: one vartest HOPVar run (as motiv_hopdev.py). Latency at hop k = ts_k - ts0 
          smallest and largest of all packets). On the latency's own axis a box would be 0.3 % of the range: a line.
   cdf    the CDF of the latency itself at every hop count on one us axis: evenly spaced, nearly vertical lines
          (m_hopdev is this figure's zoom). Hop colours as m_hopdev.
-Writes $SSR_RESULTS/<exp>/<name>.{pdf,png} and prints the per-hop table and the fit.
+Writes $SYNSUS_RESULTS/<exp>/<name>.{pdf,png} and prints the per-hop table and the fit.
 """
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

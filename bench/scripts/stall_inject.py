@@ -5,7 +5,7 @@
 
 A host that pauses now and then (a scheduling hiccup, a noisy neighbour, a GC pause: "fail-slow", Gunawi et al.,
 FAST'18; "gray failure", Huang et al., HotOS'17) is the perturbation; the measurement is what it does to the OTHER
-replicas. The processes named (comm, exact) are waited for (up to 60 s), moved into /sys/fs/cgroup/ssr_stall and
+replicas. The processes named (comm, exact) are waited for (up to 60 s), moved into /sys/fs/cgroup/synsus_stall and
 frozen / thawed through cgroup v2's freezer (cgroup.freeze) - not SIGSTOP: a process started under sudo stops its
 sudo too when it is stopped, and that sudo stays stopped after a SIGCONT to the child alone (the flood of
 2026-10-06). Frozen tasks show no stop to their parents. The first stall starts --delay seconds after the processes
@@ -27,7 +27,7 @@ ap.add_argument("--delay", type=float, default=0.0)
 ap.add_argument("--cpu", type=int, default=0)
 a = ap.parse_args()
 
-CG = "/sys/fs/cgroup/ssr_stall"
+CG = "/sys/fs/cgroup/synsus_stall"
 os.sched_setaffinity(0, {a.cpu})
 os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
 

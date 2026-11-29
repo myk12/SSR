@@ -1,10 +1,10 @@
 #!/bin/bash
 # run_st.sh BENCH PAYLOAD OUTSTANDING TAG - one run of Mu's standalone benchmark
 # (crash-consensus/demo/using_conan_fully: main-st = throughput, main-st-lat =
-# latency) on the SSR testbed's RDMA hosts, as Mu's README runs it:
-#   process 1 (leader) inet-p4lab-14 mlx5_1, 2 inet-p4lab-gpu-01 rocep66s0f1,
-#   3 inet-p4lab-gpu-02 mlx5_1; the registry is memcached on 177.2.2.1:9999 (-14).
-# The GPU servers have one NUMA node (no numactl there); -14 binds to node 0,
+# latency) on the Synsus testbed's RDMA hosts, as Mu's README runs it:
+#   process 1 (leader) replica-s4 mlx5_1, 2 replica-s5 rocep66s0f1,
+#   3 replica-s6 mlx5_1; the registry is memcached on 177.2.2.1:9999 (S4).
+# The GPU servers have one NUMA node (no numactl there); S4 binds to node 0,
 # the NIC's. All three start together; when the leader's process ends, the followers are
 # stopped (by their PIDs). Output: bench/build/mu/results/TAG/ (the leader's dump file and the
 # three logs).
@@ -25,13 +25,13 @@ start_remote() {   # host id device -> prints the remote PID
     ssh -o BatchMode=yes "$1" "$ENV DORY_DEVICE=$3; cd $RES; nohup $BIN $2 $PAYLOAD $OUT \
         > $RES/node$2.log 2>&1 < /dev/null & echo \$!"
 }
-P2=$(start_remote inet-p4lab-gpu-01 2 rocep66s0f1)
-P3=$(start_remote inet-p4lab-gpu-02 3 mlx5_1)
-echo "followers: gpu-01 pid $P2, gpu-02 pid $P3"
+P2=$(start_remote replica-s5 2 rocep66s0f1)
+P3=$(start_remote replica-s6 3 mlx5_1)
+echo "followers: S5 pid $P2, S6 pid $P3"
 cd "$RES"
 ( eval "$ENV DORY_DEVICE=mlx5_1"; timeout 600 numactl --membind 0 "$BIN" 1 "$PAYLOAD" "$OUT" > node1.log 2>&1 )
 echo "leader exit $?"
-ssh inet-p4lab-gpu-01 "kill $P2" 2>/dev/null
-ssh inet-p4lab-gpu-02 "kill $P3" 2>/dev/null
+ssh replica-s5 "kill $P2" 2>/dev/null
+ssh replica-s6 "kill $P3" 2>/dev/null
 tail -n 3 node1.log
 ls -la "$RES"

@@ -11,7 +11,7 @@ the same kind for every N: each replica's port, which carries the other N - 1
 replicas' share of the log (runs.port_saturation_bound: N/(N-1) x one port's rate).
 
 Runs: results/e4_scalability/<stamp>_nN (scal.sh: sweep.sh with scal_nN.cfg - 8 us
-rounds, D = 1, x = 2932, frags_per_round 44 / 29 / 23 / 18 - and SSR_CAP = 1e8 / 15,
+rounds, D = 1, x = 2932, frags_per_round 44 / 29 / 23 / 18 - and SYNSUS_CAP = 1e8 / 15,
 so LOAD is the Mops/s of 64-B commands offered to EACH replica). The newest run of
 each nN is plotted.
 
@@ -23,7 +23,7 @@ each nN is plotted.
                 share, mean latency, saturated.
   e4_scal_latency.tex / .tsv   the latency does not depend on N: at the same load per
                 replica (--table-loads, 5..25 Mops/s), every N's mean (the nodes') and its
-                worst node's max, without the hosts in --exclude-hosts (-14).
+                worst node's max, without the hosts in --exclude-hosts (S4).
 """
 import argparse, os, re
 from runs import exp_dir, run_dir, sweep_points, port_saturation_bound, frag_bytes, cfg_value
@@ -35,8 +35,8 @@ ap.add_argument("--cmd-bytes", type=int, default=64)
 ap.add_argument("--name", default="e4_scal")
 ap.add_argument("--table-loads", type=int, nargs="+", default=[5, 10, 15, 20, 25],
                 help="loads per replica (Mops/s) of the latency table: at 30 N = 6 runs at 89 %% of its capacity and queues")
-ap.add_argument("--exclude-hosts", nargs="*", default=["inet-p4lab-14"],
-                help="hosts left out of the latency table: -14 is the NFS server and the author's desktop, "
+ap.add_argument("--exclude-hosts", nargs="*", default=["replica-s4"],
+                help="hosts left out of the latency table: S4 is the NFS server and the author's desktop, "
                      "its pinned cores see other work (its max 65-71 us where the others had 28-48)")
 ap.add_argument("--style", choices=("markers", "lines"), default="markers")
 a = ap.parse_args()

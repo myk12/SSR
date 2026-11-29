@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Views
 /*
- * Placeholder custom port header for the SSR app.
+ * Placeholder custom port header for the Synsus app.
  *
  * The app currently does not expose additional Corundum-level custom ports.
  * This file exists so the app root matches Corundum's expected structure and

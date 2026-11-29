@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Views
 /*
  * kv.h - the replicated key-value store of the application experiments
- * (docs/kvstore.md), the same code on SSR and on every baseline: only the
+ * (docs/kvstore.md), the same code on Synsus and on every baseline: only the
  * replication underneath changes.
  *
  * A COMMAND is 64 bytes, the unit the paper counts (Mops/s): a GET or PUT of a
  * 16-B key and a 32-B value. A PIECE is 1..15 commands of ONE partition in one
- * 960-B log entry (an SSR fragment, a baseline's 960-B request). The piece's
+ * 960-B log entry (a Synsus fragment, a baseline's 960-B request). The piece's
  * first command also names the piece: its origin replica, how many commands
  * it holds, and the origin's piece number. So every replica can apply a piece
  * from its bytes alone, and the origin recognises its own pieces and completes
@@ -16,7 +16,7 @@
  * one thread in log order: deterministic without locks, because commands of
  * one key are in one partition. The system's consumer thread calls
  * kv_deliver() for every committed piece in log order and kv_mark() after
- * every unit it delivers (an SSR round, a baseline's log entry); kv_applied()
+ * every unit it delivers (a Synsus round, a baseline's log entry); kv_applied()
  * is the last mark every apply thread has passed, so the system knows which
  * log memory it may reuse.
  *

@@ -1,14 +1,14 @@
 """runs.py - where an experiment's data live, for the plot scripts.
 
-    $SSR_RESULTS/<experiment>/                       one directory per experiment, its figures and tables
-    $SSR_RESULTS/<experiment>/<YYYYmmdd_HHMMSS>_<tag>/   one directory per run
+    $SYNSUS_RESULTS/<experiment>/                       one directory per experiment, its figures and tables
+    $SYNSUS_RESULTS/<experiment>/<YYYYmmdd_HHMMSS>_<tag>/   one directory per run
 
 The results live outside the repository (3.5 GB of logs and CSVs by 2026-10-11):
-$SSR_RESULTS, default ~/ssr-results. The shell scripts that create runs use the
+$SYNSUS_RESULTS, default ~/synsus-results. The shell scripts that create runs use the
 same variable and default.
 
 The experiments: e1_comparison, e2_round_length, e3_breakdown, e4_host_path. The
-tag says what a run is within its experiment (ssr; r4000_sweep, r4000_parts; zc;
+tag says what a run is within its experiment (synsus; r4000_sweep, r4000_parts; zc;
 copy_sweep, lazy_cdf, ...); the stamp is the local time the measurement started,
 so runs of one tag sort by time. sweep.sh and collect.sh create the runs
 (run_dir.sh); a plot script takes the newest run of each tag it needs, unless
@@ -17,11 +17,11 @@ given a stamp, and writes into the experiment's directory, never into a run.
 import os
 import sys
 
-RESULTS = os.path.normpath(os.environ.get("SSR_RESULTS") or os.path.expanduser("~/ssr-results"))
+RESULTS = os.path.normpath(os.environ.get("SYNSUS_RESULTS") or os.path.expanduser("~/synsus-results"))
 
 
 def exp_dir(experiment):
-    """$SSR_RESULTS/<experiment>: where its figures and tables go."""
+    """$SYNSUS_RESULTS/<experiment>: where its figures and tables go."""
     d = experiment if os.path.isdir(experiment) else os.path.join(RESULTS, experiment)
     if not os.path.isdir(d):
         sys.exit(f"{experiment}: no such experiment under {RESULTS}")
@@ -50,8 +50,8 @@ def run_dir(experiment, tag, stamp=None):
 
 
 def cfg_value(run, key):
-    """An integer from the ssr.cfg the run was taken with (sweep.sh / collect.sh copy it in)."""
-    with open(os.path.join(run, "ssr.cfg")) as f:
+    """An integer from the synsus.cfg the run was taken with (sweep.sh / collect.sh copy it in)."""
+    with open(os.path.join(run, "synsus.cfg")) as f:
         for line in f:
             k, sep, v = line.partition("=")
             if sep and k.strip() == key:
@@ -97,11 +97,11 @@ def port_saturation_bound(n, run):
     return PORT_BPS / (8 * wire_bytes(run)) * n / (n - 1)
 
 
-# How the host hands requests to the NIC and takes the decisions back (ssr-bench
+# How the host hands requests to the NIC and takes the decisions back (synsus-bench
 # --mode), as the figures name it, each kernel path one optimisation further:
 # copy is write() as first built (three register reads a call) and read() woken
 # by a poller that sleeps 5-10 us between looks; copyfast's write() reads the
-# consumer only when the ring looks full (SSR_TX_MODE_LAZY); copybusy also
+# consumer only when the ring looks full (SYNSUS_TX_MODE_LAZY); copybusy also
 # lets the poller spin (poll_us = 0) on a core of its own.
 PATH_NAME = {"zc": "zero-copy", "copy": "kernel", "copyfast": "kernel + lazy TX",
              "copybusy": "kernel + lazy TX + busy RX", "copybatch": "kernel + lazy TX + busy RX + batching"}
@@ -138,12 +138,12 @@ def sweep_points(run, host=None):
     any node's producer fell that far behind is marked saturated: the offered
     load was not sustained there, and its latency is the backlog, not the
     system's. The same holds for the consumer: a node that saw more than 1 % of
-    the records over 50 us after their decision (seen_late; e.g. -14's read() at
+    the records over 50 us after their decision (seen_late; e.g. S4's read() at
     90 % of 8000/16 on the lazy kernel path, 97 % late, 2026-10-07) was not
     keeping up, and its latency is its backlog.
 
     host: the latency statistics of that node alone (the throughput, the saturation and the rejections stay the
-    cluster's): the comparison of 2026-10-24 takes SSR's latency on -11 only, where Waverunner's leader measures."""
+    cluster's): the comparison of 2026-10-24 takes Synsus's latency on S2 only, where Waverunner's leader measures."""
     import csv
     from collections import defaultdict
     rows = list(csv.DictReader(open(os.path.join(run, "sweep.tsv")), delimiter="\t"))

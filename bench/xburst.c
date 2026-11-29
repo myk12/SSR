@@ -1,4 +1,4 @@
-/* xburst - bursty cross traffic for SSR's network experiment (docs/xtraffic.md), from a ConnectX port.
+/* xburst - bursty cross traffic for Synsus's network experiment (docs/xtraffic.md), from a ConnectX port.
  *
  *   xburst --ibdev mlx5_1 [--ibport 1] --dst-mac M[,M...] --src-mac M [--frame 4096]
  *          --burst-us B --gap-us G [--exp] [--seed S] --seconds S [--start-phc NS | --start-in-ms D]
@@ -10,7 +10,7 @@
  * Sends Ethernet frames (IPv4/UDP to port 9, the discard port, --frame bytes on the wire minus FCS) to one
  * MAC as fast as the port takes them during each burst of --burst-us, and nothing between bursts. The gap
  * between the end of a burst and the start of the next is --gap-us, or exponential with that mean (--exp).
- * The schedule is a function of the start time and the seed only, in the port's PHC time (control/ssr_clock),
+ * The schedule is a function of the start time and the seed only, in the port's PHC time (control/synsus_clock),
  * so several hosts given the same start and seed burst together: an incast onto the destination's switch
  * port, as in the production measurements the experiment takes its parameters from.
  *
@@ -43,7 +43,7 @@
  *
  * --pace-us G sends the burst's bytes evenly over its whole duration at --rate-gbps instead of as fast as the
  * port takes them: each queue pair posts chains of about G us of its share of the rate, each when the schedule
- * reaches it (the scaled incast of docs/xtraffic.md: sender A paced at the line rate minus SSR's own rate to the
+ * reaches it (the scaled incast of docs/xtraffic.md: sender A paced at the line rate minus Synsus's own rate to the
  * port, sender B at the small excess that fills the port's queue at an even pace).
  *
  * --ifname IF instead of --ibdev sends through the kernel, an AF_PACKET socket on IF (run it in IF's network
@@ -55,7 +55,7 @@
  * port only, sent in turn. Production incast is hundreds of flows (IMC'24: 200-500 at p99), and a single
  * 5-tuple would also be wrong for the receiver: its NIC hashes every frame of one flow to one RX queue,
  * one core, and the receive path backs up behind that core (2026-10-16: with one flow node 0's Corundum
- * took ~1/3 of the junk to the host and SSR's frames waited behind the rest in the shared receive FIFO).
+ * took ~1/3 of the junk to the host and Synsus's frames waited behind the rest in the shared receive FIFO).
  *
  * The schedule is printed first, one `BURST on_ns off_ns frames dst` line a burst (PHC time of --phc), so a run can
  * place the bursts against another clock (bench/scripts/e14_common.py, with the PHC offsets the run sampled).
@@ -81,7 +81,7 @@
 #include <unistd.h>
 #include <infiniband/verbs.h>
 
-#include "ssr_clock.h"
+#include "synsus_clock.h"
 
 #define CHAIN   32
 #define DEPTH   512             /* send-queue depth: work requests in flight per queue pair */
@@ -194,10 +194,10 @@ static void *sender_packet(void *arg)
 		int pchain = o.pace_us > 0 ? (int)(o.pace_us * 1e3 / per_frame + 0.5) : CHAIN;
 		if (pchain < 1) pchain = 1;
 		if (pchain > CHAIN) pchain = CHAIN;
-		while (ssr_clock_now() < bursts[k].on) ;
+		while (synsus_clock_now() < bursts[k].on) ;
 		uint64_t left = mine;
 		while (left) {
-			if (o.pace_us > 0 && ssr_clock_now() < bursts[k].on + (uint64_t)((mine - left) * per_frame))
+			if (o.pace_us > 0 && synsus_clock_now() < bursts[k].on + (uint64_t)((mine - left) * per_frame))
 				continue;                          /* paced: not yet due */
 			int c = left < (uint64_t)pchain ? (int)left : pchain;
 			for (int i = 0; i < c; i++) {
@@ -213,7 +213,7 @@ static void *sender_packet(void *arg)
 			left -= c;
 			n += c;
 		}
-		uint64_t now = ssr_clock_now(), span = now > bursts[k].off ? now - bursts[k].off : 0;
+		uint64_t now = synsus_clock_now(), span = now > bursts[k].off ? now - bursts[k].off : 0;
 		span_sum[q] += span; span_n[q]++;
 		if (span > span_max[q]) span_max[q] = span;
 		sent_frames[q] = n;
@@ -260,10 +260,10 @@ static void *sender(void *arg)
 		int pchain = o.pace_us > 0 ? (int)(o.pace_us * 1e3 / per_frame + 0.5) : CHAIN;
 		if (pchain < 1) pchain = 1;
 		if (pchain > CHAIN) pchain = CHAIN;
-		while (ssr_clock_now() < bursts[k].on) ;
+		while (synsus_clock_now() < bursts[k].on) ;
 		uint64_t left = mine, outstanding = 0;       /* frames not yet posted / posted, not completed */
 		while (left || outstanding) {
-			if (left && o.pace_us > 0 && ssr_clock_now() < bursts[k].on + (uint64_t)((mine - left) * per_frame))
+			if (left && o.pace_us > 0 && synsus_clock_now() < bursts[k].on + (uint64_t)((mine - left) * per_frame))
 				;                                    /* paced: not yet due */
 			else if (left && outstanding + CHAIN <= DEPTH) {
 				int c = left < (uint64_t)pchain ? (int)left : pchain;
@@ -287,7 +287,7 @@ static void *sender(void *arg)
 			}
 		}
 		/* how much later than its scheduled end the burst's last frame completed */
-		uint64_t now = ssr_clock_now(), span = now > bursts[k].off ? now - bursts[k].off : 0;
+		uint64_t now = synsus_clock_now(), span = now > bursts[k].off ? now - bursts[k].off : 0;
 		span_sum[q] += span; span_n[q]++;
 		if (span > span_max[q]) span_max[q] = span;
 		sent_frames[q] = n;
@@ -339,8 +339,8 @@ int main(int argc, char **argv)
 		}
 	}
 	if (print_phc && o.phc) {
-		ssr_clock_open(o.phc);
-		printf("%" PRIu64 "\n", ssr_clock_now());
+		synsus_clock_open(o.phc);
+		printf("%" PRIu64 "\n", synsus_clock_now());
 		return 0;
 	}
 	if (!o.ibdev == !o.ifname || !o.ndst || !o.src || (!o.dur_cdf && !o.trace && o.burst_us <= 0) || o.gap_us < 0 || !o.dur_cdf != !o.rate_cdf || o.seconds <= 0 || o.qps < 1 || o.qps > MAXQ || o.flows < 1 || o.flows > 4096 ||
@@ -348,10 +348,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "needs --ibdev or --ifname, --dst-mac --src-mac --burst-us --gap-us --seconds --phc; 64 <= --frame <= 4096\n");
 		return 2;
 	}
-	ssr_clock_open(o.phc);
+	synsus_clock_open(o.phc);
 	static volatile sig_atomic_t stop;
 	pthread_t clk;
-	pthread_create(&clk, NULL, ssr_clock_thread, (void *)&stop);
+	pthread_create(&clk, NULL, synsus_clock_thread, (void *)&stop);
 
 	size_t fbytes = (size_t)o.ndst * (size_t)o.flows * SLOT;     /* --flows copies a destination */
 	frame = mmap(NULL, fbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -390,7 +390,7 @@ int main(int argc, char **argv)
 			for (int i = 0; i < 6; i++) c[i] = (uint8_t)(o.dst[d] >> (40 - 8 * i));
 		}
 
-	t_start = o.start_phc ? o.start_phc : ssr_clock_now() + (uint64_t)(o.start_in_ms * 1e6);
+	t_start = o.start_phc ? o.start_phc : synsus_clock_now() + (uint64_t)(o.start_in_ms * 1e6);
 	t_end = t_start + (uint64_t)(o.seconds * 1e9);
 	rng_state = 0x9e3779b97f4a7c15ull ^ o.seed;
 	size_t cap = o.trace ? (size_t)(o.seconds * 2000 + 1024) : o.dur_cdf ? (size_t)(o.seconds * 2000 + 1024)
@@ -459,7 +459,7 @@ int main(int argc, char **argv)
 	}
 	fprintf(stderr, "xburst: %zu bursts (%s), %.2f %% of the time, %d-B frames to %012" PRIx64 "%s, start PHC %" PRIu64 " (%.3f s from now), %d queue pairs\n",
 		nbursts, o.trace ? o.trace : o.dur_cdf ? "random: --rate-cdf / --dur-cdf" : o.exp ? "exponential gaps" : "periodic", 100 * on_s / o.seconds,
-		o.frame, o.dst[0], o.ndst > 1 ? " and more (one a burst, by the trace)" : "", t_start, (t_start - ssr_clock_now()) / 1e9, o.qps);
+		o.frame, o.dst[0], o.ndst > 1 ? " and more (one a burst, by the trace)" : "", t_start, (t_start - synsus_clock_now()) / 1e9, o.qps);
 	for (size_t k = 0; k < nbursts; k++)
 		printf("BURST %" PRIu64 " %" PRIu64 " %" PRIu64 " %d\n", bursts[k].on, bursts[k].off, bursts[k].frames, bursts[k].dst);
 	fflush(stdout);
@@ -467,7 +467,7 @@ int main(int argc, char **argv)
 	for (int q = 0; q < o.qps; q++) pthread_create(&th[q], NULL, o.ifname ? sender_packet : sender, (void *)(intptr_t)q);
 	uint64_t last = 0;
 	for (uint64_t s = t_start + 1000000000ull; s <= t_end + 1000000000ull; s += 1000000000ull) {
-		while (ssr_clock_now() < s) usleep(1000);
+		while (synsus_clock_now() < s) usleep(1000);
 		uint64_t n = 0;
 		for (int q = 0; q < o.qps; q++) n += sent_frames[q];
 		printf("SEC %.0f frames=%" PRIu64 " gbps=%.2f\n", (s - t_start) / 1e9, n - last, (n - last) * o.frame * 8 / 1e9);
