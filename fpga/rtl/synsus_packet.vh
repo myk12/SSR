@@ -120,7 +120,7 @@ localparam integer SYNSUS_OFF_PAYLOAD    = 64;
 // set (written), bits 29..0 the PHC's ns within its second (synsus_ts32). The
 // second is the reader's to recover from its own clock (within half a second
 // of the stamp); the bit tells a stamp at ns 0 from one never written. The
-// application (bench/synsus_bench.c) owns bytes 0..31 of that beat - an id and
+// application owns bytes 0..31 of that beat - an id and
 // its own timestamps - and reads all of them back from the page. With
 // CFG_PROBE clear the payload passes untouched, which is what an application
 // that is not measuring wants.

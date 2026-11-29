@@ -286,7 +286,7 @@
  * beat of every fragment, at these offsets from the payload's start (page +
  * 64). Each stamp is 4 bytes big-endian: bit 31 set (written), bits 29..0 the
  * PHC's ns within its second; the reader recovers the second from its own
- * clock. Bytes 0..31 of that beat are the application's (bench/synsus_bench.c).
+ * clock. Bytes 0..31 of that beat are the application's.
  *   ts_db      the doorbell that made the entry pending reached the NIC
  *   ts_issue   the entry's DMA read was issued
  *   ts_arrive  the proposal slot committed (its DMA read finished)

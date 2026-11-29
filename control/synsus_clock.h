@@ -11,10 +11,8 @@
  * phc = p_ref + (raw - m_ref) x rate over the last 100 ms; readers take the
  * fit through a seqlock.
  *
- * Users: bench/synsus_bench.c (the PHC of the Synsus card it measures),
- * bench/baselines/swsynsus/{swsynsus,selfint}.c (the ConnectX port's PHC, synchronised
- * by that baseline's own ptp4l, ptp.sh), bench/wvr_bench.c, bench/wvr_raft.c and
- * bench/xburst.c.
+ * Users: an application that timestamps its requests on the Synsus card's PHC
+ * (the benchmark client measures commit latency this way).
  */
 #ifndef SYNSUS_CLOCK_H
 #define SYNSUS_CLOCK_H

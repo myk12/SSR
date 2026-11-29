@@ -64,7 +64,7 @@
  * service (ptp4l-nccl, S5 its grandmaster, CLOCK_REALTIME its source)
  * depends on it - our phc2sys fighting it dragged that whole PTP domain by
  * up to 2 s. Nothing of ours needs the mirror: the core reads the PHC, and
- * synsus-bench keeps its own CLOCK_MONOTONIC_RAW -> PHC mapping.
+ * an application keeps its own CLOCK_MONOTONIC_RAW -> PHC mapping (synsus_clock.h).
  *
  * (mqnic sets the PHC from the system time at probe, so the grandmaster's
  * free-running PHC is roughly wall-clock time; run ids need only that it
@@ -73,8 +73,7 @@
  * ptp_max_offset_ns for 3 samples), which the coordinator uses; synsusctl and
  * synsustb gate a manual start on it.
  *
- * The data path is not synsusd's business: an application (synsus-bench, or
- * whatever replaces it) opens the same device and uses write()/read() or
+ * The data path is not synsusd's business: an application opens the same device and uses write()/read() or
  * mmap() itself.
  *
  *   synsusd [--cfg synsus.cfg] [--dev /dev/synsusN] [--node N]
@@ -269,7 +268,7 @@ Ptp ptp_query(const std::string &uds)
  * bitstream's own constants (synsus_info); the outputs are the instants the
  * core and the tx engine compare against. docs/round_structure.md 3,
  * docs/count_ack.md 5, docs/rev104.md 3 (pacing) and docs/pipeline.md 2 (D,
- * x) are the argument; bench/scripts/derive.py mirrors this arithmetic:
+ * x) are the argument:
  *
  *   frame_ns     one fragment on the wire: a page (1024 B since rev106, 2048 in
  *                rev104-105, 4096 before) plus FCS, preamble and inter-frame
@@ -1885,7 +1884,7 @@ private:
      * length + O, CFG_ROUND_OFFSET; CUR_ROUND reads 0 while the core's timing
      * is off): the stamp on
      * the coordinator's and the readiness lines, so the failure plots
-     * (bench/scripts/e5_plot.py) place them on the records' time axis. */
+     * place them on the records' time axis. */
 public:
     uint64_t phc_round_now() { return phc_round(); }
 

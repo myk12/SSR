@@ -1,0 +1,3 @@
+---- MODULE MCControl ----
+EXTENDS SynsusControl
+====

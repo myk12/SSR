@@ -1,15 +1,10 @@
-# Everything generated stays out of git: builds, simulations, measurements, papers.
-# The measurements live outside the repository ($SYNSUS_RESULTS, default ~/synsus-results;
-# bench/scripts/runs.py); the bitstreams that went on a board are kept in
-# fpga/build/rev/ (and each baseline's build*/rev/), which is ignored with its build.
-# bench/results is a link to $SYNSUS_RESULTS, so the raw data is at hand from the tree.
-bench/results
+# Everything generated stays out of git: builds, simulations, measurements.
+# The measurements live outside the repository ($SYNSUS_RESULTS, default ~/synsus-results).
 
 # ---------------------------------------------------------------- builds
-# Vivado: fpga/build*, baselines/*/fpga/build*, scarHW's temporary fpga_s* trees
+# every product goes to build/ at the top of the repository
 build*/
 fpga_s*/
-# host software: kernel/bin/<kernel release>, control/bin, bench/bin, baselines' bin/
 bin/
 *.o
 *.so
@@ -52,13 +47,6 @@ cocotb_iverilog_dump.v
 fpga/tb/synsus_dataplane/synsus_dataplane.\*
 
 # ---------------------------------------------------------------- documents
-# the design records stay private (not on GitHub); the baselines' papers and every
-# figure are not ours to version
-docs/
-design.md
-bench/EVALUATION.md
-bench/POSITIONING.md
-CLAUDE.md
 *.pdf
 
 # ---------------------------------------------------------------- Python, editors
@@ -70,11 +58,9 @@ __pycache__/
 .slang/
 .vscode/
 .idea/
-.claude/
 *.iml
 *~
 *.swp
 *.swo
 .DS_Store
 /opt/
-paper

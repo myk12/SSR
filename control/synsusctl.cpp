@@ -68,7 +68,7 @@
  * within [cluster] ptp_max_offset_ns (50; 0 turns the gate off, for a
  * single-node test). A step after the start is the core's own time_fault.
  *
- *   synsusctl [--cfg synsus.cfg]     (the configs live in bench/cfg/; synsustb passes one)
+ *   synsusctl [--cfg synsus.cfg]     (control/synsus.cfg is an example)
  *
  * The nodes are the [nodeN] sections of the file, reached at their ctl
  * addresses.

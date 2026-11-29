@@ -1,0 +1,3 @@
+---- MODULE MCRecovery ----
+EXTENDS SynsusRecovery
+====
