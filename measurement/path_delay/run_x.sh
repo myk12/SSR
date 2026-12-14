@@ -9,7 +9,7 @@
 #   SECONDS    how long the measured flow runs
 #   STEER      1 = keep a receive load off the measured flow on the receiver (nm_rss.py's weights on fpga5 p1; the
 #              measured queue's interrupt on RX_IRQ_CPU, the load queues' on LOAD_IRQ_CPUS; restored at exit)
-#   RX         the receiving card: fpga5 (replica-s5, the default) or fpga1 (replica-s2, 2026-11-25: the
+#   RX         the receiving card: fpga5 (replica-s5, the default) or fpga1 (replica-s2: the
 #              receiver on one of Synsus's own Xeon hosts, away from S5's periodic stalls)
 #   IPERF_HOSTS  switch congestion: "HOST:IF[:NETNS] ..." hosts that send iperf2 UDP (IPERF_P x IPERF_BW, IPERF_LEN B)
 #              from IF (in NETNS if given, e.g. an FPGA port through the kernel) to IPERF_DST, whose neighbour is the
@@ -18,7 +18,7 @@
 #   IPERF_CPUS taskset list for the iperf clients (default: any cpu)
 #   LOAD_THREADS / LOAD_PERIOD_NS  the host's own load: unmeasured flows sent and received by nmhost on both hosts
 #   MEMHOG_TX / MEMHOG_RX  space-separated cpus on the sender / the receiver that build/nicmeas/bin/memhog keeps busy
-#              copying memory for the whole run (the busy host, as section 12's level 3)
+#              copying memory for the whole run (the busy host, METHOD.md)
 #   TX_CPUS / TX_AUX     sender (S4, the card on NUMA node 1): the sending threads, then the clock sampler + error queues
 #   RX_CPUS / RX_AUX     receiver: the receiving threads, the clock sampler (defaults per RX below)
 #

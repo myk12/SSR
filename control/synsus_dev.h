@@ -12,7 +12,7 @@
  *                  committed pieces in the proposal ring (LOCAL DELIVERY), and
  *                  synsus_zc_done() gives a record's entries back. No syscall on the fast path.
  *
- * LOCAL DELIVERY (docs/local_delivery.md). The NIC never writes our own
+ * LOCAL DELIVERY. The NIC never writes our own
  * fragments back: a commit record names them (own_first .. + frag_count[self]
  * - 1 of the proposal ring) and the application reads them where it wrote
  * them. So an entry is the producer's again only once its round is decided
@@ -54,9 +54,8 @@ struct synsus_dev {
 
 	/* The producer's fields and the consumer's on cache lines of their own: in
 	 * one line (with the ring pointers the poller reads), a consumer spinning
-	 * in synsus_zc_poll pulled the line away after every post and each post's
-	 * write missed: ~250 ns a request, a producer ceiling of ~4 M requests/s
-	 * (perf on S1, 2026-10-12), which was taken for the NIC's. */
+	 * in synsus_zc_poll pulls the line away after every post and each post's
+	 * write misses: ~250 ns a request, a producer ceiling of ~4 M requests/s. */
 	uint32_t zc_producer __attribute__((aligned(64)));  /* entries written (synsus_zc_post) */
 	uint32_t zc_rung;           /* what the doorbell last told the NIC: PROP_PRODUCER */
 
@@ -102,7 +101,7 @@ struct synsus_record {
 	uint8_t own_sent[4];        /* a commit: [0] = frag_count[self]; a HALT / LEAVE: what U .. U+3 sent;
 	                             * an OUTCOME: [0] what its round sent */
 	/* SYNSUS_VERDICT_KIND_*: a commit, or one of the core's other state changes
-	 * in the same stream (a halt, a leave, a join; count_ack.md 12), or an
+	 * in the same stream (a halt, a leave, a join), or an
 	 * OUTCOME (the library's, from the outcome ring). Only a commit has
 	 * pages; a halt's frag_count is its row. */
 	uint8_t kind;
@@ -122,7 +121,7 @@ int synsus_dev_configure(struct synsus_dev *d, const struct synsus_config *c);
 /* Timing on without a run; afterwards synsus_dev_status()->cur_round is live. */
 int synsus_dev_enable(struct synsus_dev *d);
 int synsus_dev_disable(struct synsus_dev *d);
-/* The host watchdog (count_ack.md 12): rounds without a kick after which a
+/* The host watchdog: rounds without a kick after which a
  * running node leaves at a boundary (0 = off), and the kick. */
 int synsus_dev_set_watchdog(struct synsus_dev *d, uint32_t rounds);
 int synsus_dev_kick(struct synsus_dev *d);
@@ -141,14 +140,14 @@ void synsus_record_decode(const uint8_t *raw, struct synsus_record *r);
 /* ---- the kernel path ---- */
 int synsus_dev_propose_copy(struct synsus_dev *d, const void *piece, size_t len);
 /* How write() finds room: SYNSUS_TX_MODE_LAZY (the driver's default) or
- * SYNSUS_TX_MODE_REG_READS (three register reads a call, the old write()). A
+ * SYNSUS_TX_MODE_REG_READS (three register reads a call, the naive write()). A
  * setting of the device, not of this file: it holds until changed or reloaded. */
 int synsus_dev_set_tx_mode(struct synsus_dev *d, uint32_t mode);
 /* read() returns up to n decided rounds a call (1..64), each SYNSUS_DLV_SIZE(d) bytes. */
 int synsus_dev_set_rx_batch(struct synsus_dev *d, uint32_t n);
 /* buf must hold sizeof(struct synsus_delivery) + the payload: node_count x
  * region_pages x 960 covers any round (3 x 128 pages = 360 KiB with 1 KiB
- * pages, rev106). Returns the number of bytes filled. */
+ * pages). Returns the number of bytes filled. */
 int synsus_dev_recv_copy(struct synsus_dev *d, void *buf, size_t cap);
 
 /* ---- the zero-copy path ---- */
@@ -169,8 +168,8 @@ int synsus_zc_propose(struct synsus_dev *d, const void *piece, size_t len);
  * synsus_zc_post() writes the entry only, synsus_zc_doorbell() tells the NIC about
  * every entry posted since the last one. The doorbell is an uncached write,
  * and the stores after it wait until it has left the core: sent back to back,
- * a request cost ~650 ns with a doorbell each (1.5 M/s, below 8000/16's 2 M/s;
- * 2026-10-07). Entries posted but not rung are invisible to the NIC. */
+ * a request costs ~650 ns with a doorbell each (1.5 M/s, below the 2 M/s of
+ * 16 fragments in 8 us rounds). Entries posted but not rung are invisible to the NIC. */
 int synsus_zc_post(struct synsus_dev *d, const void *piece, size_t len);
 void synsus_zc_doorbell(struct synsus_dev *d);
 /* The next record, if it has landed: fills *r, advances the cursor, returns 1;

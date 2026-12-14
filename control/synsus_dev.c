@@ -142,8 +142,8 @@ static uint64_t now_ms(void)
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-/* Running: the run id we asked for is installed, the activation is no longer
- * pending and the node is not halted. -ETIMEDOUT, or -EIO on a halt. */
+/* Running: the run id we asked for is installed, the activation has fired
+ * and the node is not halted. -ETIMEDOUT, or -EIO on a halt. */
 int synsus_dev_wait_running(struct synsus_dev *d, uint32_t run_id, int timeout_ms)
 {
 	uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
@@ -292,12 +292,19 @@ void synsus_dev_unmap(struct synsus_dev *d)
 
 int synsus_zc_reset_cursor(struct synsus_dev *d)
 {
-	uint32_t lo, hi;
+	uint32_t lo, hi, hi2;
 
 	if (!d->regs)
 		return -EINVAL;
-	lo = reg_rd(d, SYNSUS_REG_SEQ_LO);
+	/* two 32-bit reads, no latch: the high word on both sides of the low one */
 	hi = reg_rd(d, SYNSUS_REG_SEQ_HI);
+	for (;;) {
+		lo = reg_rd(d, SYNSUS_REG_SEQ_LO);
+		hi2 = reg_rd(d, SYNSUS_REG_SEQ_HI);
+		if (hi2 == hi)
+			break;
+		hi = hi2;
+	}
 	d->zc_next_seq = ((uint64_t)hi << 32) | lo;
 	d->zc_last_round = 0;
 	/* outcomes from here on too: the first slot not yet posted */
@@ -364,7 +371,7 @@ int synsus_zc_post(struct synsus_dev *d, const void *piece, size_t len)
 	return (int)len;
 }
 
-/* ---- local delivery: rounds a HALT / LEAVE left open (docs/local_delivery.md) ---- */
+/* ---- local delivery: rounds a HALT / LEAVE left open ---- */
 
 static struct synsus_own_pending *zc_find_open(struct synsus_dev *d, uint32_t run_id, uint64_t round_id)
 {
@@ -475,9 +482,9 @@ int synsus_zc_poll(struct synsus_dev *d, struct synsus_record *r, const uint8_t 
 
 	/* not written yet: the slot still holds a record a lap older, or, before
 	 * the ring's first lap, the driver's "never written" mark (~0, see
-	 * synsus_prime_verdict_ring). Taking ~0 for a lap jumped the cursor to ~0,
-	 * the increment wrapped it to 0, and a poller started on a fresh ring
-	 * (synsusd at bring-up, 2026-10-08) span there forever. */
+	 * synsus_prime_verdict_ring). Taking ~0 for a lap would jump the cursor to
+	 * ~0, the increment would wrap it to 0, and a poller started on a fresh
+	 * ring would spin there forever. */
 	if (got < d->zc_next_seq || got == ~0ULL)
 		return 0;
 	if (got != d->zc_next_seq) {
@@ -486,7 +493,7 @@ int synsus_zc_poll(struct synsus_dev *d, struct synsus_record *r, const uint8_t 
 		 * more laps NEWER than the one we waited for, which will never come
 		 * back. A 2^ver_depth_log2-record ring (4096: 8 ms at 2 us rounds)
 		 * laps under a poller descheduled that long, which would otherwise
-		 * wait forever (seen on the board with 256 records, 2026-10-03). Resume at what is there and let
+		 * wait forever. Resume at what is there and let
 		 * the application count what it lost. */
 		d->zc_lapped += got - d->zc_next_seq;
 		d->zc_next_seq = got;
@@ -497,12 +504,12 @@ int synsus_zc_poll(struct synsus_dev *d, struct synsus_record *r, const uint8_t 
 	 * and a record whose seq field has landed can still carry the body of
 	 * the record 2^depth rounds older (its round_id says so: records are
 	 * consecutive rounds). Counting that body's frag_count[self] - usually
-	 * 0 - lost one of our own commits each time; on a degraded PCIe link
-	 * it happened ~8 times a second (2026-10-04). Leave it for the next
+	 * 0 - would lose one of our own commits each time; on a degraded PCIe
+	 * link it happens ~8 times a second. Leave it for the next
 	 * poll; the rest of the write lands within nanoseconds. */
 	/* Records come in round order across every kind and run (round_id = PHC /
 	 * round_ns + O, and O keeps the count rising across a change of round
-	 * length: docs/run_timebase.md 6), and a stale body is always older; two commits of one
+	 * length), and a stale body is always older; two commits of one
 	 * run in a row are consecutive rounds. A halt, leave or join breaks only
 	 * the second rule (a leave names the first silent round, a join its E). */
 	if (got == d->zc_next_seq && d->zc_last_round && d->zc_torn_streak < 1000 &&
@@ -572,6 +579,10 @@ void synsus_zc_done(struct synsus_dev *d, const struct synsus_record *r)
 	case SYNSUS_VERDICT_KIND_COMMIT:
 		zc_free_to(d, r->own_first, r->own_first + r->own_sent[0]);
 		break;
+	case SYNSUS_VERDICT_KIND_JOIN:
+		/* own_first is the next entry to go: what a flush dropped is behind it */
+		zc_free_to(d, r->own_first, r->own_first);
+		break;
 	case SYNSUS_VERDICT_KIND_HALT:
 	case SYNSUS_VERDICT_KIND_LEAVE:
 		/* the open rounds' pieces were copied when it was polled */
@@ -601,6 +612,6 @@ const uint8_t *synsus_zc_page(struct synsus_dev *d, uint64_t round_id, uint32_t 
 	const uint8_t *page = d->pay_ring + region + ((uint64_t)frag << SYNSUS_PAGE_SHIFT);
 
 	if (len)
-		*len = be16(page + 28);
+		*len = be16(page + SYNSUS_HDR_OFF_LENGTH);
 	return page;
 }

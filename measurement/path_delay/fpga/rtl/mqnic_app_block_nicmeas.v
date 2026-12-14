@@ -852,14 +852,14 @@ always @(posedge clk)
     now_core_reg <= ptp_sync_ts_rel[16 +: 32];
 
 /*
- * Version 3: the core-clock stamps come from nm_clean_now, not from mqnic's
- * copy above. The core clock is the PCIe user clock, spread-spectrum, and
- * that copy cannot follow the sweep (+-25..30 ns at ~33 kHz, nicprobe's
- * README); nm_clean_now counts port 0's transmit MAC clock (made from the
+ * The core-clock stamps come from nm_clean_now, not from mqnic's copy above
+ * (VERSION 3). The core clock is the PCIe user clock, spread-spectrum, and
+ * that copy cannot follow the sweep (+-25..30 ns at ~33 kHz on the board);
+ * nm_clean_now counts port 0's transmit MAC clock (made from the
  * same QSFP reference as the PHC) and converts the count with its leaf's
- * time (METHOD.md). The old copy is the fallback until it has its clock,
- * and still stamps slots 3 and 4 at the if taps, for the A/B check on the
- * board.
+ * time (METHOD.md). The old copy is the fallback until nm_clean_now has its
+ * clock. It also stamps slots 3 and 4 at the if taps, for the A/B check on
+ * the board.
  */
 wire [PORT_COUNT*48-1:0] mac_tx_ts_rel;
 wire [31:0] now_core;
@@ -944,9 +944,8 @@ nm_csr_inst (
 
 /*
  * The generator joins a port's stream at the sync tap (CTRL's port; set while
- * the generator is off). nicprobe could also inject at the if tap; nicmeas
- * measures the NIC from below the interface only, so the if transmit path
- * passes untouched.
+ * the generator is off). nicmeas measures the NIC from below the interface
+ * only, so the generator never enters the if transmit path.
  */
 wire [AXIS_DATA_WIDTH-1:0]         gen_tdata;
 wire [AXIS_KEEP_WIDTH-1:0]         gen_tkeep;
@@ -1217,7 +1216,7 @@ end
 
 for (n = 0; n < IF_COUNT; n = n + 1) begin : iface
     // ---- if tap, transmit: a host frame's stamp after the DMA read. First the old core-clock copy's (slot
-    // NM_SLOT_IF_TX_OLD, the A/B check of version 3), then nm_clean_now's. Each writes its own bytes of beat 1,
+    // NM_SLOT_IF_TX_OLD, the A/B check of nm_clean_now), then nm_clean_now's. Each writes its own bytes of beat 1,
     // so the two in a row stay a pass-through.
     wire [AXIS_IF_DATA_WIDTH-1:0]    txo_tdata;
     wire [AXIS_IF_KEEP_WIDTH-1:0]    txo_tkeep;

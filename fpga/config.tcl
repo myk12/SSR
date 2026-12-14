@@ -139,13 +139,10 @@ dict set params DMA_IMM_ENABLE "0"
 dict set params DMA_IMM_WIDTH "32"
 dict set params DMA_LEN_WIDTH "16"
 dict set params DMA_TAG_WIDTH "16"
-dict set params RAM_ADDR_WIDTH [expr int(ceil(log(max([dict get $params TX_RAM_SIZE], [dict get $params RX_RAM_SIZE]))/log(2)))]
 # Synsus's receive staging RAM is 256 slots x 1 KiB = 256 KiB in one ram_sel's
-# address space (synsus_dataplane P_PAY_SLOT_COUNT), so the DMA RAM address is
-# 18 bits (19 until rev110p, from the 128 x 4 KiB stage before rev106). The
-# interfaces' RAMs keep their SIZE (TX/RX_RAM_SIZE, 128 KiB); only the address
-# buses widen.
-dict set params RAM_ADDR_WIDTH "18"
+# address space (synsus_dataplane P_PAY_SLOT_COUNT), so the DMA RAM address needs
+# at least 18 bits; the interfaces' RAMs keep their size, only the buses widen.
+dict set params RAM_ADDR_WIDTH [expr max(18, int(ceil(log(max([dict get $params TX_RAM_SIZE], [dict get $params RX_RAM_SIZE]))/log(2))))]
 dict set params RAM_PIPELINE "2"
 
 # Interrupt configuration
@@ -266,14 +263,13 @@ dict for {name value} $params {
 # set_property generic $param_list [current_fileset]
 set_property generic $param_list [get_filesets sources_1]
 
-# THE PRODUCT BUILD (fpga/Makefile PRODUCT=1 exports SYNSUS_PRODUCT=1;
-# docs/product_build.md): a define on the fileset, so every file of the synthesis
-# sees it - a `define in a source file of its own does not. (The pipeline was a
-# build option the same way, SYNSUS_PIPELINE, until rev111: it is always built now.)
+# The build without instrumentation (fpga/Makefile INSTRUMENT=0 exports
+# SYNSUS_NO_INSTRUMENT=1): a define on the fileset, so every file of the
+# synthesis sees it - a `define in a source file of its own does not.
 set synsus_defines {}
-if {[info exists ::env(SYNSUS_PRODUCT)] && $::env(SYNSUS_PRODUCT) == "1"} {
-    lappend synsus_defines SYNSUS_PRODUCT
-    puts "Synsus: product build (SYNSUS_PRODUCT)"
+if {[info exists ::env(SYNSUS_NO_INSTRUMENT)] && $::env(SYNSUS_NO_INSTRUMENT) == "1"} {
+    lappend synsus_defines SYNSUS_NO_INSTRUMENT
+    puts "Synsus: built without instrumentation (SYNSUS_NO_INSTRUMENT)"
 }
 if {[llength $synsus_defines]} {
     set_property verilog_define $synsus_defines [get_filesets sources_1]

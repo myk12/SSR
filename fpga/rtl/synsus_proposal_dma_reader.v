@@ -6,7 +6,7 @@
  * synsus_proposal_dma_reader - fetches the host's proposal ring into synsus_proposal_buffer.
  *
  * THE SHAPE, AND WHY
- *   The proposal path is the commit path run backwards. The host owns a ring
+ *   The proposal path is the delivery path run backwards. The host owns a ring
  *   of 2^DEPTH_LOG2 entries of one page each, configured once (base and
  *   depth). An entry has the same shape as the frame it becomes: 64 empty
  *   bytes for synsus_tx_engine's header, then one piece of at most 960 bytes
@@ -23,14 +23,13 @@
  *
  *   and issues a read for entry `fetch` whenever fetch != producer, the
  *   buffer has a free slot, and fewer than MAX_INFLIGHT reads are out. The
- *   address is a shift, as on the commit path:
+ *   address is a shift, as on the payload ring:
  *
  *       dma_addr = ring_base + ((fetch mod 2^DEPTH_LOG2) << 10)
  *
  *   consumer is whole on the NIC (PROP_CONSUMER). It is NOT the host's flow
- *   control any more: with local delivery an entry stays in use until its
- *   round is decided, which the verdict record's own_first says
- *   (synsus_own_log, docs/local_delivery.md).
+ *   control: an entry stays the host's until its round is decided, which the
+ *   verdict record's own_first says (synsus_own_log).
  *
  * SEVERAL READS IN FLIGHT, COMPLETING IN ANY ORDER
  *   A read from host memory takes about a microsecond; a 4 us round wants up
@@ -98,7 +97,7 @@ module synsus_proposal_dma_reader #
     input  wire [4:0]                               i_depth_log2,
     input  wire [31:0]                              i_producer,
 
-    // The PHC, {sec[15:0], ns[31:0]}: ts_db and ts_issue (docs/rev104.md 4.3).
+    // The PHC, {sec[15:0], ns[31:0]}: ts_db and ts_issue (synsus_packet.vh, THE LATENCY PROBE).
     input  wire [47:0]                              i_ptp_tod,
 
     // What the host can see (synsus_csr)
@@ -139,7 +138,7 @@ module synsus_proposal_dma_reader #
     output wire                                     o_flush,
     output wire                                     o_hold,     // a flush is pending
 
-    // For the verdict record: the host's flow control, without an MMIO read.
+    // Entries whole on the NIC: synsus_own_log's NEXT, and PROP_CONSUMER.
     output wire [31:0]                              o_consumer
 );
 
@@ -221,8 +220,9 @@ assign o_resv_db_ts    = !db_empty ? {2'b10, db_head_ns}
 assign o_resv_issue_ts = {2'b10, i_ptp_tod[29:0]};
 
 // ---------------------------------------------------------------- completion
-wire cpl_ours = s_axis_dma_read_desc_status_valid
-             && ((s_axis_dma_read_desc_status_tag >> SLOT_PTR_WIDTH) == (TAG_BASE >> SLOT_PTR_WIDTH));
+// This reader is the data DMA's only read client, so every status is one of
+// ours; its tag's low bits name the slot.
+wire cpl_ours = s_axis_dma_read_desc_status_valid;
 wire cpl_ok   = cpl_ours && (s_axis_dma_read_desc_status_error == 4'd0);
 wire cpl_bad  = cpl_ours && (s_axis_dma_read_desc_status_error != 4'd0);
 

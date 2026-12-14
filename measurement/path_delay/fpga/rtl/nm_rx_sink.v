@@ -13,8 +13,8 @@
  *   lost      the sum of the gaps in seq: a frame with seq s above the next
  *             expected e adds s - e (every flow starts at seq 0 after a clear)
  *   late      frames with seq below e (reordered or duplicated)
- * A frame of the measured flow (flags bit 0) also becomes a record, as in
- * nicprobe: its seq, info, the stamps of the taps it passed (beat 1), the
+ * A frame of the measured flow (flags bit 0) also becomes a record:
+ * its seq, info, the stamps of the taps it passed (beat 1), the
  * CMAC's receive timestamp (tuser, ns at [1+16 +: 32]) and t_if_rx, the
  * relative clock when its first beat reached this point. The frame is
  * recognised at its first beat and the decision holds to its tlast; a frame

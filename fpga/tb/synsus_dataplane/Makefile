@@ -32,26 +32,21 @@ IV_FLAGS += -DSYNSUS_TB_BUILD='"$(BUILD_DIR)"'
 # synsus_core: the PTP round generator (section 2), through its registers in synsus_csr.
 tb_synsus_core_timing_SRC = $(RTL_DIR)/synsus_core.v $(RTL_DIR)/synsus_csr.v
 
-# synsus_dma_tag_pool: outstanding-descriptor tracking with a per-unit fence. A
-# fence that is subtly wrong produces a bug that only appears under load and
-# looks like a peer problem, so it is tested on its own.
-tb_synsus_dma_tag_pool_SRC = $(RTL_DIR)/synsus_dma_tag_pool.v
-
 # synsus_fragment_stage: the landing ring for peer payload on its way to host
 # memory. Driven by hand because the cases it exists to survive - the ring
 # filling because PCIe fell behind the wire, a frame declared bad after its
 # beats are written - cannot be produced on demand by a three-node loop.
 tb_synsus_fragment_stage_SRC = $(RTL_DIR)/synsus_fragment_stage.v $(PSDPRAM)
 
-# synsus_fragment_dma_writer: the stage's head becomes a DMA write descriptor, and
-# the completion becomes the slot release. A small tag pool makes starvation,
-# out-of-order completion and a DMA error all reachable.
-tb_synsus_fragment_dma_writer_SRC = $(RTL_DIR)/synsus_fragment_dma_writer.v $(RTL_DIR)/synsus_dma_tag_pool.v
+# synsus_fragment_dma_writer: the stage's head becomes a DMA write descriptor, the
+# completion the slot release; and the per-round fence, from staged to landed.
+# Four tags make starvation reachable.
+tb_synsus_fragment_dma_writer_SRC = $(RTL_DIR)/synsus_fragment_dma_writer.v
 
-# synsus_presence_tracker: which nodes delivered every fragment they announced.
-# The row synsus_core broadcasts comes out of here, so a count that is off by one
-# is a protocol bug; announcements, fragments, evictions and DMA errors are
-# driven by hand, including in the same cycle.
+# synsus_presence_tracker: how many of each node's fragments we hold, per round.
+# Our ack vector comes out of here, so a count that is off by one is a protocol
+# bug; openings, fragments, late arrivals and evictions are driven by hand,
+# including in the same cycle.
 tb_synsus_presence_tracker_SRC = $(RTL_DIR)/synsus_presence_tracker.v
 
 # synsus_verdict_dma_writer: the 64-byte record that tells the host a round is
@@ -77,12 +72,12 @@ tb_synsus_rx_demux_SRC = $(RTL_DIR)/synsus_rx_demux.v $(AXIS_FIFO)
 # host ring and a read engine that completes out of order.
 tb_synsus_proposal_ring_SRC = $(RTL_DIR)/synsus_proposal_dma_reader.v $(RTL_DIR)/synsus_csr.v $(RTL_DIR)/synsus_proposal_buffer.v $(PSDPRAM)
 
-# synsus_own_log: which proposal-ring entries each round sent (local delivery,
-# docs/local_delivery.md): own_first per round and the event's counts, every
-# event kind and pipeline depth, against sums the bench computes.
+# synsus_own_log: which proposal-ring entries each round sent (local delivery):
+# own_first per round and the event's counts, every event kind and pipeline
+# depth, against sums the bench computes.
 tb_synsus_own_log_SRC = $(RTL_DIR)/synsus_own_log.v
 
-UNIT_BENCHES = tb_synsus_own_log tb_synsus_core_timing tb_synsus_dma_tag_pool tb_synsus_fragment_stage \
+UNIT_BENCHES = tb_synsus_own_log tb_synsus_core_timing tb_synsus_fragment_stage \
                tb_synsus_fragment_dma_writer tb_synsus_presence_tracker \
                tb_synsus_verdict_dma_writer tb_synsus_tx_engine tb_synsus_rx_engine \
                tb_synsus_rx_demux tb_synsus_proposal_ring
@@ -110,7 +105,6 @@ SYNSUS_DATAPLANE_SRC = $(RTL_DIR)/synsus_dataplane.v \
                     $(RTL_DIR)/synsus_own_log.v \
                     $(RTL_DIR)/synsus_fragment_stage.v \
                     $(RTL_DIR)/synsus_fragment_dma_writer.v \
-                    $(RTL_DIR)/synsus_dma_tag_pool.v \
                     $(RTL_DIR)/synsus_presence_tracker.v \
                     $(RTL_DIR)/synsus_probe.v \
                     $(RTL_DIR)/synsus_verdict_dma_writer.v \
@@ -145,17 +139,17 @@ all: regress
 SYNSUS_WAVE ?= +dump
 
 regress: SYNSUS_WAVE :=
-regress: elab tb_synsus_core_timing tb_synsus_core_protocol tb_synsus_dma_tag_pool \
+regress: elab tb_synsus_core_timing tb_synsus_core_protocol \
          tb_synsus_fragment_stage tb_synsus_fragment_dma_writer tb_synsus_presence_tracker \
          tb_synsus_verdict_dma_writer tb_synsus_tx_engine tb_synsus_rx_demux tb_synsus_rx_engine \
          tb_synsus_proposal_ring tb_synsus_own_log tb_synsus_dataplane tb_synsus_dataplane_node1
 	@echo "=================================================="
-	@echo "🟢 regression suite complete"
+	@echo "regression suite complete"
 	@echo "=================================================="
 
 # Elaborate synsus_dataplane with every module it instantiates, and run its
 # parameter checks. No stimulus: this catches a port that has no driver, a
-# parameter that no longer fits, or a module missing from the list, all of
+# parameter that does not fit, or a module missing from the list, all of
 # which the unit benches cannot see because they never build the wrapper.
 # Then the same for mqnic_app_block, on its (AU200) defaults.
 elab: | $(BUILD_DIR)
@@ -234,7 +228,7 @@ tb_synsus_dataplane_fst: | $(BUILD_DIR)
 # (PASS, ALL TESTS PASSED, RESULT: PASS, or ELABORATED OK for the elaboration) and
 # no FAIL / ERROR. A bench that does not run at all (a dump file it cannot open, a
 # vvp error) prints no pass line, and the exit code of vvp alone says nothing about
-# the checks: before this, such a bench went through the regression green.
+# the checks.
 VVP = sh -c 'echo "vvp $$*"; log=$$(mktemp); vvp "$$@" 2>&1 | tee "$$log"; r=0; \
 	grep -qE "PASS|ELABORATED OK" "$$log" || { echo "REGRESS: $$1 printed no pass line"; r=1; }; \
 	grep -qE "FAIL|ERROR" "$$log" && { echo "REGRESS: $$1 reported a failure"; r=1; }; \

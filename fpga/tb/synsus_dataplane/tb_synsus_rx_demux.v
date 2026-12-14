@@ -11,12 +11,11 @@
  * with fragmentation a frame is 65 beats, so 64 of them depend on the latch.
  * The test sends a frame whose SECOND beat looks like the other route.
  *
- * D4 is the defect this module was rewritten to fix: unknown traffic used to be
- * dropped at the app boundary with tready held high, so a plain ping to this
- * interface vanished with no back pressure and no counter moving anywhere.
+ * D4: unknown traffic reaches the host. Dropping it at the app boundary with
+ * tready held high would make a plain ping to this interface vanish with no
+ * back pressure and no counter moving anywhere.
  *
- * D7 and D8 are the 2026-10-16 change (THE HOST NEVER HOLDS SYNSUS UP in the RTL):
- * a stalled host side must never stall the source, Synsus's frames keep flowing,
+ * D7 and D8 check THE HOST NEVER HOLDS SYNSUS UP (the RTL): a stalled host side must never stall the source, Synsus's frames keep flowing,
  * and the host loses whole frames only - those that do not fit its FIFO
  * (HOST_FIFO here: 8 KiB = 128 beats, so the bench stays short; 16 KiB built).
  */
@@ -50,22 +49,22 @@ reg  [DESTW-1:0] s_tdest  = 0;
 reg  [UW-1:0]    s_tuser  = {UW{1'b0}};
 
 wire [DW-1:0]    synsus_tdata;  wire [KW-1:0] synsus_tkeep;
-wire             synsus_tvalid; reg           synsus_tready = 1'b1;
+wire             synsus_tvalid;
 wire             synsus_tlast;
-wire [IDW-1:0]   synsus_tid;    wire [DESTW-1:0] synsus_tdest; wire [UW-1:0] synsus_tuser;
+wire [UW-1:0] synsus_tuser;
 
 wire [DW-1:0]    dma_tdata;  wire [KW-1:0] dma_tkeep;
 wire             dma_tvalid; reg           dma_tready = 1'b1;
 wire             dma_tlast;
 wire [IDW-1:0]   dma_tid;    wire [DESTW-1:0] dma_tdest; wire [UW-1:0] dma_tuser;
 
-wire [31:0] n_synsus, n_dma, n_drop;
+wire [31:0] n_dma;
 
 synsus_rx_demux #(
     .AXIS_IF_DATA_WIDTH(DW), .AXIS_IF_KEEP_WIDTH(KW),
     .AXIS_IF_RX_USER_WIDTH(UW), .AXIS_IF_RX_ID_WIDTH(IDW),
     .AXIS_IF_RX_DEST_WIDTH(DESTW),
-    .P_ETHERTYPE_OFFSET_BYTES(ETH_OFF), .P_SYNSUS_ETHERTYPE(SYNSUS_ET),
+    .P_ETHERTYPE_OFFSET_BYTES(ETH_OFF),
     .P_HOST_FIFO_BYTES(HOST_FIFO)
 ) dut (
     .clk(clk), .rst(rst),
@@ -75,16 +74,15 @@ synsus_rx_demux #(
     .s_axis_rx_tdest(s_tdest), .s_axis_rx_tuser(s_tuser),
 
     .m_axis_synsus_tdata(synsus_tdata), .m_axis_synsus_tkeep(synsus_tkeep),
-    .m_axis_synsus_tvalid(synsus_tvalid), .m_axis_synsus_tready(synsus_tready),
-    .m_axis_synsus_tlast(synsus_tlast), .m_axis_synsus_tid(synsus_tid),
-    .m_axis_synsus_tdest(synsus_tdest), .m_axis_synsus_tuser(synsus_tuser),
+    .m_axis_synsus_tvalid(synsus_tvalid),
+    .m_axis_synsus_tlast(synsus_tlast), .m_axis_synsus_tuser(synsus_tuser),
 
     .m_axis_dma_tdata(dma_tdata), .m_axis_dma_tkeep(dma_tkeep),
     .m_axis_dma_tvalid(dma_tvalid), .m_axis_dma_tready(dma_tready),
     .m_axis_dma_tlast(dma_tlast), .m_axis_dma_tid(dma_tid),
     .m_axis_dma_tdest(dma_tdest), .m_axis_dma_tuser(dma_tuser),
 
-    .o_synsus_frame_count(n_synsus), .o_dma_frame_count(n_dma), .o_host_drop_count(n_drop)
+    .o_dma_frame_count(n_dma)
 );
 
 // ---------------------------------------------------------------- bookkeeping
@@ -106,16 +104,20 @@ endtask
 // Count beats on each side, and - the property that matters most - catch any
 // beat that appears on BOTH. A demux that drove both valids would deliver every
 // frame twice and no single-sided count would notice.
+// n_synsus: Synsus frames delivered; n_drop: host frames the FIFO dropped.
 integer synsus_beats = 0, dma_beats = 0, both_beats = 0, lost_beats = 0, dma_frames = 0;
+integer n_synsus = 0, n_drop = 0;
 always @(posedge clk) if (!rst) begin
-    if (synsus_tvalid && synsus_tready) synsus_beats = synsus_beats + 1;
+    if (synsus_tvalid) synsus_beats = synsus_beats + 1;
+    if (synsus_tvalid && synsus_tlast) n_synsus = n_synsus + 1;
+    if (dut.host_overflow) n_drop = n_drop + 1;
     if (dma_tvalid && dma_tready) dma_beats = dma_beats + 1;
     if (dma_tvalid && dma_tready && dma_tlast) dma_frames = dma_frames + 1;
     // Both sides offered the same beat (the host side at its FIFO's input).
     if (synsus_tvalid && dut.host_tvalid) both_beats = both_beats + 1;
-    // A beat accepted upstream that reached neither side is a silent drop -
-    // exactly the failure the old module had. (The host FIFO's deliberate drops
-    // happen behind its input and are counted by o_host_drop_count.)
+    // A beat accepted upstream that reached neither side is a silent drop.
+    // (The host FIFO's deliberate drops happen behind its input and are
+    // counted in n_drop.)
     if (s_tvalid && s_tready && !synsus_tvalid && !dut.host_tvalid)
         lost_beats = lost_beats + 1;
 end
@@ -142,8 +144,7 @@ begin
         @(posedge clk);
         // BOUNDED. An unbounded `while (!s_tready)` turns a misrouted frame -
         // steered at a consumer that happens to be stalled - into a watchdog
-        // timeout with nothing pointing at the cause. Four of this bench's six
-        // negative controls failed that way before the guard existed.
+        // timeout with nothing pointing at the cause.
         guard = 0;
         while (!s_tready && guard < STALL_MAX) begin
             @(posedge clk);
@@ -185,7 +186,7 @@ initial begin : main
     banner("D2  the route is held to tlast, even when a payload beat looks like a header");
     // Beat 0 says Synsus; beats 1..64 carry 0x0800 (IPv4) where the ethertype
     // would be. A per-beat classifier sends beat 0 one way and 64 beats the
-    // other - which is precisely what the old splitter did.
+    // other.
     b0 = synsus_beats; b1 = dma_beats;
     send_frame(SYNSUS_ET, 16'h0800, 65);
     settle(4);
@@ -205,8 +206,8 @@ initial begin : main
 
     // ------------------------------------------------------------------ D4
     banner("D4  unknown traffic reaches the host instead of the floor");
-    // The defect this module replaced: consensus_rx_splitter recognised exactly
-    // two ethertypes and dropped the rest with tready high.
+    // Anything not Synsus is the host's, whatever its ethertype: nothing is
+    // dropped with tready high.
     b1 = dma_beats;
     send_frame(16'h0806, 16'h0000, 1);      // ARP
     send_frame(16'h0800, 16'h0000, 3);      // IPv4
@@ -228,26 +229,6 @@ initial begin : main
     settle(4);
     check(synsus_beats == b0 + 4, "a Synsus frame was blocked by the host's back pressure");
     dma_tready = 1'b1;
-
-    // ...and the mirror: hold Synsus off, send a host frame.
-    b1 = dma_beats;
-    synsus_tready = 1'b0;
-    send_frame(16'h0800, 16'h0000, 3);
-    settle(20);
-    check(dma_beats == b1 + 3, "a host frame was blocked by synsus_rx_engine's back pressure");
-    synsus_tready = 1'b1;
-
-    // ------------------------------------------------------------------ D6
-    banner("D6  a stalled consumer stalls its own side and loses nothing");
-    b0 = synsus_beats;
-    synsus_tready = 1'b0;
-    fork
-        send_frame(SYNSUS_ET, 16'h0000, 4);
-        begin settle(12); @(negedge clk); synsus_tready = 1'b1; end
-    join
-    settle(6);
-    check(synsus_beats == b0 + 4, "beats were lost while the Synsus consumer was stalled");
-    check(lost_beats == 0,     "a beat vanished under back pressure");
 
     // ------------------------------------------------------------------ D7
     banner("D7  a stalled host never stalls the source; Synsus flows; the host loses whole frames only");

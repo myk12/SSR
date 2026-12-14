@@ -7,16 +7,12 @@
  *
  * The cases this module exists to survive - the ring filling because PCIe fell
  * behind the wire, a frame that synsus_rx_engine declares bad after its beats are
- * already written, a header-only frame that must occupy no slot - cannot be
+ * already written, a slot still being read when the wire wants it - cannot be
  * produced on demand from a three-node loop. So the bench drives the synsus_rx_engine
- * interface by hand and reads the staged bytes back through the same DMA read
- * port the real engine uses, so the slot ADDRESS is under test and not just the
- * bytes.
- *
- * S7 is a regression test, not a feature test: a beat counter sized
- * $clog2(SLOT_BEATS) wraps to zero on a frame that fills the slot exactly, and
- * the length cross-check then fires on every full-size frame. That bug is
- * invisible unless a test sends a frame of exactly PAY_SLOT_BYTES.
+ * interface by hand, within that engine's contract (the stage's banner, WHAT
+ * synsus_rx_engine PROMISES), and reads the staged bytes back through the same
+ * DMA read port the real engine uses, so the slot ADDRESS is under test and not
+ * just the bytes.
  */
 
 module tb_synsus_fragment_stage;
@@ -34,8 +30,6 @@ localparam integer DMA_LEN_WIDTH   = 16;
 localparam integer PAY_SLOT_BYTES  = 1024;
 localparam integer PAY_SLOT_COUNT  = 4;
 localparam integer SLOT_PTR_W      = 2;
-// One "page" for the bench. Kept small so the arithmetic is readable; the real
-// build uses 4096, which is where the whole point of the layout comes from.
 
 localparam integer BEAT_BYTES      = RAM_SEG_BE;                 // 64: a beat is one segment
 localparam integer BEAT_MASK       = (1 << (RAM_ADDR_WIDTH-6)) - 1;
@@ -43,8 +37,7 @@ localparam integer SLOT_BEATS      = PAY_SLOT_BYTES/BEAT_BYTES;  // 16
 localparam integer SLOT_ADDR_SHIFT = 10;                         // clog2(1024)
 
 // Beat 0 of a slot is the frame header, so a fragment's payload gets one beat
-// fewer than the slot holds. In the real build the protocol caps a fragment at
-// SYNSUS_FRAG_BYTES well below this; here it is the physical limit being tested.
+// fewer than the slot holds: SYNSUS_FRAG_BYTES.
 localparam integer PAY_MAX   = (SLOT_BEATS-1)*BEAT_BYTES;        // 960
 localparam integer HDR_BYTES = BEAT_BYTES;                       // 64
 
@@ -69,9 +62,7 @@ reg  [15:0]  pl_frag     = 16'd0;
 reg  [DW-1:0] pl_hdr     = {DW{1'b0}};
 reg          pl_valid    = 1'b0;
 reg  [DW-1:0] pl_data    = {DW{1'b0}};
-wire         pl_ready;
 reg          pl_commit   = 1'b0;
-reg          pl_drop     = 1'b0;
 
 wire                      head_valid;
 wire [RAM_ADDR_WIDTH-1:0] head_addr;
@@ -83,23 +74,6 @@ reg                       head_pop = 1'b0;
 reg                       desc_done = 1'b0;
 
 wire [31:0] n_push, n_full;
-// The stage keeps one flag per fault (FAULT bits 3..5); the bench counts the
-// events itself, from the stage's own pulses, and checks each flag against
-// "count != 0" on every cycle.
-wire        f_oversize, f_overlap, f_mismatch;
-reg  [31:0] n_oversize = 0, n_overlap = 0, n_mismatch = 0;
-always @(posedge clk) if (!rst) begin
-    if (dut.i_pl_sof && dut.sof_oversize) n_oversize <= n_oversize + 1;
-    if (dut.i_pl_sof && dut.sof_overlap)  n_overlap  <= n_overlap + 1;
-    if (dut.len_mismatch)                 n_mismatch <= n_mismatch + 1;
-end
-always @(negedge clk) if (!rst)
-    if (f_oversize !== (n_oversize != 0) || f_overlap !== (n_overlap != 0) || f_mismatch !== (n_mismatch != 0)) begin
-        $display("  FAIL: a fault flag disagrees with its event count (%b%b%b vs %0d %0d %0d)",
-                 f_oversize, f_overlap, f_mismatch, n_oversize, n_overlap, n_mismatch);
-        $finish;
-    end
-
 reg  [RAM_SEG_COUNT*RAM_SEG_AW-1:0] rd_cmd_addr  = 0;
 reg  [RAM_SEG_COUNT-1:0]            rd_cmd_valid = 0;
 wire [RAM_SEG_COUNT-1:0]            rd_cmd_ready;
@@ -130,9 +104,7 @@ synsus_fragment_stage #(
     .i_pl_hdr_data (pl_hdr),
     .i_pl_valid    (pl_valid),
     .i_pl_data     (pl_data),
-    .o_pl_ready    (pl_ready),
     .i_pl_commit   (pl_commit),
-    .i_pl_drop     (pl_drop),
 
     .o_head_valid    (head_valid),
     .o_head_addr     (head_addr),
@@ -145,9 +117,6 @@ synsus_fragment_stage #(
 
     .o_push_count         (n_push),
     .o_full_count         (n_full),
-    .o_oversize_seen      (f_oversize),
-    .o_overlap_seen       (f_overlap),
-    .o_len_mismatch_seen  (f_mismatch),
 
     .dma_ram_rd_cmd_addr   (rd_cmd_addr),
     .dma_ram_rd_cmd_valid  (rd_cmd_valid),
@@ -177,11 +146,6 @@ begin
     $display("---- %0s", msg);
 end
 endtask
-
-// o_pl_ready must never fall. Nothing may hold the wire side off; the whole
-// degradation story depends on it. Checked continuously, not in one test.
-integer ready_low = 0;
-always @(posedge clk) if (!rst && !pl_ready) ready_low = ready_low + 1;
 
 // ---------------------------------------------------------------- drivers
 function [DW-1:0] beat_pattern(input [7:0] node, input [63:0] round, input integer b);
@@ -213,19 +177,14 @@ end
 endfunction
 
 // One frame, exactly as synsus_rx_engine presents it - and THIS IS THE PART THAT
-// MATTERS: sof is on the SAME cycle as beat 0. synsus_rx_engine registers sof off the
-// header beat, so by the time it is high the bus has moved on to the first
-// payload beat. An earlier version of this task drove sof a cycle early, on a
-// bus with nothing on it, which matched a comment in synsus_fragment_stage and not the
-// module - and the stage's one write port silently lost beat 0 of every frame
-// in the real wiring while this bench said everything was fine.
+// MATTERS: sof is on the SAME cycle as the first payload beat. synsus_rx_engine
+// registers sof off the header beat, so by the time it is high the bus has
+// moved on to the first payload beat. A bench that drove sof a cycle early, on
+// an empty bus, would hide a stage that loses that beat.
 //
 // The verdict lands the cycle after the last beat, with nothing on the bus.
-// That too is synsus_rx_engine's timing, and synsus_fragment_stage writes the header into
-// exactly that gap.
-//
-// A zero-length frame raises sof with no beat and the verdict on the same
-// cycle; synsus_rx_engine no longer produces one, but the stage must still not choke.
+// That too is synsus_rx_engine's timing, and synsus_fragment_stage writes the
+// header into exactly that gap. len is 1 .. PAY_MAX: the engine sends no other.
 task send_frag(input [7:0] node, input [63:0] round, input integer len,
                input integer frag_idx, input integer frag_count, input verdict_ok);
     integer nb, b;
@@ -239,23 +198,15 @@ begin
     pl_len      = len[15:0];
     pl_frag     = frag_idx[15:0];
     pl_hdr      = hdr_pattern(node, round, len[15:0], frag_idx[15:0], frag_count[15:0]);
-    if (nb == 0) begin
-        pl_commit = verdict_ok;
-        pl_drop   = !verdict_ok;
-    end else begin
-        pl_valid = 1'b1;                       // beat 0, coincident with sof
-        pl_data  = beat_pattern(node, round, 0);
-    end
+    pl_valid    = 1'b1;                        // payload beat 0, coincident with sof
+    pl_data     = beat_pattern(node, round, 0);
     @(posedge clk);
     @(negedge clk);
     pl_sof    = 1'b0;
-    pl_commit = 1'b0;
-    pl_drop   = 1'b0;
 
     // The sideband stays as it was at sof until the next frame's: that is
     // synsus_rx_engine's contract (its tag and header registers load only on a
-    // payload header), and the stage reads them at the commit (rev111). Until
-    // rev110p this bench poisoned them after sof, for a stage that latched them.
+    // payload header), and the stage reads them at the commit.
 
     for (b = 1; b < nb; b = b + 1) begin
         pl_valid = 1'b1;
@@ -265,14 +216,11 @@ begin
     end
     pl_valid = 1'b0;
 
-    if (nb != 0) begin
-        pl_commit = verdict_ok;
-        pl_drop   = !verdict_ok;
-        @(posedge clk);
-        @(negedge clk);
-        pl_commit = 1'b0;
-        pl_drop   = 1'b0;
-    end
+    // A frame the engine refuses mid-way simply gets no commit.
+    pl_commit = verdict_ok;
+    @(posedge clk);
+    @(negedge clk);
+    pl_commit = 1'b0;
 end
 endtask
 
@@ -293,11 +241,11 @@ endtask
 // This model does the same, and it is the part of the bench that gives the
 // release-on-completion rule something to fail against. Every pop is queued
 // with the RAM beats it named AND a snapshot of what those beats held at the
-// moment of issue. Completion happens later - immediately by default, so the
-// older tests run as they always did, or held back until engine_drain when
-// eng_hold is set - and at completion the beats are read AGAIN and compared to
-// the snapshot. A stage that released the slot on the pop would have let the
-// wire overwrite those beats in between, and this is where that shows up.
+// moment of issue. Completion happens later - immediately by default, or held
+// back until engine_drain when eng_hold is set - and at completion the beats
+// are read AGAIN and compared to the snapshot. A stage that released the slot
+// on the pop would have let the wire overwrite those beats in between, and
+// this is where that shows up.
 localparam integer EQ_DEPTH = 32;
 localparam integer EQ_ROWS  = SLOT_BEATS;
 reg                  eng_hold = 1'b0;
@@ -419,7 +367,7 @@ end
 // ---------------------------------------------------------------- tests
 reg [DW-1:0] got;
 integer i, b, bad;
-reg [31:0] base_push, base_full, base_over, base_mis;
+reg [31:0] base_push, base_full;
 integer guard;
 
 initial begin : main
@@ -500,9 +448,9 @@ initial begin : main
     repeat (2) @(posedge clk);
 
     // ------------------------------------------------------------------ S4
-    banner("S4  i_pl_drop: the beats are written but the slot is never pushed");
+    banner("S4  no commit: the beats are written but the slot is never pushed");
     base_push = n_push;
-    send_frame(8'd2, 64'd500, 256, 1'b0);       // verdict = drop
+    send_frame(8'd2, 64'd500, 256, 1'b0);       // no commit
     repeat (2) @(posedge clk);
     check(n_push == base_push, "a dropped frame was staged");
     check(!head_valid,         "a dropped frame produced a head slot");
@@ -515,44 +463,13 @@ initial begin : main
     check(head_node  == 8'd3,      "the dropped frame's node id leaked through");
     drain_ring;
 
-    // ------------------------------------------------------------------ S5
-    banner("S5  a header-only frame occupies no slot and is not an error");
-    base_push = n_push;
-    base_over = n_oversize;
-    base_mis  = n_mismatch;
-    send_frame(8'd2, 64'd600, 0, 1'b1);         // sof and commit in one cycle
-    repeat (2) @(posedge clk);
-    check(n_push     == base_push, "a zero-length frame took a slot");
-    check(!head_valid,             "a zero-length frame produced a head slot");
-    check(n_oversize == base_over, "a zero-length frame was called oversize");
-    check(n_mismatch == base_mis,  "a zero-length frame was called a length mismatch");
-
-    // the ring must not be stuck open afterwards
-    send_frame(8'd2, 64'd601, 64, 1'b1);
-    repeat (2) @(posedge clk);
-    check(n_push == base_push + 1, "the ring was left open by a header-only frame");
-    check(n_overlap == 32'd0,      "a header-only frame was seen as an overlap");
-    drain_ring;
-
-    // ------------------------------------------------------------------ S6
-    banner("S6  a frame longer than a slot is refused, not truncated into the next slot");
-    base_push = n_push;
-    base_over = n_oversize;
-    send_frame(8'd1, 64'd700, PAY_MAX + BEAT_BYTES, 1'b1);
-    repeat (2) @(posedge clk);
-    check(n_oversize == base_over + 1, "an oversize frame was not counted");
-    check(n_push     == base_push,     "an oversize frame was staged");
-    check(!head_valid,                 "an oversize frame produced a head slot");
-
     // ------------------------------------------------------------------ S7
-    banner("S7  REGRESSION: a fragment that fills the slot exactly is not a length mismatch");
-    base_mis  = n_mismatch;
+    banner("S7  a fragment that fills the slot exactly lands whole");
     base_push = n_push;
     send_frame(8'd2, 64'd800, PAY_MAX, 1'b1);
     repeat (2) @(posedge clk);
     check(n_push     == base_push + 1, "a full-size fragment was refused");
     check(head_len   == PAY_SLOT_BYTES[15:0], "a full-size fragment's descriptor is the whole slot");
-    check(n_mismatch == base_mis,      "a full-size fragment tripped the length cross-check (beat counter wrapped?)");
 
     bad = 0;
     for (b = 0; b < SLOT_BEATS-1; b = b + 1) begin
@@ -587,30 +504,7 @@ initial begin : main
     check(head_len  == 16'd64 + 16'd100,       "a short final fragment moves a short page - header plus 100");
     pop_head; repeat (1) @(posedge clk);
     check(!head_valid, "the ring did not empty after three fragments");
-    check(n_mismatch == 32'd0, "a fragment tripped the length cross-check");
     drain_ring;
-
-    // ------------------------------------------------------------------ S8
-    banner("S8  a second sof before a verdict is counted, not silently accepted");
-    check(n_overlap == 32'd0, "an overlap was reported before one was created");
-    @(negedge clk);
-    pl_sof = 1'b1; pl_node_id = 8'd1; pl_round_id = 64'd900; pl_len = 16'd128;
-    @(posedge clk); @(negedge clk);
-    pl_sof = 1'b1; pl_node_id = 8'd2; pl_round_id = 64'd901; pl_len = 16'd128;
-    @(posedge clk); @(negedge clk);
-    pl_sof = 1'b0;
-    pl_commit = 1'b1; @(posedge clk); @(negedge clk); pl_commit = 1'b0;
-    repeat (2) @(posedge clk);
-    check(n_overlap == 32'd1, "a sof arriving while a frame was open was not counted");
-    // The second sof declared 128 bytes and then no beats arrived, so the
-    // length cross-check must fire too. Asserted explicitly so the non-zero
-    // len_mismatch in the summary is accounted for rather than lurking.
-    check(n_mismatch == 32'd1, "the overlapping frame's beats/length disagreement was missed");
-    drain_ring;
-
-    // ------------------------------------------------------------------ S9
-    banner("S9  the wire side was never held off");
-    check(ready_low == 0, "o_pl_ready fell - the stage back-pressured synsus_rx_engine");
 
     // ------------------------------------------------------------------ S11
     banner("S11 a slot is held until the DMA engine has FINISHED reading it");
@@ -665,8 +559,7 @@ initial begin : main
     $display("");
     $display("================================================================");
     $display("  tb_synsus_fragment_stage: %0d checks, %0d failures", checks, errors);
-    $display("  push=%0d full=%0d oversize=%0d overlap=%0d len_mismatch=%0d",
-             n_push, n_full, n_oversize, n_overlap, n_mismatch);
+    $display("  push=%0d full=%0d", n_push, n_full);
     if (errors == 0) $display("  \033[32mPASS\033[0m");
     else             $display("  \033[31mFAIL\033[0m");
     $display("================================================================");

@@ -8,8 +8,8 @@
  *
  * WHY THIS BENCH EXISTS
  *   The record is the host's permission to read pages that were DMA'd
- *   speculatively. A record that overtakes its pages, or names a page that
- *   failed, or lands in the wrong ring entry, is a silent data fault on the
+ *   speculatively. A record that overtakes its pages, or claims other counts
+ *   than the decision's, or lands in the wrong ring entry, is a silent data fault on the
  *   host that no counter here would show. So the bench is a DMA engine model
  *   that fetches the record through the RAM read port exactly as Corundum's
  *   would, and checks every byte of what it fetched.
@@ -18,10 +18,11 @@
  *   fence_open = 1'b1                                   V2 fails (record before the pages)
  *   be64 -> identity                                    V1 fails (byte order)
  *   seq_reg not incremented                             V3 fails (all records at entry 0)
- *   ring_addr: whole seq, not seq mod D                 V8 fails (falls off the ring)
+ *   ring_addr: whole seq, not its low bits              V8 fails (falls off the ring)
  *   q_full = 1'b0                                       V4 fails (overflow never counted)
  *   cpl_hit = 1'b1                                      V6 fails (the next record does not wait)
- *   present_set <= i_q_present without the hit gate     V7 fails
+ *   commit frag_count from i_q_frag_count, not head_cnt V7 fails (counts read when built)
+ *   hold_cnt: drop "- pop_hold"                         V14, V15 fail (the hold never ends)
  *   S_IDLE: drop the i_enable term                      V9 fails
  *   read port: gs*RAM_SEG_DATA_WIDTH -> 0               V1 fails (segment 1 never answers)
  */
@@ -87,8 +88,6 @@ function [31:0] own_of(input [63:0] round); own_of = 32'hC0DE_0000 + round[15:0]
 reg  [UNIT_COUNT-1:0] unit_idle = {UNIT_COUNT{1'b1}};
 
 wire [63:0]  q_round;
-reg          q_hit = 1'b1;
-reg  [7:0]   q_present = 8'd0;
 reg  [127:0] q_frag = 128'd0;
 
 wire [63:0]  desc_addr;
@@ -112,12 +111,13 @@ reg  [SEG_COUNT-1:0]        rd_resp_ready = {SEG_COUNT{1'b1}};
 
 wire [63:0] seq;
 // the four probe stamps: the PHC at the commit, and what the core, the
-// tracker and the payload writer report for the round
+// tracker and the fragment writer report for the round
 reg  [47:0] ptp_tod    = {16'd9, 32'd123_456_789};
 reg  [31:0] last_ctrl  = 32'h8000_0303;
 reg  [31:0] last_frag  = 32'h8000_0202;
 reg  [31:0] landed     = 32'h8000_0101;
-wire [31:0] record_count, overflow_count, stale_count;
+wire [31:0] overflow_count;
+wire [31:0] record_count = seq[31:0];
 
 synsus_verdict_dma_writer #(
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH), .DMA_LEN_WIDTH(DMA_LEN_WIDTH), .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
@@ -135,9 +135,8 @@ synsus_verdict_dma_writer #(
     .i_commit_own_first(commit_own), .i_event_own_first(ev_own_first), .i_event_own_counts(ev_own_counts),
     .o_head_kind(head_kind), .o_head_reason(head_reason), .o_head_round_id(head_round), .o_hold(hold),
     .i_commit_last_ctrl_ts(last_ctrl),
-    .i_unit_idle(unit_idle),
-    .o_q_round_id(q_round), .i_q_hit(q_hit), .i_q_present(q_present), .i_q_frag_count(q_frag),
-    .i_q_last_frag_ts(last_frag), .i_q_landed_ts(landed),
+    .i_unit_idle(unit_idle), .i_landed_ts(landed),
+    .o_q_round_id(q_round), .i_q_frag_count(q_frag), .i_q_last_frag_ts(last_frag),
     .m_axis_dma_write_desc_dma_addr(desc_addr), .m_axis_dma_write_desc_ram_sel(desc_ram_sel),
     .m_axis_dma_write_desc_ram_addr(desc_ram_addr), .m_axis_dma_write_desc_len(desc_len),
     .m_axis_dma_write_desc_tag(desc_tag), .m_axis_dma_write_desc_valid(desc_valid),
@@ -145,8 +144,7 @@ synsus_verdict_dma_writer #(
     .s_axis_dma_write_desc_status_valid(cpl_valid),
     .dma_ram_rd_cmd_addr(rd_addr), .dma_ram_rd_cmd_valid(rd_valid), .dma_ram_rd_cmd_ready(rd_ready),
     .dma_ram_rd_resp_data(rd_data), .dma_ram_rd_resp_valid(rd_resp_valid), .dma_ram_rd_resp_ready(rd_resp_ready),
-    .o_seq(seq), .o_record_count(record_count),
-    .o_overflow_count(overflow_count), .o_stale_count(stale_count)
+    .o_seq(seq), .o_overflow_count(overflow_count)
 );
 
 // ---------------------------------------------------------------- engine model
@@ -270,8 +268,8 @@ begin
     check(got_record[SYNSUSV_OFF_OWN_FIRST*8 +: 32] == be32(own_of(round)),
           "record: own_first, the one taken with the decision, big-endian");
     check(got_record[SYNSUSV_OFF_DECIDE_TS*8    +: 32] == be32({2'b10, ptp_tod[29:0]}), "record: decide_ts, the PHC at the commit, as a stamp");
-    check(got_record[SYNSUSV_OFF_LANDED_TS*8    +: 32] == be32(landed),    "record: landed_ts, the payload writer's");
-    check(got_record[SYNSUSV_OFF_LAST_FRAG_TS*8 +: 32] == (q_hit ? be32(last_frag) : 32'd0), "record: last_frag_ts, the tracker's (0 when it misses)");
+    check(got_record[SYNSUSV_OFF_LANDED_TS*8    +: 32] == be32(landed),    "record: landed_ts, the fragment writer's");
+    check(got_record[SYNSUSV_OFF_LAST_FRAG_TS*8 +: 32] == be32(last_frag), "record: last_frag_ts, the tracker's at the commit");
     check(got_record[SYNSUSV_OFF_LAST_CTRL_TS*8 +: 32] == be32(last_ctrl), "record: last_ctrl_ts, the core's at the commit");
     check(got_record[SYNSUSV_OFF_RESERVED*8 +: SYNSUSV_RESERVED_BYTES*8] == 0, "record: reserved bytes are zero");
     check(got_record[SYNSUSV_OFF_KIND*8 +: 8] == SYNSUSV_KIND_COMMIT && got_record[SYNSUSV_OFF_REASON*8 +: 8] == 8'd0,
@@ -285,31 +283,29 @@ initial begin
     repeat (2) @(posedge clk);
 
     $display("---- V1  one decision, fence open: one record, every byte in place");
-    q_hit = 1; q_present = 8'b011; q_frag = {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd7, 16'd2, 16'd0};
+    q_frag = {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd7, 16'd2, 16'd0};
     commit(64'd10, 8'b011);
     wait_desc(1);
     check(got_addr == BASE, "record 0 goes to ring entry 0");
     check(got_len == 16'd64 && got_sel == RAM_SEL && got_tag == TAG, "len 64, our ram_sel, our tag");
     check(q_round == 64'd10, "the tracker was asked about the committed round");
     fetch_record;
-    check_record(64'd10, 64'd0, 8'b011, 8'b011, q_frag);
+    check_record(64'd10, 64'd0, 8'b011, 8'b111, q_frag);   // present: every member
     check(record_count == 32'd0 && seq == 64'd0, "nothing is counted until the completion");
     complete(TAG, 4'd0);
     check(record_count == 32'd1 && seq == 64'd1, "one record, seq 1");
 
     $display("---- V2  the fence: no record while the round's pages are in flight");
     unit_idle[11 % UNIT_COUNT] = 1'b0;
-    q_present = 8'b001;                       // what the tracker says at commit time
     commit(64'd11, 8'b111);
     repeat (20) @(posedge clk); #1;
     check(desc_seen == 1, "no descriptor while the unit is busy");
-    check(q_round == 64'd11, "the head round is being asked about meanwhile");
-    q_present = 8'b111;                       // the last page lands, then the fence opens
+    check(head_round == 64'd11, "the head round goes to the fragment writer for landed_ts meanwhile");
     @(negedge clk); unit_idle[11 % UNIT_COUNT] = 1'b1;
     wait_desc(2);
     check(got_addr == BASE + 64, "record 1 goes to ring entry 1");
     fetch_record;
-    check_record(64'd11, 64'd1, 8'b111, 8'b111, q_frag);   // present as of the fence, not the commit
+    check_record(64'd11, 64'd1, 8'b111, 8'b111, q_frag);
     complete(TAG, 4'd0);
 
     $display("---- V3  decisions queue up and go out in order, one at a time");
@@ -347,7 +343,6 @@ initial begin
     repeat (10) @(posedge clk); #1;
     check(desc_seen == 9 && record_count == 32'd9, "exactly four records for four queued decisions");
 
-    // (V5, a DMA error, is gone: Corundum's write engine reports none, rev111)
     $display("---- V5  a completion counts the record and advances seq");
     commit(64'd30, 8'b111);
     wait_desc(10);
@@ -355,8 +350,6 @@ initial begin
     complete(TAG, 4'd0);
     check(record_count == 32'd10 && seq == 64'd10, "record counted, seq advanced");
 
-    // (until rev110p also: a completion with another tag is not ours. The
-    // control DMA carries only these records, so there is no other tag.)
     $display("---- V6  the next record waits for the completion");
     commit(64'd31, 8'b111);
     wait_desc(11);
@@ -370,15 +363,20 @@ initial begin
     check(record_count == 32'd11, "the real completion does");
     wait_desc(12); fetch_record; complete(TAG, 4'd0);
 
-    $display("---- V7  a round the tracker no longer holds: nobody present, counts zero");
-    q_hit = 0;
+    $display("---- V7  the counts are the decision's: taken with the commit, not when the record is built");
+    // The fence holds the record back while the tracker moves on (it drops
+    // the round once R + P_ROUND_DEPTH opens, and then answers zeros).
+    unit_idle[40 % UNIT_COUNT] = 1'b0;
+    q_frag = {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd4, 16'd6, 16'd1};
     commit(64'd40, 8'b111);
+    @(negedge clk); q_frag = 128'd0; last_frag = 32'd0;
+    repeat (10) @(posedge clk);
+    @(negedge clk); unit_idle[40 % UNIT_COUNT] = 1'b1;
     wait_desc(13);
     fetch_record;
-    check_record(64'd40, 64'd12, 8'b111, 8'd0, 128'd0);
-    check(stale_count == 32'd1, "counted as stale");
+    last_frag = 32'h8000_0202;
+    check_record(64'd40, 64'd12, 8'b111, 8'b111, {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd4, 16'd6, 16'd1});
     complete(TAG, 4'd0);
-    q_hit = 1;
 
     $display("---- V9  disabled: decisions wait in the queue, nothing is issued");
     enable = 1'b0;
@@ -408,12 +406,11 @@ initial begin
 
     $display("---- V11 a node outside the compared sound set reads 0, whatever the tracker counted");
     // Node 1 was dropped before this round; two of its fragments landed
-    // anyway before the evaluation dropped it (docs/count_ack.md section 11).
+    // anyway before the evaluation dropped it.
     // The decision compared under {0, 2}, so the record must say 0 for node 1
     // - and must say it for the set queued WITH the decision, not whatever the
     // port shows when the fence finally opens.
     unit_idle[60 % UNIT_COUNT] = 1'b0;
-    q_present = 8'b111;
     q_frag = {16'd0,16'd0,16'd0,16'd0,16'd0, 16'd3, 16'd2, 16'd5};
     commit_used = 8'b101;
     commit(64'd60, 8'b101);

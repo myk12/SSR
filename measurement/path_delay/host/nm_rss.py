@@ -4,7 +4,7 @@
   nm_rss.py SRC_IP DST_IP SPORT DPORT [--queues 48] [--table 256] [--load 8]
 
 Corundum spreads received frames by the Toeplitz hash of (src IP, dst IP, src port, dst port) with the fixed
-Microsoft key (fpga/common/rtl/mqnic_ingress.v) through a 256-entry indirection table; mqnic's default table maps
+Microsoft key (Corundum's fpga/common/rtl/mqnic_ingress.v) through a 256-entry indirection table; mqnic's default table maps
 entry i to queue i % 48, and p2's receive queue q interrupts on the card's vector q. A load that reaches the host
 (iperf's frames past the congested switch queue) would share the measured flow's queue, interrupt and core, and
 by default its other queues' interrupts sit on the cores nmhost is pinned to. So: the measured flow's entry m keeps

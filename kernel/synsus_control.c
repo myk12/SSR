@@ -5,8 +5,9 @@
  *   ioctls   what a program does: configure the cluster and the round,
  *            enable / activate / disable / reboot the core, the watchdog,
  *            read the status and the counters, recover the proposal ring,
- *            delivery and read() / write() modes, the read() cursor (synsus_uapi.h)
- *   sysfs    what a person does at the shell: identity, core_status, fault,
+ *            read() / write() modes, the read() cursor, post an outcome
+ *            (synsus_uapi.h)
+ *   sysfs    what a person does at the shell: identity, core_status,
  *            counters, scratch
  *
  * Nothing here decides anything. Run ids and membership come from the
@@ -79,14 +80,12 @@ static int synsus_ioc_enable(struct mqnic_app_synsus *synsus)
 	return ret;
 }
 
-/* The cluster and the round, from synsusd, into the 0x040 block: the core is
- * disabled first because the block refuses writes otherwise. The rings were
- * allocated at their largest at probe; CONFIGURE only cuts them as synsusd's
- * geometry says (docs/rev104.md 2) and refuses a cut that does not fit.
- * Nothing is reallocated, so a process that has the rings mapped keeps valid
- * mappings (rev103 reallocated here when N changed, but compared a size
- * nothing recomputed, so the branch never ran - and had it run, it would have
- * freed pages still mapped). Held off proposing and reading meanwhile. */
+/* The cluster and the round, from the control plane, into the 0x040 block:
+ * the core is disabled first because the block refuses writes otherwise. The
+ * rings were allocated at their largest at probe; CONFIGURE only cuts them as
+ * the geometry says and refuses a cut that does not fit. Nothing is
+ * reallocated, so a process that has the rings mapped keeps valid mappings.
+ * Held off proposing and reading meanwhile. */
 static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *uarg)
 {
 	struct synsus_info *inf = &synsus->info;
@@ -97,7 +96,7 @@ static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *ua
 
 	if (copy_from_user(&c, uarg, sizeof(c)))
 		return -EFAULT;
-	if (c.node_count < 1 || c.node_count > inf->node_count_max ||
+	if (c.node_count < 1 || c.node_count > inf->node_count_max || c.node_id >= c.node_count ||
 	    c.region_shift < SYNSUS_PAGE_SHIFT || c.region_shift > inf->region_shift_max ||
 	    c.pay_depth_log2 > inf->pay_depth_log2_max ||
 	    (((u64)c.node_count << c.region_shift) << c.pay_depth_log2) > inf->pay_ring_bytes ||
@@ -109,7 +108,9 @@ static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *ua
 	mutex_lock(&synsus->prop_lock);
 	mutex_lock(&synsus->read_lock);
 	mutex_lock(&synsus->lock);
-	synsus_core_stop(synsus);
+	ret = synsus_core_stop(synsus);
+	if (ret)
+		goto unlock;
 	/* CFG_PAY_GEOMETRY moves every page's address: it takes a write only
 	 * with payload delivery off. The core is off, so nothing is arriving. */
 	dlv = synsus_readl(synsus, SYNSUS_REG_DLV_CONTROL);
@@ -124,7 +125,7 @@ static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *ua
 	synsus_writel(synsus, SYNSUS_REG_CFG_CTRL_DEADLINE_NS, c.ctrl_deadline_ns);
 	synsus_writel(synsus, SYNSUS_REG_CFG_PAY_CUTOFF_NS, c.pay_cutoff_ns);
 	synsus_writel(synsus, SYNSUS_REG_CFG_PACE_PERIOD, c.pace_period);
-	synsus_writel(synsus, SYNSUS_REG_CFG_PAY_GAP, c.pay_gap);
+	synsus_writel(synsus, SYNSUS_REG_CFG_PAY_START_NS, c.pay_start_ns);
 	synsus_writel(synsus, SYNSUS_REG_CFG_FRAGS_PER_ROUND, c.frags_per_round);
 	synsus_writel(synsus, SYNSUS_REG_CFG_PROBE, c.probe);
 	synsus_writel(synsus, SYNSUS_REG_CFG_PIPE_DEPTH, c.pipe_depth);
@@ -134,7 +135,9 @@ static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *ua
 	synsus_writel(synsus, SYNSUS_REG_CFG_PAY_GEOMETRY, c.region_shift | (c.pay_depth_log2 << 8));
 
 	/* The proposal ring's depth moves every entry's address too: empty it
-	 * first (a flush: the consumer jumps to the producer), then the depth. */
+	 * first (a flush: the consumer jumps to the producer), then the depth.
+	 * Every entry is the writer's again: an entry still undecided would be
+	 * found at the wrong address now. */
 	synsus_writel(synsus, SYNSUS_REG_PROP_CONTROL, SYNSUS_PROP_CTRL_ENABLE | SYNSUS_PROP_CTRL_FLUSH);
 	deadline = jiffies + HZ;
 	while (synsus_readl(synsus, SYNSUS_REG_PROP_STATUS) & SYNSUS_PROP_STATUS_PENDING) {
@@ -148,6 +151,7 @@ static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *ua
 		synsus_writel(synsus, SYNSUS_REG_PROP_DEPTH_LOG2, c.prop_depth_log2);
 		inf->prop_depth_log2 = c.prop_depth_log2;
 		synsus_datapath_follow_producer(synsus);
+		WRITE_ONCE(synsus->own_free, synsus->producer);
 	}
 	synsus_writel(synsus, SYNSUS_REG_DLV_CONTROL, dlv);
 	if (!ret)
@@ -157,10 +161,11 @@ static int synsus_ioc_configure(struct mqnic_app_synsus *synsus, void __user *ua
 		ret = -EIO;
 	}
 	if (!ret && (inf->region_shift != c.region_shift || inf->pay_depth_log2 != c.pay_depth_log2)) {
-		dev_err(synsus->dev, "CFG_PAY_GEOMETRY did not take: GEOMETRY says 2^%u / 2^%u\n",
+		dev_err(synsus->dev, "CFG_PAY_GEOMETRY did not take: reads 2^%u / 2^%u\n",
 			inf->region_shift, inf->pay_depth_log2);
 		ret = -EIO;
 	}
+unlock:
 	mutex_unlock(&synsus->lock);
 	mutex_unlock(&synsus->read_lock);
 	mutex_unlock(&synsus->prop_lock);
@@ -186,8 +191,8 @@ static int synsus_ioc_activate(struct mqnic_app_synsus *synsus, void __user *uar
 	if (eff) {
 		/* The D rounds before E are kept free of payload only if the activation
 		 * is pending when the first of them opens; one more round of margin for
-		 * the writes below (D = CFG_PIPE_DEPTH, docs/pipeline.md). A control plane whose commit arrived this late retries with
-		 * a later E (count_ack.md 12). CUR_ROUND reads 0 while the core is
+		 * the writes below (D = CFG_PIPE_DEPTH). A control plane refused here
+		 * retries with a later E. CUR_ROUND reads 0 while the core is
 		 * disabled, which passes: nothing is on the wire then. */
 		u64 cur = synsus_readq_pair(synsus, SYNSUS_REG_CUR_ROUND_LO);
 
@@ -209,10 +214,10 @@ static int synsus_ioc_activate(struct mqnic_app_synsus *synsus, void __user *uar
 	synsus_writel(synsus, SYNSUS_REG_CFG_EFF_ROUND_HI, upper_32_bits(eff));
 	synsus_writel(synsus, SYNSUS_REG_CORE_CONTROL, SYNSUS_CORE_CTRL_ENABLE | SYNSUS_CORE_CTRL_ACTIVATE);
 	mutex_unlock(&synsus->lock);
-	/* dev_dbg, not dev_info: the lab hosts have a 115200-baud serial console
-	 * at loglevel 7, and an info line there is ~9 ms with this CPU stuck in
-	 * it - on the recovery's critical path, and long enough to starve the
-	 * watchdog's kick thread into a leave (2026-10-08) */
+	/* dev_dbg, not dev_info: an activation is on the recovery's critical
+	 * path, and a line on a slow serial console holds this CPU for
+	 * milliseconds - long enough to starve the control plane's watchdog
+	 * kicks into a leave. */
 	dev_dbg(synsus->dev, "activate: run 0x%x membership 0x%02x at round %llu\n",
 		a.run_id, a.membership, eff);
 	return 0;
@@ -220,7 +225,7 @@ static int synsus_ioc_activate(struct mqnic_app_synsus *synsus, void __user *uar
 
 static int synsus_ioc_get_status(struct mqnic_app_synsus *synsus, void __user *uarg)
 {
-	struct synsus_status s;
+	struct synsus_status s = {};       /* the padding too: the whole struct goes to user space */
 	int k;
 
 	mutex_lock(&synsus->lock);
@@ -238,13 +243,11 @@ static int synsus_ioc_get_status(struct mqnic_app_synsus *synsus, void __user *u
 	s.halt_membership = synsus_readl(synsus, SYNSUS_REG_HALT_MEMBERSHIP) & 0xff;
 	s.halt_sound_set = synsus_readl(synsus, SYNSUS_REG_HALT_SOUND_SET) & 0xffff;
 	s.halt_self_ack = synsus_readq_pair(synsus, SYNSUS_REG_HALT_SELF_ACK_LO);
-	s.fault = synsus_readl(synsus, SYNSUS_REG_FAULT);
 	s.prop_status = synsus_readl(synsus, SYNSUS_REG_PROP_STATUS);
 	s.prop_producer = synsus_readl(synsus, SYNSUS_REG_PROP_PRODUCER);
 	s.prop_consumer = synsus_readl(synsus, SYNSUS_REG_PROP_CONSUMER);
 	s.dlv_status = synsus_readl(synsus, SYNSUS_REG_DLV_STATUS);
 	s.seq = synsus_readq_pair(synsus, SYNSUS_REG_SEQ_LO);
-	/* the probes are ns only since RB 0xA00 (no HI word): sec reads as 0 */
 	s.tx_ctrl_tod = synsus_readl(synsus, SYNSUS_REG_TX_CTRL_TOD_LO);
 	s.tx_mac_tod = synsus_readl(synsus, SYNSUS_REG_TX_MAC_TOD_LO);
 	for (k = 0; k < 8; k++) {
@@ -273,7 +276,10 @@ static int synsus_ioc_get_counters(struct mqnic_app_synsus *synsus, void __user 
 }
 
 /* FLUSH drops every entry not yet on the wire; CLEAR_ERROR re-reads from the
- * failed entry. Both pulse a bit and wait for the engine to settle. */
+ * failed entry. Both pulse a bit and wait for the engine to settle. Neither
+ * frees an entry for the writer: CLEAR_ERROR sends them all after all, and
+ * what FLUSH dropped is passed by the next commit or join record (their
+ * own_first is the NIC's next entry). */
 static int synsus_ioc_prop_recover(struct mqnic_app_synsus *synsus, u32 bit)
 {
 	unsigned long deadline = jiffies + HZ;
@@ -289,23 +295,12 @@ static int synsus_ioc_prop_recover(struct mqnic_app_synsus *synsus, u32 bit)
 		}
 		usleep_range(5, 20);
 	}
-	synsus_datapath_follow_producer(synsus);
+	if (bit == SYNSUS_PROP_CTRL_FLUSH)
+		synsus_datapath_follow_producer(synsus);
 out:
 	mutex_unlock(&synsus->lock);
 	mutex_unlock(&synsus->prop_lock);
 	return ret;
-}
-
-static int synsus_ioc_set_delivery(struct mqnic_app_synsus *synsus, void __user *uarg)
-{
-	u32 v;
-
-	if (copy_from_user(&v, uarg, sizeof(v)))
-		return -EFAULT;
-	mutex_lock(&synsus->lock);
-	synsus_writel(synsus, SYNSUS_REG_DLV_CONTROL, v & (SYNSUS_DLV_CTRL_PAYLOAD | SYNSUS_DLV_CTRL_VERDICT));
-	mutex_unlock(&synsus->lock);
-	return 0;
 }
 
 static void synsus_core_control_reg(struct mqnic_app_synsus *synsus, u32 reg, u32 value)
@@ -360,8 +355,6 @@ long synsus_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return synsus_ioc_prop_recover(synsus, SYNSUS_PROP_CTRL_FLUSH);
 	case SYNSUS_IOC_PROP_CLEAR_ERR:
 		return synsus_ioc_prop_recover(synsus, SYNSUS_PROP_CTRL_CLEAR_ERROR);
-	case SYNSUS_IOC_SET_DELIVERY:
-		return synsus_ioc_set_delivery(synsus, uarg);
 	case SYNSUS_IOC_RESET_CURSOR:
 		synsus_datapath_reset_cursor(synsus);
 		return 0;
@@ -441,18 +434,6 @@ static ssize_t core_status_show(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_RO(core_status);
 
-static ssize_t fault_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct mqnic_app_synsus *synsus = dev_get_drvdata(dev);
-	u32 val;
-
-	mutex_lock(&synsus->lock);
-	val = synsus_readl(synsus, SYNSUS_REG_FAULT);
-	mutex_unlock(&synsus->lock);
-	return sysfs_emit(buf, "0x%08x\n", val);
-}
-static DEVICE_ATTR_RO(fault);
-
 static ssize_t counters_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	static const struct { u32 reg; const char *name; } tbl[] = {
@@ -460,7 +441,7 @@ static ssize_t counters_show(struct device *dev, struct device_attribute *attr, 
 		{ SYNSUS_REG_HALT_COUNT, "halts" }, { SYNSUS_REG_TIME_FAULT_COUNT, "time_faults" },
 		{ SYNSUS_REG_TX_CTRL_FRAMES, "tx_ctrl" }, { SYNSUS_REG_TX_PAY_FRAMES, "tx_pay" },
 		{ SYNSUS_REG_TX_EMPTY, "tx_empty" }, { SYNSUS_REG_TX_OVERRUN, "tx_overrun" },
-		{ SYNSUS_REG_TX_MISSED, "tx_missed" }, { SYNSUS_REG_TX_HOST_FRAMES, "tx_host" },
+		{ SYNSUS_REG_TX_HOST_FRAMES, "tx_host" },
 		{ SYNSUS_REG_RX_FRAMES, "rx_frames" }, { SYNSUS_REG_RX_ACCEPT, "rx_accept" },
 		{ SYNSUS_REG_RX_CTRL, "rx_ctrl" }, { SYNSUS_REG_RX_MALFORMED, "rx_malformed" },
 		{ SYNSUS_REG_RX_CTRL_LATE, "rx_ctrl_late" }, { SYNSUS_REG_RX_WINDOW_DROP, "rx_window_drop" },
@@ -470,10 +451,8 @@ static ssize_t counters_show(struct device *dev, struct device_attribute *attr, 
 		{ SYNSUS_REG_PROP_READS, "prop_reads" }, { SYNSUS_REG_PROP_READ_ERRORS, "prop_read_errors" },
 		{ SYNSUS_REG_STAGE_PUSH, "stage_push" }, { SYNSUS_REG_STAGE_FULL, "stage_full" },
 		{ SYNSUS_REG_PAY_DESC, "pay_desc" }, { SYNSUS_REG_PAY_CPL, "pay_cpl" },
-		{ SYNSUS_REG_PAY_ERR, "pay_err" }, { SYNSUS_REG_PAY_STARVE, "pay_starve" },
-		{ SYNSUS_REG_PRES_LATE, "pres_late" }, { SYNSUS_REG_PRES_ERR, "pres_err" },
-		{ SYNSUS_REG_VERDICT_RECORDS, "verdict_records" }, { SYNSUS_REG_VERDICT_ERR, "verdict_err" },
-		{ SYNSUS_REG_VERDICT_OVERFLOW, "verdict_overflow" }, { SYNSUS_REG_VERDICT_STALE, "verdict_stale" },
+		{ SYNSUS_REG_PAY_STARVE, "pay_starve" }, { SYNSUS_REG_PRES_LATE, "pres_late" },
+		{ SYNSUS_REG_VERDICT_OVERFLOW, "verdict_overflow" },
 	};
 	struct mqnic_app_synsus *synsus = dev_get_drvdata(dev);
 	ssize_t n = 0;
@@ -516,7 +495,6 @@ static DEVICE_ATTR_RW(scratch);
 static struct attribute *synsus_attrs[] = {
 	&dev_attr_identity.attr,
 	&dev_attr_core_status.attr,
-	&dev_attr_fault.attr,
 	&dev_attr_counters.attr,
 	&dev_attr_scratch.attr,
 	NULL,

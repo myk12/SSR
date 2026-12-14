@@ -5,15 +5,14 @@
 /*
  * synsus_probe - where the last control frames were in time, for the host.
  *
- * The latency of one hop is what the round is sized by, and nothing on the
- * board measured it until this. Four instants per hop, every one a ToD on
- * the synchronised PHC so a host can subtract across cards:
+ * The latency of one control frame's hop is what the round is sized by. Four
+ * instants per hop, every one a ToD on the synchronised PHC so a host can
+ * subtract across cards:
  *
  *   TX_CTRL_TOD     our last control frame left synsus_tx_engine
- *   TX_MAC_TOD      the MAC finished sending our last Synsus frame (Corundum's
- *                   transmit completion carries the MAC's timestamp): the
- *                   control frame only if no fragment followed it, since
- *                   fragments carry the same transmit tag
+ *   TX_MAC_TOD      the MAC finished sending it (Corundum's transmit
+ *                   completion carries the MAC's timestamp; synsus_tx_mux
+ *                   passes on the control frame's only, by its tag)
  *   RX_MAC_TOD_k    the MAC finished receiving peer k's last accepted
  *                   control frame (the frame's receive timestamp)
  *   RX_LADDER_TOD_k it reached synsus_rx_engine's ladder
@@ -27,10 +26,9 @@
  * a MAC timestamp is turned into ToD as tod_now - (rel_now - stamp).
  *
  * Every value is the ToD's ns field alone (0..1e9-1), like the payload stamps
- * since rev104 (synsus_packet.vh): the host only ever takes differences of a few
+ * (synsus_packet.vh): the host only ever takes differences of a few
  * microseconds, modulo the round, and the round divides a second, so the
- * seconds add nothing (synsusctl's mod_round). Until rev110p {sec[15:0], ns},
- * with the seconds in each register's HI word (16 x 16 FF and a borrow).
+ * seconds add nothing (synsusctl's mod_round).
  *
  * Off every path: written on the side when a frame is accepted or a
  * completion returns, read only by synsus_csr (0x540).
@@ -47,9 +45,7 @@ module synsus_probe #(
     input  wire [31:0]  i_tod_ns,            // the ToD's ns
     input  wire [31:0]  i_rel_ns,            // the relative clock's ns
 
-    // synsus_tx_engine: our last control frame's departure
-    input  wire [31:0]  i_tx_ctrl_ns,
-    // synsus_tx_mux: a Synsus transmit completion (any Synsus frame), with the MAC timestamp's ns
+    // synsus_tx_mux: our control frame's transmit completion, with the MAC timestamp's ns
     input  wire         i_cpl_pulse,
     input  wire [31:0]  i_cpl_ns,
 
@@ -60,7 +56,6 @@ module synsus_probe #(
     input  wire [31:0]  i_rx_ns,
     input  wire [31:0]  i_rx_pipe,
 
-    output wire [31:0]  o_tx_ctrl_ns,
     output reg  [31:0]  o_tx_mac_ns = 32'd0,
     output wire [8*32-1:0] o_rx_mac_ns,       // peer k at [32k +: 32]
     output wire [8*32-1:0] o_rx_ladder_ns
@@ -85,8 +80,6 @@ initial begin
         rx_ladder[i] = 32'd0;
     end
 end
-
-assign o_tx_ctrl_ns = i_tx_ctrl_ns;
 
 always @(posedge clk) begin
     if (i_cpl_pulse)

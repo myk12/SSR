@@ -25,8 +25,8 @@ module mqnic_app_block #
     // Structural configuration
     //
     // mqnic_core sets every parameter in this list, so the defaults only matter
-    // to a bench that instantiates the block on its own. They are the AU200
-    // build's values (docs/au200_parameters.md).
+    // when the block is instantiated on its own. They are the AU200 build's
+    // values.
     parameter IF_COUNT = 2,
     parameter PORTS_PER_IF = 1,
     parameter SCHED_PER_IF = PORTS_PER_IF,
@@ -100,10 +100,10 @@ module mqnic_app_block #
     parameter APP_ID = 32'h53535201,       // application block ID (must be unique for each block, lower values have higher priority for arbitration)
     parameter APP_CTRL_ENABLE = 1,
     parameter APP_DMA_ENABLE = 1,
-    parameter APP_AXIS_DIRECT_ENABLE = 1,
-    parameter APP_AXIS_SYNC_ENABLE = 1,
+    parameter APP_AXIS_DIRECT_ENABLE = 0,
+    parameter APP_AXIS_SYNC_ENABLE = 0,
     parameter APP_AXIS_IF_ENABLE = 1,
-    parameter APP_STAT_ENABLE = 1,
+    parameter APP_STAT_ENABLE = 0,
     parameter APP_GPIO_IN_WIDTH = 32,
     parameter APP_GPIO_OUT_WIDTH = 32,
 
@@ -119,7 +119,7 @@ module mqnic_app_block #
     parameter DMA_LEN_WIDTH = 16,
     parameter DMA_TAG_WIDTH = 13,
     parameter RAM_SEL_WIDTH = 1,
-    parameter RAM_ADDR_WIDTH = 18,   // config.tcl: Synsus's staging RAM, 256 x 1 KiB
+    parameter RAM_ADDR_WIDTH = 18,   // byte address of the DMA RAM: 256 frame slots of 1 KiB
     parameter RAM_SEG_COUNT = 2,
     parameter RAM_SEG_DATA_WIDTH = 512*2/RAM_SEG_COUNT,
     parameter RAM_SEG_BE_WIDTH = RAM_SEG_DATA_WIDTH/8,
@@ -128,12 +128,12 @@ module mqnic_app_block #
 
     // AXI lite interface (application control from host)
     parameter AXIL_APP_CTRL_DATA_WIDTH = 32,
-    parameter AXIL_APP_CTRL_ADDR_WIDTH = 16,
+    parameter AXIL_APP_CTRL_ADDR_WIDTH = 24,
     parameter AXIL_APP_CTRL_STRB_WIDTH = (AXIL_APP_CTRL_DATA_WIDTH/8),
 
     // AXI lite interface (control to NIC)
     parameter AXIL_CTRL_DATA_WIDTH = 32,
-    parameter AXIL_CTRL_ADDR_WIDTH = 16,
+    parameter AXIL_CTRL_ADDR_WIDTH = 24,
     parameter AXIL_CTRL_STRB_WIDTH = (AXIL_CTRL_DATA_WIDTH/8),
 
     // Ethernet interface configuration (direct, async)
@@ -336,10 +336,10 @@ module mqnic_app_block #
     input  wire                                           ptp_pps,
     input  wire                                           ptp_pps_str,
     input  wire                                           ptp_sync_locked,
-    // Fixed widths, not PTP_TS_WIDTH: mqnic_ptp always drives a 64-bit relative
-    // time and a 96-bit ToD {sec[47:0], ns[31:0], fns[15:0]}. Corundum's
-    // template declares both PTP_TS_WIDTH wide, which at 48 bits cuts the
-    // seconds off the ToD. Synsus takes its rounds from the ToD.
+    // Fixed widths, not PTP_TS_WIDTH: the PTP clock drives a 64-bit relative
+    // time and a 96-bit time of day {sec[47:0], ns[31:0], fns[15:0]}. Round
+    // numbers are computed from the full time of day, seconds included, so
+    // neither may be cut to PTP_TS_WIDTH (48 bits).
     input  wire [63:0]                                    ptp_sync_ts_rel,
     input  wire                                           ptp_sync_ts_rel_step,
     input  wire [95:0]                                    ptp_sync_ts_tod,
@@ -847,19 +847,23 @@ axil_reg_if_inst (
     .reg_rd_ack(ctrl_reg_rd_ack)
 );
 
-// Which interface Synsus runs on: 0 is the first QSFP28 cage, 1 the second. The
-// other interface is passed straight through and stays a normal NIC port.
+// Which interface Synsus runs on:
+//      0 is the first QSFP28 cage
+//      1 is the second. 
+// The other interface is passed straight through and stays a normal NIC port.
 // mqnic_core does not know this parameter, so it lives here; change it here.
 localparam SYNSUS_IF_INDEX = 0;
 
-// The AU200 build's ceilings (rev111): six nodes and 64-page regions cover every
-// configuration the paper runs (N = 3..6, at most 45 fragments a round); the
-// benches build the format's 8 and 128 (synsus_dataplane's defaults).
-localparam SYNSUS_NODE_MAX         = 6;
+// Build-time limits of the dataplane.
+//   SYNSUS_NODE_MAX: the largest cluster a run may configure (2..8; the frame
+//     format carries eight nodes). Per-node state is kept for this many.
+//   SYNSUS_REGION_SHIFT_MAX: log2 bytes of the largest region, one sender's
+//     pages for one round in the host payload ring. 16 = 64 pages, so a round
+//     carries at most 64 fragments per sender.
+localparam SYNSUS_NODE_MAX         = 7;
 localparam SYNSUS_REGION_SHIFT_MAX = 16;
 
 synsus_dataplane #(
-    .APP_ID(APP_ID),
     .P_NODE_MAX(SYNSUS_NODE_MAX),
     .P_REGION_SHIFT_MAX(SYNSUS_REGION_SHIFT_MAX),
 
@@ -872,14 +876,8 @@ synsus_dataplane #(
     .IF_COUNT(IF_COUNT),
     .SYNSUS_IF_INDEX(SYNSUS_IF_INDEX),
     .PORTS_PER_IF(PORTS_PER_IF),
-    .SCHED_PER_IF(SCHED_PER_IF),
-    .PORT_COUNT(PORT_COUNT),
 
     // PTP configuration parameters
-    .PTP_CLK_PERIOD_NS_NUM(PTP_CLK_PERIOD_NS_NUM),
-    .PTP_CLK_PERIOD_NS_DENOM(PTP_CLK_PERIOD_NS_DENOM),
-    .PTP_PORT_CDC_PIPELINE(PTP_PORT_CDC_PIPELINE),
-    .PTP_PEROUT_ENABLE(PTP_PEROUT_ENABLE),
     .PTP_PEROUT_COUNT(PTP_PEROUT_COUNT),
 
     // interface configuration
@@ -887,12 +885,9 @@ synsus_dataplane #(
     .PTP_TS_FMT_TOD(PTP_TS_FMT_TOD),
     .PTP_TS_WIDTH(PTP_TS_WIDTH),
     .TX_TAG_WIDTH(TX_TAG_WIDTH),
-    .MAX_TX_SIZE(MAX_TX_SIZE),
-    .MAX_RX_SIZE(MAX_RX_SIZE),
 
     // DMA interface parameters
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH),
-    .DMA_IMM_ENABLE(DMA_IMM_ENABLE),
     .DMA_IMM_WIDTH(DMA_IMM_WIDTH),
     .DMA_LEN_WIDTH(DMA_LEN_WIDTH),
     .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
@@ -914,7 +909,7 @@ synsus_dataplane #(
     .AXIS_IF_TX_USER_WIDTH(AXIS_IF_TX_USER_WIDTH),
     .AXIS_IF_RX_USER_WIDTH(AXIS_IF_RX_USER_WIDTH),
 
-    // the core clock, from the core's own period rather than a second constant
+    // core clock frequency in Hz, from CLK_PERIOD_NS_NUM / CLK_PERIOD_NS_DENOM
     .P_SYS_CLOCK_FREQ_HZ((1000 * CLK_PERIOD_NS_DENOM / CLK_PERIOD_NS_NUM) * 1_000_000)
 ) synsus_dataplane_inst (
     .clk(clk),

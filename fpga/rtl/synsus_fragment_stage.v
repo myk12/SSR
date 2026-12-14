@@ -6,24 +6,18 @@
  * synsus_fragment_stage - the landing ring for peer payload on its way to host memory
  *
  * WHY THIS MODULE EXISTS AT ALL
- *   Under speculative delivery (docs/speculative_delivery.md) a peer's payload
- *   is DMA'd to host memory as it arrives, without waiting for the round's
- *   verdict. It cannot go straight from the wire to PCIe: Corundum's DMA write
- *   engine is handed a descriptor naming a segmented on-chip RAM (ram_sel +
- *   ram_addr) and reads the bytes out of it. There is no path from an
- *   AXI-Stream beat into a TLP. So a staging RAM is unavoidable.
+ *   A peer's fragment is written to host memory as it arrives, without waiting
+ *   for its round's decision. It cannot go straight from the wire to PCIe:
+ *   Corundum's DMA write engine is handed a descriptor naming a segmented
+ *   on-chip RAM (ram_sel + ram_addr) and reads the bytes out of it. There is no
+ *   path from an AXI-Stream beat into a TLP. So a staging RAM is unavoidable.
  *
- *   What changes versus commit_assembler is what SIZES it. commit_assembler is
- *   sized by P_ROUND_DEPTH * N * stride - by how long the PROTOCOL must hold the
- *   bytes. This ring is sized by how long PCIe takes to drain one FRAME, and a
- *   frame is bounded by the MTU, not by the round's payload.
- *
- *   That second half is load-bearing. A node's payload for one round can be
- *   hundreds of kilobytes; no Ethernet frame can be. So the payload is
- *   fragmented at SYNSUS_FRAG_BYTES (see synsus_packet.vh) and this ring is sized by
- *   the fragment. On-chip storage is therefore independent of the round depth,
- *   the node count AND the payload size - it is a constant set by the MTU and
- *   the DMA turnaround, and nothing else.
+ *   The ring is sized by how far PCIe may fall behind the wire, counted in
+ *   frames, and a frame is bounded by the MTU. A node's payload for one round
+ *   can be far larger than any frame, so it is fragmented at
+ *   SYNSUS_FRAG_BYTES (synsus_packet.vh) and this ring holds fragments. Its
+ *   size is therefore independent of the round depth, the node count and the
+ *   payload size.
  *
  * A SLOT IS A FRAME IS A PAGE
  *   A frame is exactly 1024 bytes: 64 of header and up to 960 of payload. A
@@ -33,28 +27,53 @@
  *       beat 0        the 64-byte frame header, as it was on the wire
  *       beat 1..15    the payload, beat for beat
  *
- * HOW A BEAT SITS IN THE RAM
- *   Corundum's DMA RAM is RAM_SEG_COUNT segments side by side; one RAM row is
- *   one address in every segment. On the AU200 (PCIe Gen3 x16, 512-bit TLPs) a
- *   segment is 512 bits, so a row is 1024 bits: TWO beats. Byte address a is
- *   in segment (a / 64) % 2, at segment address a / 128 - so beat b of a slot
- *   is segment b % 2, row slot*SLOT_ROWS + b/2 (8 rows a 1 KiB slot). This module writes one beat a cycle,
- *   into one segment; the DMA engine reads the slot back a whole row (two
- *   beats) a cycle. Nothing converts widths: a beat is simply one segment.
- *
- *   and ONE descriptor moves the whole slot to the page. There is no header
- *   page in the host layout, no second descriptor for fragment 0, and no waste
- *   in the slot: 256 KiB of staging RAM is 256 frames (synsus_dataplane's build).
+ *   and ONE descriptor moves the whole slot to the page. 256 KiB of staging RAM
+ *   is 256 frames (synsus_dataplane's build).
  *
  *   The header is staged rather than discarded because it IS what the host
  *   wants at the top of every page: node_id, run_id, round_id, frag_idx,
  *   length are already in it, already 64 bytes, already one beat. Every page
  *   is self-describing on its own, which is worth more than the 64 bytes.
  *
- *   An earlier layout put the header in a page of its own at the top of the
- *   node's region so the 4096-byte payload stayed page-aligned. Making the
- *   frame the page instead deletes that page, the second descriptor, and the
- *   state machine that sequenced it.
+ * HOW A BEAT SITS IN THE RAM
+ *   Corundum's DMA RAM is RAM_SEG_COUNT segments side by side; one RAM row is
+ *   one address in every segment. On the AU200 (PCIe Gen3 x16, 512-bit TLPs) a
+ *   segment is 512 bits, so a row is 1024 bits: TWO beats. Byte address a is
+ *   in segment (a / 64) % 2, at segment address a / 128 - so beat b of a slot
+ *   is segment b % 2, row slot*SLOT_ROWS + b/2 (8 rows a 1 KiB slot). This
+ *   module writes one beat a cycle, into one segment; the DMA engine reads the
+ *   slot back a whole row (two beats) a cycle. Nothing converts widths: a beat
+ *   is simply one segment.
+ *
+ * WHAT synsus_rx_engine PROMISES
+ *   Every frame here is a payload frame that passed synsus_rx_engine's header
+ *   checks, and this module relies on that instead of checking again:
+ *     - i_pl_sof comes with a length of 1 .. SYNSUS_FRAG_BYTES, so the payload
+ *       always fits the beats after the header;
+ *     - i_pl_sof is on the cycle of the frame's first payload beat;
+ *     - i_pl_commit comes the cycle after the frame's last beat, never on a
+ *       cycle with a beat, and means the frame had exactly ceil(length / 64)
+ *       payload beats;
+ *     - a frame without a commit is abandoned: the next i_pl_sof starts over.
+ *   tb_synsus_dataplane checks these at the interface in every test.
+ *
+ * WHEN THINGS ARE WRITTEN, AND WHY THE HEADER GOES LAST
+ *   The first payload beat is on the bus on the sof cycle, and this module has
+ *   one RAM write port. So:
+ *
+ *     on sof       the beat on the bus is the first payload beat: beat 1
+ *     each beat    beat 2, 3 ...
+ *     on commit    write the header to beat 0, and push the slot
+ *
+ *   The commit cycle is guaranteed free of a beat (above), which is what makes
+ *   one write port enough. An uncommitted frame's beats stay in the tail slot,
+ *   unpushed, and the next frame overwrites them.
+ *
+ *   A frame here is ONE FRAGMENT of one node's payload for one round. Every
+ *   fragment is written at its own page (frag_idx) inside the node's region,
+ *   so the host sees the payload contiguous without anyone copying it.
+ *   synsus_presence_tracker decides a node is complete; this module never
+ *   looks across frames.
  *
  * A SLOT IS RELEASED BY THE DMA COMPLETION, NOT BY THE POP
  *   The DMA write engine takes a descriptor into its op table and reads the
@@ -63,12 +82,8 @@
  *   the pop and the completion the slot's bytes are still being read. If the
  *   pop released the slot, the next frame off the wire could overwrite it
  *   first, and the host would receive the next frame's bytes under this
- *   frame's header.
- *
- *   The old commit_dma_writer never had this problem because it was serial:
- *   issue, wait for the status, pop. Several descriptors in flight is the whole
- *   point of this path, so the release has to come from the completion. Hence
- *   THREE pointers, not two:
+ *   frame's header. Several descriptors are in flight at once, so the release
+ *   has to come from the completion. Hence THREE pointers, not two:
  *
  *       tail_ptr   the slot being written off the wire
  *       head_ptr   the slot whose descriptor is being handed out
@@ -79,72 +94,23 @@
  *   (its op table finishes in order), descriptors are handed out in ring
  *   order, and nothing else writes through this DMA port: so a completion is
  *   always for the slot at free_ptr, and needs to say nothing about which.
- *   (Until rev110p each slot had a "handed out" and an "outstanding" bit, the
- *   completion named its slot through the tag pool's meta field, and the ring
- *   released the oldest slot whose bits said done - built for completions in
- *   any order, which Corundum never produces.)
  *
  * WHY A RING OF WHOLE FRAMES IS ENOUGH
- *   Frames on one RX port are serialised by the MAC. synsus_rx_engine sees one frame at
- *   a time, start to finish, never interleaved. So a ring of frame-sized slots
- *   written sequentially holds everything, and a slot's bytes are contiguous -
- *   which is what lets the DMA writer describe a whole frame with one
- *   descriptor. Two RX ports feeding one ring would break this; see
- *   docs/speculative_delivery.md section 14.
+ *   Frames on one RX port are serialised by the MAC. synsus_rx_engine sees one
+ *   frame at a time, start to finish, never interleaved. So a ring of
+ *   frame-sized slots written sequentially holds everything, and a slot's bytes
+ *   are contiguous - which is what lets the DMA writer describe a whole frame
+ *   with one descriptor. Two RX ports feeding one ring would break this.
  *
  * WHAT IT DOES NOT DO
- *   It never back-pressures. o_pl_ready is tied high, for the same reason
- *   commit_assembler ties it high: holding the wire side off cannot help, because
- *   the bytes are already on the wire and the MAC will not wait. When there is
- *   no free slot the frame is DISCARDED and o_full_count counts it. It is not
- *   counted either (o_staged stays low), so our ack for its node stops at the
- *   fragment before it, which is the same outcome as if the frame had been lost
- *   in flight (docs/count_ack.md section 3).
+ *   It never back-pressures, and has no ready to give: holding the wire side
+ *   off cannot help, because the bytes are already on the wire and the MAC
+ *   will not wait. When there is no free slot at a frame's sof the frame is
+ *   DISCARDED and o_full_count counts it. It is not counted either (o_staged
+ *   stays low), so our ack for its node stops at the fragment before it, which
+ *   is the same outcome as if the frame had been lost in flight. PCIe falling
+ *   behind the wire costs a node its round, never the protocol its safety.
  *
- *   That is a deliberate degradation path, not an oversight: PCIe falling behind
- *   the wire costs a node its round, never the protocol its safety.
- *
- * WHAT COUNTS AS A FRAME HERE
- *   One i_pl_sof, then one or more beats, then exactly one of i_pl_commit /
- *   i_pl_drop. That is synsus_rx_engine's contract. There is no header-only payload
- *   frame any more - "proposed nothing" is a control frame - so i_pl_len == 0
- *   is malformed here and the frame occupies no slot.
- *
- * WHEN THINGS ARE WRITTEN, AND WHY THE HEADER GOES LAST
- *   synsus_rx_engine raises i_pl_sof on the SAME cycle as the frame's first payload
- *   beat - sof is registered off the header beat and the bus has already moved
- *   on. This module has one RAM write port. If it wrote the header on sof, the
- *   first payload beat of every frame would be lost, silently, with the length
- *   cross-check the only thing left to notice.
- *
- *   An earlier version did exactly that, and its bench hid it by driving sof a
- *   cycle early - modelling the comment instead of the module. So:
- *
- *     on sof       latch the header and the tag; the beat on the bus is the
- *                  first payload beat and goes to beat 1
- *     each beat    beat 1, 2, 3 ...
- *     on commit    write the latched header to beat 0, and push the slot
- *
- *   The commit cycle is the one cycle guaranteed free of a beat: synsus_rx_engine
- *   raises commit on the frame's last beat and it lands the cycle after, by
- *   which time the engine is back in S_HDR and o_pl_valid is structurally low.
- *   That is a property of synsus_rx_engine's FSM, not a timing assumption, and it is
- *   what makes one write port enough.
- *
- *   A frame here is ONE FRAGMENT of one node's payload for one round, not the
- *   whole thing. Reassembly is the host's memory map doing the work: every
- *   fragment is written at its own page (frag_idx) inside the node's region, so the
- *   bytes land contiguous without anyone copying them. synsus_presence_tracker is what
- *   decides a node is complete; this module never looks across frames.
- *
- * RELATIONSHIP TO commit_buffer
- *   This is commit_buffer's ring with three changes: slots carry metadata
- *   (round, node, length, frag_idx) so the DMA writer can compute a host
- *   address; a slot is pushed on i_pl_commit rather than on a beat count,
- *   because frames are not all the same length; and the dead dma_ram_rd_cmd_sel
- *   input is gone.
- *
- * WHAT IT DOES NOT CHECK
  *   dma_psdpram's write side is always ready (wr_cmd_ready is tied to 1 inside
  *   it) and wr_done is a one-cycle echo of wr_cmd_valid. Neither is consulted.
  */
@@ -161,16 +127,14 @@ module synsus_fragment_stage #
     parameter integer RAM_SEG_ADDR_WIDTH = RAM_ADDR_WIDTH-$clog2(RAM_SEG_COUNT*RAM_SEG_BE_WIDTH),
     parameter integer RAM_PIPELINE       = 2,
 
-    // Bytes per staged frame: one frame, one page, no waste. Sized by the MTU,
-    // never by the round's payload (a 250 KiB round and a 4 KiB one stage alike).
-    // synsus_dataplane passes RAM_BUFF_SLOT_BYTES, 1024 since rev106; 4096 = old page.
-    parameter integer PAY_SLOT_BYTES     = 4096,
+    // Bytes per staged frame: one frame, one page. synsus_dataplane passes
+    // SYNSUS_FRAME_BYTES.
+    parameter integer PAY_SLOT_BYTES     = 1024,
 
     // Ring depth, in frames. Set by how far PCIe may fall behind the wire,
     // NOT a protocol depth - nothing to do with P_ROUND_DEPTH. A 1 KiB frame
     // is ~84 ns on a 100G wire and PCIe turnaround is 1-2 us, so a dozen or
-    // more can be in flight; synsus_dataplane builds 256 (P_PAY_SLOT_COUNT), a
-    // whole round's arrivals from every peer. The default is a bench's.
+    // more can be in flight; synsus_dataplane builds 256 (P_PAY_SLOT_COUNT).
     parameter integer PAY_SLOT_COUNT     = 16,
 
     // ---- derived; do not override -----------------------------------------
@@ -186,27 +150,19 @@ module synsus_fragment_stage #
     input  wire [63:0]                      i_pl_round_id,
     input  wire [15:0]                      i_pl_len,        // this fragment's payload bytes
     input  wire [15:0]                      i_pl_frag_idx,   // which page of the node's region
-    // The raw 64-byte header beat, valid with i_pl_sof and written as beat 0 of
-    // the slot on commit, so every fragment's descriptor carries it to the top
-    // of its page unchanged.
+    // The raw 64-byte header beat, written as beat 0 of the slot on commit, so
+    // every fragment's descriptor carries it to the top of its page unchanged.
     //
-    // synsus_rx_engine HOLDS i_pl_hdr_data and the tag (node, round, len, frag_idx)
-    // from i_pl_sof until the next frame's i_pl_sof: they are its registers,
-    // loaded only when it takes a payload header, and the next header can be
-    // taken at the earliest on this frame's commit cycle, its load landing after
-    // it. So this module reads them at commit and keeps no copy (until rev110p
-    // it latched all of them at sof: 616 FF that always held the same bits).
-    //
-    // total_len is deliberately NOT an input: synsus_presence_tracker is what counts
-    // fragments against it, and this module never looks across frames. Nor is
-    // the beat-level last flag: the frame is closed by commit / drop, and the
-    // beat count is checked against the declared length at that point.
+    // synsus_rx_engine HOLDS i_pl_hdr_data and the tag (node, round, len,
+    // frag_idx) from i_pl_sof until the next frame's i_pl_sof: they are its
+    // registers, loaded only when it takes a payload header, and the next
+    // header can be taken at the earliest on this frame's commit cycle, its
+    // load landing after it. So this module reads them at commit and keeps no
+    // copy. The commit closes the frame, so no beat-level last flag comes in.
     input  wire [AXIS_DATA_WIDTH-1:0]       i_pl_hdr_data,
     input  wire                             i_pl_valid,
     input  wire [AXIS_DATA_WIDTH-1:0]       i_pl_data,
-    output wire                             o_pl_ready,
     input  wire                             i_pl_commit,
-    input  wire                             i_pl_drop,
 
     // ---- head of the ring, to synsus_fragment_dma_writer -------------------------
     // One descriptor per slot: the whole frame, header included, to one page.
@@ -224,20 +180,16 @@ module synsus_fragment_stage #
     input  wire                             i_desc_done,
 
     // ---- counters ---------------------------------------------------------
-    // High on the commit cycle of a frame that WAS staged: it had a slot, a
-    // legal length, and will leave as a page. synsus_presence_tracker counts this,
-    // not synsus_rx_engine's commit, so a frame the ring had no room for is not
-    // called present on a host that will never see it.
+    // High on the commit cycle of a frame that WAS staged: it had a slot and
+    // will leave as a page. synsus_presence_tracker counts this, not
+    // synsus_rx_engine's commit, so a frame the ring had no room for is not
+    // called present on a host that will never see it; and
+    // synsus_fragment_dma_writer's fence counts from it, so a round's record
+    // waits for every frame it counted.
     output wire                             o_staged,
 
     output wire [31:0]                      o_push_count,      // frames staged
     output wire [31:0]                      o_full_count,      // dropped, no free slot
-    // FAULT bits 3..5: each has happened at least once since reset. Flags, not
-    // counters: their only reader is the FAULT register (until rev110p three
-    // 32-bit counts whose reader was "!= 0").
-    output wire                             o_oversize_seen,     // longer than a slot
-    output wire                             o_overlap_seen,      // sof while a frame was open
-    output wire                             o_len_mismatch_seen, // beats disagreed with len
 
     // ---- DMA RAM read interface ------------------------------------------
     input  wire [RAM_SEG_COUNT*RAM_SEG_ADDR_WIDTH-1:0]  dma_ram_rd_cmd_addr,
@@ -254,27 +206,17 @@ localparam integer RAM_BEAT_BYTES   = RAM_SEG_BE_WIDTH;                         
 localparam integer RAM_ROW_BYTES    = RAM_SEG_COUNT * RAM_SEG_BE_WIDTH;          // 128
 localparam integer SLOT_BEATS       = PAY_SLOT_BYTES / RAM_BEAT_BYTES;           // 16 at 1 KiB
 localparam integer SLOT_ROWS        = PAY_SLOT_BYTES / RAM_ROW_BYTES;            // 8 at 1 KiB
-localparam integer BEAT_SHIFT       = $clog2(RAM_BEAT_BYTES);                    // 6
+localparam integer BEAT_W           = $clog2(SLOT_BEATS);                        // a beat of the slot
 
-// Beat 0 of every slot is the frame header, so a fragment's payload gets one
-// beat fewer than the slot holds.
-localparam integer HDR_BEATS        = 1;
-localparam integer PAY_BEATS_MAX    = SLOT_BEATS - HDR_BEATS;
+// Beat 0 of every slot is the frame header.
+localparam [BEAT_W-1:0] HDR_BEAT    = 0;
+localparam [BEAT_W-1:0] FIRST_PAY_BEAT = 1;
 localparam [15:0]  HDR_BYTES_16     = RAM_BEAT_BYTES;
-
-// One bit wider than an index into the slot, so the counter can hold SLOT_BEATS
-// itself. A plain $clog2(SLOT_BEATS)-bit counter wraps to zero on a frame that
-// fills the slot exactly, and the length cross-check then compares 0 against
-// SLOT_BEATS and reports a mismatch on every full-size frame.
-localparam integer BEAT_CNT_W       = $clog2(SLOT_BEATS + 1);
-localparam [16:0]  BEAT_BYTES_17    = RAM_BEAT_BYTES;
-localparam [BEAT_CNT_W-1:0] SLOT_BEATS_V = SLOT_BEATS;
 
 localparam integer SLOT_BYTE_ADDR_W = $clog2(PAY_SLOT_BYTES);
 localparam integer SLOT_CNT_W       = $clog2(PAY_SLOT_COUNT + 1);
 
 localparam integer STAGE_RAM_SIZE   = PAY_SLOT_BYTES * PAY_SLOT_COUNT;
-localparam [15:0]  PAY_MAX_BYTES    = PAY_BEATS_MAX * RAM_BEAT_BYTES;
 
 initial begin
     if (AXIS_DATA_WIDTH != RAM_SEG_DATA_WIDTH) begin
@@ -312,23 +254,21 @@ reg [SLOT_PTR_W-1:0] head_ptr_reg   = {SLOT_PTR_W{1'b0}};   // descriptor handed
 reg [SLOT_PTR_W-1:0] free_ptr_reg   = {SLOT_PTR_W{1'b0}};   // may still be read by the engine
 
 // Two occupancies. slot_count is tail - free: slots the wire may not reuse.
-// issued_count is tail - head: slots with descriptors still to hand out.
-reg [SLOT_CNT_W-1:0] slot_count_reg   = {SLOT_CNT_W{1'b0}};
+// unissued_count is tail - head: slots with descriptors still to hand out.
+reg [SLOT_CNT_W-1:0] slot_count_reg     = {SLOT_CNT_W{1'b0}};
 reg [SLOT_CNT_W-1:0] unissued_count_reg = {SLOT_CNT_W{1'b0}};
 
 wire ring_full  = (slot_count_reg == PAY_SLOT_COUNT[SLOT_CNT_W-1:0]);
 wire head_avail = (unissued_count_reg != {SLOT_CNT_W{1'b0}});
 
 // A slot leaves the ring the cycle after its completion: the slot at free_ptr,
-// one per completion. (The cycle is rev110p's: its per-slot bit cleared on the
-// completion and the release followed from it.)
+// one per completion.
 reg  desc_done_reg = 1'b0;
 wire slot_release  = desc_done_reg;
 
 // ---------------------------------------------------------------- per-slot metadata
-// The whole reason this is not commit_buffer: the DMA writer computes a host
-// address from (round, node), so the ring has to remember which frame is in
-// which slot.
+// The DMA writer computes a host address from (round, node, frag_idx), so the
+// ring remembers which frame is in which slot.
 reg [63:0]              stage_round_id [0:PAY_SLOT_COUNT-1];
 reg [7:0]               stage_node_id  [0:PAY_SLOT_COUNT-1];
 reg [DMA_LEN_WIDTH-1:0] stage_len      [0:PAY_SLOT_COUNT-1];  // payload bytes
@@ -345,43 +285,26 @@ initial begin
 end
 
 // ---------------------------------------------------------------- frame state
-reg                  open_reg      = 1'b0;   // a frame is being written
-reg                  nopush_reg    = 1'b0;   // ...and it will not be kept
-reg [BEAT_CNT_W-1:0] wr_beat_reg   = {BEAT_CNT_W{1'b0}};
+// Whether the open frame is discarded (the ring was full at its sof), and the
+// beat its next payload beat goes to. Both are decided on the sof cycle, where
+// the first payload beat is already on the bus, so that cycle uses the
+// combinational values and the registers serve the beats after it.
+reg              nopush_reg  = 1'b0;
+reg [BEAT_W-1:0] wr_beat_reg = {BEAT_W{1'b0}};
 
-// The first payload beat arrives on the sof cycle itself, so every decision
-// about this frame has to be available combinationally on that cycle - the
-// registered copies are one cycle too late for beat 0.
-wire sof_full     = i_pl_sof && ring_full;
-wire sof_oversize = i_pl_sof && (i_pl_len > PAY_MAX_BYTES);
-wire sof_empty    = i_pl_sof && (i_pl_len == 16'd0);
-wire sof_overlap  = i_pl_sof && open_reg;
-wire sof_nopush   = sof_full || sof_oversize || sof_empty;
+wire              eff_nopush  = i_pl_sof ? ring_full      : nopush_reg;
+wire [BEAT_W-1:0] eff_wr_beat = i_pl_sof ? FIRST_PAY_BEAT : wr_beat_reg;
 
-wire        eff_open   = open_reg || i_pl_sof;
-wire        eff_nopush = i_pl_sof ? sof_nopush : nopush_reg;
-wire [15:0] eff_len    = i_pl_len;          // held by synsus_rx_engine (see the port)
-wire [15:0] eff_frag   = i_pl_frag_idx;
-// Where the beat on the bus goes. On the sof cycle it is the first payload beat
-// and the header owns beat 0, so it goes to beat 1; wr_beat_reg has not caught up yet.
-wire [BEAT_CNT_W-1:0] eff_wr_beat = i_pl_sof ? HDR_BEATS[BEAT_CNT_W-1:0] : wr_beat_reg;
+wire beat_fire = i_pl_valid;
 
-// How many beats a declared length occupies. RAM_BEAT_BYTES is a power of two,
-// so the division is a shift, not a divider.
-wire [16:0]           eff_beats_full = ({1'b0, eff_len} + BEAT_BYTES_17 - 17'd1) >> BEAT_SHIFT;
-wire [BEAT_CNT_W-1:0] eff_beats      = eff_beats_full[BEAT_CNT_W-1:0];
-
-wire beat_fire   = i_pl_valid && o_pl_ready;
-
-wire push_fire  = i_pl_commit && eff_open && !eff_nopush;
-wire close_fire = (i_pl_commit || i_pl_drop) && eff_open;
+// The commit comes at least a cycle after the sof, so nopush_reg holds the
+// frame's decision by then.
+wire push_fire = i_pl_commit && !nopush_reg;
 
 // Two writers into one RAM port, and they never collide: the header is written
-// on COMMIT, and synsus_rx_engine cannot have a beat on the bus on the commit cycle -
-// see the banner. A beat on the sof cycle is the first payload beat and goes to beat 1.
+// on COMMIT, and synsus_rx_engine has no beat on the bus on the commit cycle.
 wire hdr_wr_fire = push_fire;
-wire pay_wr_fire = beat_fire && eff_open && !eff_nopush
-                 && (eff_wr_beat < SLOT_BEATS_V);
+wire pay_wr_fire = beat_fire && !eff_nopush;
 wire ram_wr_fire = hdr_wr_fire || pay_wr_fire;
 
 // ---------------------------------------------------------------- head
@@ -399,38 +322,23 @@ assign o_head_round_id = stage_round_id[head_ptr_reg];
 assign o_head_node_id  = stage_node_id[head_ptr_reg];
 assign o_head_frag_idx = stage_frag_idx[head_ptr_reg];
 
-wire pop_fire    = i_head_pop && o_head_valid;
 // Every pop hands out a slot's only descriptor. Advances head_ptr; releases
 // nothing - see the banner.
-wire slot_issued = pop_fire;
-
-// The beats written and the declared length disagreeing means synsus_rx_engine's
-// geometry check and this module's arithmetic have drifted apart. It cannot
-// happen while both are right, which is exactly why it is worth a flag.
-wire len_mismatch = push_fire && (wr_beat_reg != (eff_beats + HDR_BEATS[BEAT_CNT_W-1:0]));
-
-// ---------------------------------------------------------------- nothing holds the wire off
-assign o_pl_ready = 1'b1;
+wire pop_fire = i_head_pop && o_head_valid;
 
 // ---------------------------------------------------------------- counters
-reg [31:0] push_count_reg     = 32'd0;
-reg [31:0] full_count_reg     = 32'd0;
-reg        oversize_seen_reg  = 1'b0;
-reg        overlap_seen_reg   = 1'b0;
-reg        mismatch_seen_reg  = 1'b0;
+reg [31:0] push_count_reg = 32'd0;
+reg [31:0] full_count_reg = 32'd0;
 
-assign o_staged             = push_fire;
-assign o_push_count         = push_count_reg;
-assign o_full_count         = full_count_reg;
-assign o_oversize_seen      = oversize_seen_reg;
-assign o_overlap_seen       = overlap_seen_reg;
-assign o_len_mismatch_seen  = mismatch_seen_reg;
+assign o_staged     = push_fire;
+assign o_push_count = push_count_reg;
+assign o_full_count = full_count_reg;
 
 // ---------------------------------------------------------------- RAM write port
 // Beat 0 on the commit cycle (the header), eff_wr_beat otherwise. Beat b is
 // segment b % RAM_SEG_COUNT, row b / RAM_SEG_COUNT of the slot; only that
 // segment is written.
-wire [BEAT_CNT_W-1:0]         wr_beat       = hdr_wr_fire ? {BEAT_CNT_W{1'b0}} : eff_wr_beat;
+wire [BEAT_W-1:0]             wr_beat       = hdr_wr_fire ? HDR_BEAT : eff_wr_beat;
 wire [RAM_SEG_ADDR_WIDTH-1:0] tail_base_row = tail_ptr_reg * SLOT_ROWS;
 wire [RAM_SEG_ADDR_WIDTH-1:0] wr_row_addr   = tail_base_row + wr_beat / RAM_SEG_COUNT;
 wire [31:0]                   wr_seg        = wr_beat % RAM_SEG_COUNT;
@@ -452,58 +360,34 @@ always @(posedge clk) begin
         slot_count_reg     <= {SLOT_CNT_W{1'b0}};
         unissued_count_reg <= {SLOT_CNT_W{1'b0}};
         desc_done_reg      <= 1'b0;
-        open_reg           <= 1'b0;
         nopush_reg         <= 1'b0;
-        wr_beat_reg        <= {BEAT_CNT_W{1'b0}};
+        wr_beat_reg        <= {BEAT_W{1'b0}};
         push_count_reg     <= 32'd0;
         full_count_reg     <= 32'd0;
-        oversize_seen_reg  <= 1'b0;
-        overlap_seen_reg   <= 1'b0;
-        mismatch_seen_reg  <= 1'b0;
     end else begin
         // ---- start of frame ------------------------------------------------
         if (i_pl_sof) begin
-            open_reg      <= 1'b1;
-            nopush_reg    <= sof_nopush;
-            // The header took beat 0, so payload beats start at 1.
-            wr_beat_reg   <= HDR_BEATS[BEAT_CNT_W-1:0];
-
-            if (sof_full)     full_count_reg     <= full_count_reg     + 32'd1;
-            if (sof_oversize) oversize_seen_reg <= 1'b1;
-            if (sof_overlap)  overlap_seen_reg  <= 1'b1;
+            nopush_reg <= ring_full;
+            if (ring_full) full_count_reg <= full_count_reg + 32'd1;
         end
 
         // ---- beats ---------------------------------------------------------
-        // After the sof block, so on the sof cycle - where beat 0 is already on
-        // the bus - this wins over the sof block's reset to HDR_BEATS and the
-        // counter lands at 2, not 1. Last-write-wins, used on purpose.
-        if (pay_wr_fire)
+        // The last beat of a full frame wraps the counter to 0; the next sof
+        // starts it again, so the value is never used.
+        if (beat_fire)
             wr_beat_reg <= eff_wr_beat + 1'b1;
 
         // ---- push ----------------------------------------------------------
-        // The metadata comes from synsus_rx_engine's tag, which it holds until the
-        // next frame's header (see the port).
+        // The metadata comes from synsus_rx_engine's tag, which it holds until
+        // the next frame's header (see the port).
         if (push_fire) begin
             stage_round_id[tail_ptr_reg] <= i_pl_round_id;
             stage_node_id [tail_ptr_reg] <= i_pl_node_id;
-            stage_len     [tail_ptr_reg] <= eff_len[DMA_LEN_WIDTH-1:0];
-            stage_frag_idx[tail_ptr_reg] <= eff_frag;
+            stage_len     [tail_ptr_reg] <= i_pl_len[DMA_LEN_WIDTH-1:0];
+            stage_frag_idx[tail_ptr_reg] <= i_pl_frag_idx;
 
             tail_ptr_reg                 <= tail_ptr_reg + 1'b1;
             push_count_reg               <= push_count_reg + 32'd1;
-        end
-
-        if (len_mismatch)
-            mismatch_seen_reg <= 1'b1;
-
-        // ---- end of frame --------------------------------------------------
-        // Written after the sof block, so on a header-only frame - where sof and
-        // commit are the same cycle - last-write-wins leaves the ring closed
-        // rather than stuck open. That ordering is load-bearing; do not move
-        // this above the sof block.
-        if (close_fire) begin
-            open_reg   <= 1'b0;
-            nopush_reg <= 1'b0;
         end
 
         // ---- pop -----------------------------------------------------------
@@ -521,7 +405,7 @@ always @(posedge clk) begin
             2'b01:   slot_count_reg <= slot_count_reg - 1'b1;
             default: slot_count_reg <= slot_count_reg;
         endcase
-        case ({push_fire, slot_issued})
+        case ({push_fire, pop_fire})
             2'b10:   unissued_count_reg <= unissued_count_reg + 1'b1;
             2'b01:   unissued_count_reg <= unissued_count_reg - 1'b1;
             default: unissued_count_reg <= unissued_count_reg;

@@ -1,21 +1,21 @@
 #!/bin/bash
-# measurement/path_delay/run_host.sh TAG SECONDS [LOAD_GBPS] - the measured flow through the whole host path (METHOD.md
-# section 11): nmhost sends UDP frames through the kernel out of fpga4 p1 and receives them on fpga4 p2, one host,
+# measurement/path_delay/run_host.sh TAG SECONDS [LOAD_GBPS] - the measured flow through the whole host path
+# (METHOD.md): nmhost sends UDP frames through the kernel out of fpga4 p1 and receives them on fpga4 p2, one host,
 # one card, one PHC; the card stamps them on the way (bitstream version 2: host frames, flags bit 4).
 #
 #   TAG        the run's name: $SYNSUS_RESULTS/nicmeas/<stamp>_<TAG>/
 #   SECONDS    how long the measured flow runs
 #   LOAD_GBPS  each load card's wire rate into fpga4 p2 (fpga1/2/3, as run.sh); 0 or absent = none
-#   IPERF_HOSTS  (env) switch congestion from hosts' ConnectX ports by iperf2 UDP instead of the load cards (the author,
-#              2026-11-15; METHOD.md): each host runs IPERF_P streams of IPERF_BW, IPERF_LEN-B datagrams, to
+#   IPERF_HOSTS  (env) switch congestion from hosts' ConnectX ports by iperf2 UDP instead of the load cards
+#              (METHOD.md): each host runs IPERF_P streams of IPERF_BW, IPERF_LEN-B datagrams, to
 #              IPERF_DST, a free address on p2's subnet whose neighbour entry is fpga4 p2's MAC (the switch domain must
 #              list the hosts' ports as `senders`). The frames past the queue reach S4's kernel, which drops them:
 #              requires STEER=1.
 #   STEER      1 = keep a receive load off the measured flow (env; host/nm_rss.py): RSS sends every other flow to load
 #              queues whose interrupts move to NUMA node 0, the measured flow keeps its queue, interrupt and core.
 #              Restored at exit. Use it for the idle run that a STEER=1 run is compared with. THREADS=1 only.
-#   THREADS    senders (env, default 1): the host's load is nmhost's own traffic, every frame measured (the author,
-#              2026-11-14: no iperf). THREADS senders x 1e9 / (PERIOD_NS + JITTER_NS/2) frames a second; each sender
+#   THREADS    senders (env, default 1): the host's load is nmhost's own traffic, every frame measured
+#              (no iperf). THREADS senders x 1e9 / (PERIOD_NS + JITTER_NS/2) frames a second; each sender
 #              has a receiving socket and an error-queue reader. CPUS_TX / CPUS_RX one a sender, CPUS_AUX the clock
 #              sampler then the error-queue readers (all on the card's node, physical cores)
 #
@@ -30,7 +30,7 @@ PERIOD_NS=${PERIOD_NS:-20000}           # one frame every 20 us (+ jitter): 50 k
 JITTER_NS=${JITTER_NS:-2000}
 THREADS=${THREADS:-1}
 # LOAD_THREADS more flows p1 -> p2 that are sent and received but not measured, each a frame every LOAD_PERIOD_NS
-# (the author, 2026-11-16: the busy host of the paper's figure = THREADS=1 LOAD_THREADS=3, so that the measured flow is
+# (the busy host of the paper's figure = THREADS=1 LOAD_THREADS=3, so that the measured flow is
 # the idle run's own flow); they take the entries of CPUS_TX / CPUS_RX after the measured senders'
 LOAD_THREADS=${LOAD_THREADS:-0}
 LOAD_PERIOD_NS=${LOAD_PERIOD_NS:-8000}
@@ -41,7 +41,7 @@ BDF=${BDF:-0000:ca:00.0}
 P1_MAC=00:0a:35:06:50:94; P2_MAC=00:0a:35:06:50:95; P1_IP=177.0.4.1; P2_IP=177.0.4.2
 LOAD_HOSTS=(${LOAD_HOSTS:-replica-s2 replica-s1 replica-s3})
 IPERF_HOSTS=(${IPERF_HOSTS:-})
-IPERF_IF=${IPERF_IF:-ens5f1np1}         # the GPU servers' ConnectX (rdma3 / rdma4); never ens5f0np0 (the lab's NCCL PTP)
+IPERF_IF=${IPERF_IF:-ens5f1np1}         # the GPU servers' ConnectX; never ens5f0np0 (it carries another PTP domain)
 IPERF_P=${IPERF_P:-20}
 IPERF_BW=${IPERF_BW:-10G}
 IPERF_LEN=${IPERF_LEN:-1472}            # 1514-B frames

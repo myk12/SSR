@@ -6,7 +6,8 @@
  *     write()   one proposal piece, or a batch of k whole pieces, -> ring entries
  *               -> one doorbell
  *     read()    the next decided round: struct synsus_delivery + the payload of
- *               every committed peer, copied out of the payload ring
+ *               every committed node, copied out of the payload ring (our own
+ *               out of the proposal ring)
  *     poll()    POLLIN when read() would not block
  *     A kernel thread polls the verdict ring every poll_us while a read() or
  *     poll() waits (and POLLER_LINGER after it, or always with poll_always) and
@@ -26,7 +27,10 @@
 #include <linux/kthread.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mount.h>
 #include <linux/poll.h>
+#include <linux/pseudo_fs.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -60,25 +64,46 @@ static struct mqnic_app_synsus *synsus_by_minor[SYNSUS_MAX_DEVICES];
 	} while (0)
 #define SYNSUS_FOP_EXIT(synsus)	up_read(&(synsus)->life)
 
+/* -------------------------------- the inode every open file maps through
+ *
+ * remove() takes the register page away from every process that mapped it:
+ * once the device is gone, that BAR address may belong to another device.
+ * The mappings are found through the files' address_space, and the device
+ * node's own inode will not do (another node for the same device would have
+ * another). So every open file of a device gets its f_mapping from one inode
+ * of our own, on an internal pseudo filesystem. The inode lives until the
+ * last put: an open file's mappings stay linked to it until they are gone. */
+#define SYNSUS_FS_MAGIC 0x53594e53
+
+static struct vfsmount *synsus_fs_mnt;
+
+static int synsus_fs_init_fs_context(struct fs_context *fc)
+{
+	return init_pseudo(fc, SYNSUS_FS_MAGIC) ? 0 : -ENOMEM;
+}
+
+static struct file_system_type synsus_fs_type = {
+	.name = "synsus",
+	.init_fs_context = synsus_fs_init_fs_context,
+	.kill_sb = kill_anon_super,
+};
+
 /* ------------------------------------------------------------- the poller */
 
 /* The poller is for the read() path only, and it polls only while that path
  * is in use: while someone sleeps on wq (a blocked read(), a poll() or epoll
  * registration) or for POLLER_LINGER after a read()/poll() kicked it (which
  * covers the moment between the kick and the sleeper's enqueue, and the gap
- * between back-to-back reads). Until 2026-10-07 it polled from probe to remove:
- * a wake-up every 5-10 us, ~20 % of a core and ~60k timer interrupts a second
- * on every host, with nobody reading (the zero-copy bench never does), on a
- * core the scheduler picks - noise for exactly the measurements that ask for
- * none. */
+ * between back-to-back reads). A poller that ran from probe to remove would
+ * wake every few microseconds on every host whether or not anyone reads
+ * (a zero-copy application never does), on a core the scheduler picks. */
 #define POLLER_LINGER	(msecs_to_jiffies(10) + 1)
 
-/* poll_always=1: the poller as it was until 2026-10-07, polling from probe to remove whether anyone reads or
- * not (the host-path experiment, E3; the author: the hosts' natural noise, our own included). Read at least every 100 ms by a sleeping
- * poller, so it can be switched at run time. */
+/* A sleeping poller reads this at least every 100 ms, so it can be switched
+ * at run time. */
 static bool poll_always;
 module_param(poll_always, bool, 0644);
-MODULE_PARM_DESC(poll_always, "poll the verdict ring all the time, as before 2026-10-07 (default: only while the read() path is used)");
+MODULE_PARM_DESC(poll_always, "poll the verdict ring all the time, not only while the read() path waits (default 0)");
 
 static bool synsus_poller_wanted(struct mqnic_app_synsus *synsus)
 {
@@ -117,30 +142,25 @@ static int synsus_poller_fn(void *arg)
 	return 0;
 }
 
-/* ------------------------------------------------- write(): one piece in */
+/* ------------------------------------------------- write(): pieces in */
 
-/* write() costs a syscall, a copy of up to 960 B and a posted doorbell write - and
- * nothing else in the common case. Until 2026-10-06 it also READ three
- * registers on every call (PROP_PRODUCER, PROP_CONSUMER, PROP_STATUS): each
- * a non-posted PCIe round trip, together ~2.5 of its 3.2 us, which capped a
- * single writer at ~290k pieces/s, a third of the NIC's 875k at 8 us / 7.
- * That write() is kept as SYNSUS_TX_MODE_REG_READS (SYNSUS_IOC_SET_TX_MODE), so the
- * two kernel paths can be compared; the default, SYNSUS_TX_MODE_LAZY:
- *   producer   our own copy is the truth while nobody else rings the doorbell;
- *              an mmap() of the proposal ring marks it stale and the next
- *              write() reads the register once (two proposers on one card are
- *              forbidden anyway: their counters fight, see host_driver.md).
- *   room       from own_free, which read() advances as it hands decided
- *              rounds over (local delivery, docs/local_delivery.md): no
- *              register at all. PROP_STATUS is read only while the ring is full. */
 /* write(): one piece of 1..SYNSUS_PROPOSAL_PIECE_BYTES, or a BATCH of k whole
  * pieces (n = k x SYNSUS_PROPOSAL_PIECE_BYTES, k > 1): k ring entries for one
- * system call, one lock and one doorbell. At 2 us rounds a node commits up to
- * 4.5 M requests/s, and one write() a request (~0.5 us: the syscall, the lock,
- * the copy, the uncached doorbell) held a producer thread to ~1.7 M/s
- * (2026-10-13); the batch pays the fixed part once. A batch takes what fits:
- * it waits (or EAGAINs) only while the ring has no room at all, then writes
- * min(k, room) entries and returns their bytes, a short write like a pipe's. */
+ * system call, one lock and one doorbell. A batch takes what fits: it waits
+ * (or EAGAINs) only while the ring has no room at all, then writes min(k,
+ * room) entries and returns their bytes, a short write like a pipe's.
+ *
+ * In SYNSUS_TX_MODE_LAZY (the default) a call costs the syscall, the copy and
+ * one posted doorbell write, and nothing else in the common case:
+ *   producer   our own copy is the truth while nobody else rings the doorbell;
+ *              an mmap() of the proposal ring marks it stale and the next
+ *              write() reads the register once (two proposers on one card
+ *              corrupt each other's index anyway).
+ *   room       from own_free, which read() advances as it hands decided
+ *              rounds over (local delivery): no register at all. PROP_STATUS
+ *              is read only while the ring is full.
+ * SYNSUS_TX_MODE_REG_READS reads three registers on every call, each a
+ * non-posted PCIe round trip: the naive path, kept for comparison. */
 static ssize_t synsus_write_locked(struct mqnic_app_synsus *synsus, struct file *file, const char __user *buf, size_t n)
 {
 	u32 depth = 1u << synsus->info.prop_depth_log2;
@@ -160,11 +180,9 @@ static ssize_t synsus_write_locked(struct mqnic_app_synsus *synsus, struct file 
 		return ret;
 
 	if (synsus->tx_mode == SYNSUS_TX_MODE_REG_READS) {
-		/* The write() of 2026-09 to 2026-10-06, kept as the naive kernel
-		 * path for the comparison: three registers read on every call. The
-		 * consumer no longer decides the room (local delivery: an entry is
-		 * ours until its round is decided, own_free); it is read for the
-		 * cost the comparison measures. */
+		/* The consumer does not decide the room (an entry is ours until
+		 * its round is decided, own_free); it is read for the cost this
+		 * mode exists to show. */
 		synsus->producer = synsus_readl(synsus, SYNSUS_REG_PROP_PRODUCER);
 		(void)synsus_readl(synsus, SYNSUS_REG_PROP_CONSUMER);
 		status = synsus_readl(synsus, SYNSUS_REG_PROP_STATUS);
@@ -191,6 +209,14 @@ static ssize_t synsus_write_locked(struct mqnic_app_synsus *synsus, struct file 
 		}
 		if (file->f_flags & O_NONBLOCK) {
 			ret = -EAGAIN;
+			goto out;
+		}
+		if (READ_ONCE(synsus->dead)) {
+			ret = -ENODEV;
+			goto out;
+		}
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
 			goto out;
 		}
 		if (time_after(jiffies, deadline)) {
@@ -227,36 +253,46 @@ out:
 	return ret;
 }
 
-/* After a flush the NIC's indices jumped to the producer: nothing below it is
- * on its way any more, so everything is free (the rounds that sent entries
- * before it are still decided and handed over by read() as usual). */
+/* write()'s copy of the producer from the register, after a flush (a zero-copy
+ * process may have rung the doorbell). own_free stays: the entries a flush
+ * dropped become the writer's once a later record passes them (a commit's or
+ * a join's own_first is the NIC's next entry), and the entries already sent
+ * stay the log's until their rounds are decided. */
 void synsus_datapath_follow_producer(struct mqnic_app_synsus *synsus)
 {
 	synsus->producer = synsus_readl(synsus, SYNSUS_REG_PROP_PRODUCER);
-	WRITE_ONCE(synsus->own_free, synsus->producer);
 	WRITE_ONCE(synsus->producer_stale, false);
 }
 
-/* ------------------------------------------------ read(): one round out */
-
-/* Decode the record at seq into d and size its payload. -ESTALE if a page
- * the record names already holds a LATER round of the same node and fragment:
- * the payload ring (2^pay_depth_log2 rounds as CONFIGURE set it: ~2 ms at N = 3 with 48 MiB) went
- * round while the reader was away, and those bytes are gone. -EIO if a page
- * carries anything else, which no lap explains.
- *
- * Our own bytes (LOCAL DELIVERY, docs/local_delivery.md) are proposal-ring
- * entries, *own_from .. + *own_n - 1, a whole piece each: a commit's
- * own_first .. + frag_count[self] - 1; a HALT's or LEAVE's pending rounds,
- * less any read() has handed over already (a time fault after a deadline:
- * that round was committed). */
-static int synsus_build_delivery(struct mqnic_app_synsus *synsus, u64 seq, struct synsus_delivery *d, u32 *own_from, u32 *own_n)
+static ssize_t synsus_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
 {
-	const u8 *rec = synsus_record_ptr(synsus, seq);
-	u8 kind = rec[SYNSUS_VERDICT_OFF_KIND];
-	u32 k, f, off = 0, i, at;
+	struct mqnic_app_synsus *synsus = file->private_data;
+	ssize_t ret;
 
-	memcpy(d->record, rec, SYNSUS_VERDICT_RECORD_BYTES);
+	SYNSUS_FOP_ENTER(synsus);
+	ret = synsus_write_locked(synsus, file, buf, n);
+	SYNSUS_FOP_EXIT(synsus);
+	return ret;
+}
+
+/* ------------------------------------------------ read(): rounds out */
+
+/* Decode d->record (read()'s copy of the record) into d and size its payload.
+ * -ESTALE if a page the record names already holds a LATER round of the same
+ * node and fragment: the payload ring (2^pay_depth_log2 rounds) went round
+ * while the reader was away, and those bytes are gone. -EIO if a page carries
+ * anything else, which no lap explains.
+ *
+ * Our own bytes (LOCAL DELIVERY) are proposal-ring entries, *own_from ..
+ * + *own_n - 1, a whole piece each: a commit's own_first .. + frag_count[self]
+ * - 1; a HALT's or LEAVE's pending rounds, less any read() has handed over
+ * already (a time fault after a deadline: that round was committed). */
+static int synsus_build_delivery(struct mqnic_app_synsus *synsus, struct synsus_delivery *d, u32 *own_from, u32 *own_n)
+{
+	const u8 *rec = d->record;
+	u8 kind = rec[SYNSUS_VERDICT_OFF_KIND];
+	u32 k, f, off = 0, i, at, region_pages = 1u << (synsus->info.region_shift - SYNSUS_PAGE_SHIFT);
+
 	d->round_id = get_unaligned_be64(rec + SYNSUS_VERDICT_OFF_ROUND_ID);
 	d->seq = get_unaligned_be64(rec + SYNSUS_VERDICT_OFF_SEQ);
 	d->run_id = get_unaligned_be32(rec + SYNSUS_VERDICT_OFF_RUN_ID);
@@ -307,33 +343,33 @@ static int synsus_build_delivery(struct mqnic_app_synsus *synsus, u64 seq, struc
 		d->node_off[k] = off;
 		if (k >= d->node_count)
 			continue;
+		if (d->frag_count[k] > region_pages)
+			return -EIO;
 		if (k == d->self_index) {
 			*own_n = d->frag_count[k];
-			d->node_len[k] = *own_n * SYNSUS_PROPOSAL_PIECE_BYTES;
-			off += d->node_len[k];
-			continue;
-		}
-		if (!(d->present_set & (1u << k)))
-			continue;
-		for (f = 0; f < d->frag_count[k]; f++) {
-			const u8 *page = synsus_page_ptr(synsus, d->round_id, k, f);
-			u32 len = get_unaligned_be16(page + 28);
+		} else {
+			if (!(d->present_set & (1u << k)))
+				continue;
+			for (f = 0; f < d->frag_count[k]; f++) {
+				const u8 *page = synsus_page_ptr(synsus, d->round_id, k, f);
+				u64 round = get_unaligned_be64(page + SYNSUS_HDR_OFF_ROUND_ID);
+				bool ours = page[SYNSUS_HDR_OFF_KIND] == SYNSUS_HDR_KIND_PAYLOAD &&
+					    page[SYNSUS_HDR_OFF_NODE_ID] == k &&
+					    get_unaligned_be16(page + SYNSUS_HDR_OFF_FRAG_IDX) == f;
 
-			if (page[30] == 2 && page[14] == k && get_unaligned_be16(page + 32) == f &&
-			    (s64)(get_unaligned_be64(page + 20) - d->round_id) > 0)
-				return -ESTALE;
-			if (page[30] != 2 || page[14] != k ||
-			    get_unaligned_be64(page + 20) != d->round_id ||
-			    get_unaligned_be16(page + 32) != f ||
-			    len < 1 || len > SYNSUS_PROPOSAL_PIECE_BYTES) {
+				if (ours && round == d->round_id)
+					continue;
+				if (ours && (s64)(round - d->round_id) > 0)
+					return -ESTALE;
 				dev_warn_ratelimited(synsus->dev,
-					"page (round %llu, node %u, frag %u) carries kind %u node %u round %llu frag %u len %u\n",
-					d->round_id, k, f, page[30], page[14], get_unaligned_be64(page + 20),
-					get_unaligned_be16(page + 32), len);
+					"page (round %llu, node %u, frag %u) carries kind %u node %u round %llu frag %u\n",
+					d->round_id, k, f, page[SYNSUS_HDR_OFF_KIND], page[SYNSUS_HDR_OFF_NODE_ID], round,
+					get_unaligned_be16(page + SYNSUS_HDR_OFF_FRAG_IDX));
 				return -EIO;
 			}
-			d->node_len[k] += len;
 		}
+		/* every fragment carries a whole piece */
+		d->node_len[k] = d->frag_count[k] * SYNSUS_PROPOSAL_PIECE_BYTES;
 		off += d->node_len[k];
 	}
 	d->total_len = off;
@@ -372,17 +408,6 @@ static void synsus_build_outcome(struct mqnic_app_synsus *synsus, const struct s
 	d->own_sent[0] = (u8)o->sent;
 }
 
-static ssize_t synsus_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
-{
-	struct mqnic_app_synsus *synsus = file->private_data;
-	ssize_t ret;
-
-	SYNSUS_FOP_ENTER(synsus);
-	ret = synsus_write_locked(synsus, file, buf, n);
-	SYNSUS_FOP_EXIT(synsus);
-	return ret;
-}
-
 /* The next outcome read() hands over has been posted; a lapped cursor (64
  * outcomes posted while nobody read: they are rare) skips to the oldest left. */
 static const struct synsus_outcome *synsus_outcome_next(struct mqnic_app_synsus *synsus)
@@ -396,6 +421,43 @@ static const struct synsus_outcome *synsus_outcome_next(struct mqnic_app_synsus 
 		synsus->out_read = have;
 	smp_rmb();      /* the seq field, then the rest */
 	return o;
+}
+
+/* A torn read: the NIC's 64-byte record write is not always observed whole,
+ * and a record whose seq field has landed can still show the body of the
+ * record a lap older. Records come in round order across every kind and run,
+ * and two commits of one run in a row are consecutive rounds (a halt, leave
+ * or join breaks only the second rule); a record that breaks either is read
+ * again. Bounded: one that keeps breaking them is a real gap (a verdict the
+ * NIC dropped), and waiting on it would stall the reader for good. Caller
+ * holds read_lock. */
+static bool synsus_record_torn(struct mqnic_app_synsus *synsus, const u8 *rec)
+{
+	u64 round = get_unaligned_be64(rec + SYNSUS_VERDICT_OFF_ROUND_ID);
+	u32 run = get_unaligned_be32(rec + SYNSUS_VERDICT_OFF_RUN_ID);
+	u8 kind = rec[SYNSUS_VERDICT_OFF_KIND];
+
+	if (synsus->rd_last_round && synsus->rd_torn_streak < 1000 &&
+	    (round < synsus->rd_last_round ||
+	     (kind == SYNSUS_VERDICT_KIND_COMMIT && synsus->rd_last_kind == SYNSUS_VERDICT_KIND_COMMIT &&
+	      run == synsus->rd_last_run && round != synsus->rd_last_round + 1))) {
+		synsus->rd_torn_streak++;
+		return true;
+	}
+	synsus->rd_torn_streak = 0;
+	return false;
+}
+
+/* read()'s cursor to the hardware's next seq: the record it waited for, or a
+ * page of it, has been overwritten and will never come back. Records age out
+ * after 2^ver_depth_log2, pages after 2^pay_depth_log2 rounds. Caller holds
+ * read_lock. */
+static void synsus_cursor_to_present(struct mqnic_app_synsus *synsus)
+{
+	mutex_lock(&synsus->lock);
+	WRITE_ONCE(synsus->next_seq, synsus_readq_pair(synsus, SYNSUS_REG_SEQ_LO));
+	mutex_unlock(&synsus->lock);
+	synsus->rd_last_round = 0;      /* no predecessor to check the next record against */
 }
 
 /* Copy our own pieces, entries from .. from + n - 1 of the proposal ring. */
@@ -418,16 +480,17 @@ static void synsus_own_free_to(struct mqnic_app_synsus *synsus, u32 end)
 
 static ssize_t synsus_read_locked(struct mqnic_app_synsus *synsus, struct file *file, char __user *buf, size_t cap)
 {
-	struct synsus_delivery *d;
+	struct synsus_delivery d;
 	const struct synsus_outcome *o;
 	u64 seq;
 	u32 k, f, n = 0, max = synsus->rx_batch > 1 ? synsus->rx_batch : 1;
 	u32 own_from, own_n, i, end;
-	size_t done = 0;
+	size_t done = 0, size;
 	char __user *p;
+	u8 kind;
 	ssize_t ret;
 
-	if (cap < sizeof(*d))
+	if (cap < sizeof(d))
 		return -EMSGSIZE;
 
 	ret = mutex_lock_interruptible(&synsus->read_lock);
@@ -437,58 +500,48 @@ static ssize_t synsus_read_locked(struct mqnic_app_synsus *synsus, struct file *
 again:
 	if (!synsus_record_ready(synsus) && !synsus_outcome_next(synsus)) {
 		/* Lapped: the slot already holds a newer record than the one we
-		 * wait for, so ours was overwritten - records age out after
-		 * 2^ver_depth_log2 records. Skip to the present rather than wait
-		 * for a seq that will never come back. */
+		 * wait for, so ours was overwritten. Skip to the present rather
+		 * than wait for a seq that will never come back. */
 		u64 have = synsus_record_seq(synsus_record_ptr(synsus, synsus->next_seq));
 
-		if (have != ~0ULL && (s64)(have - synsus->next_seq) > 0) {
-			mutex_lock(&synsus->lock);
-			WRITE_ONCE(synsus->next_seq, synsus_readq_pair(synsus, SYNSUS_REG_SEQ_LO));
-			mutex_unlock(&synsus->lock);
-		}
+		if (have != ~0ULL && (s64)(have - synsus->next_seq) > 0)
+			synsus_cursor_to_present(synsus);
 		if (file->f_flags & O_NONBLOCK && !synsus_record_ready(synsus)) {
 			ret = -EAGAIN;
 			goto out;
 		}
+		/* Wait without read_lock: CONFIGURE and RESET_CURSOR take it. */
+		mutex_unlock(&synsus->read_lock);
 		synsus_poller_kick(synsus);
 		ret = wait_event_interruptible(synsus->wq, synsus_record_due(synsus) || synsus_outcome_due(synsus) ||
 						    READ_ONCE(synsus->dead));
 		if (ret)
-			goto out;
-		if (READ_ONCE(synsus->dead)) {
-			ret = -ENODEV;
-			goto out;
-		}
+			return ret;
+		if (READ_ONCE(synsus->dead))
+			return -ENODEV;
+		ret = mutex_lock_interruptible(&synsus->read_lock);
+		if (ret)
+			return ret;
 		goto again;     /* landed, or lapped while we slept: the check above decides */
 	}
-	d = kmalloc(sizeof(*d), GFP_KERNEL);
-	if (!d) {
-		ret = -ENOMEM;
-		goto out;
-	}
 	/* The first round is waited for; with rx_batch > 1 the rounds already
-	 * decided after it follow in the same call, as many as fit: at 2 us
-	 * rounds a read() a round paid the system call's fixed part (file
-	 * lookup, the life rwsem, usercopy checks: ~30 % of the reader's core)
-	 * 500k times a second (2026-10-13). An outcome goes before the next
-	 * record: it is about a round already behind us. */
+	 * decided after it follow in the same call, as many as fit, so the
+	 * system call's fixed cost is paid once for all of them. An outcome goes
+	 * before the next record: it is about a round already behind us. */
 	for (;;) {
-		size_t size;
-
 		o = synsus_outcome_next(synsus);
 		if (o) {
-			synsus_build_outcome(synsus, o, d);
-			size = SYNSUS_DLV_SIZE(d);
-			if (done + sizeof(*d) > cap) {
+			synsus_build_outcome(synsus, o, &d);
+			size = SYNSUS_DLV_SIZE(&d);
+			if (done + sizeof(d) > cap) {
 				if (done)
 					break;
 				ret = -EMSGSIZE;
-				goto out_free;
+				goto out;
 			}
-			if (copy_to_user(buf + done, d, sizeof(*d))) {
+			if (copy_to_user(buf + done, &d, sizeof(d))) {
 				ret = -EFAULT;
-				goto out_free;
+				goto out;
 			}
 			synsus->out_read++;
 			done += size;
@@ -496,80 +549,93 @@ again:
 				break;
 			continue;
 		}
-		if (!synsus_record_ready(synsus))
-			break;
 
+		/* Our own copy of the record: it is checked, decoded and handed over
+		 * as one snapshot, even if the NIC overwrites the slot meanwhile. */
 		seq = synsus->next_seq;
-		ret = synsus_build_delivery(synsus, seq, d, &own_from, &own_n);
+		if (!synsus_record_ready(synsus)) {
+			if (done)
+				break;
+			goto again;
+		}
+		memcpy(d.record, synsus_record_ptr(synsus, seq), SYNSUS_VERDICT_RECORD_BYTES);
+		if (synsus_record_seq(d.record) != seq || synsus_record_torn(synsus, d.record)) {
+			if (done)
+				break;
+			cpu_relax();
+			goto again;
+		}
+
+		ret = synsus_build_delivery(synsus, &d, &own_from, &own_n);
 		if (ret == -ESTALE) {
 			if (done)
 				break;          /* hand over what we have; the next call skips ahead */
-			/* Lapped on the payload ring (a reader stalled ~1.6 ms on S4,
-			 * 2026-10-06): skip to the present like a lapped record above,
-			 * and wait for the next whole round, instead of failing read(). */
-			mutex_lock(&synsus->lock);
-			WRITE_ONCE(synsus->next_seq, synsus_readq_pair(synsus, SYNSUS_REG_SEQ_LO));
-			mutex_unlock(&synsus->lock);
-			kfree(d);
+			/* Lapped on the payload ring: skip to the present like a lapped
+			 * record above, and wait for the next whole round. */
+			synsus_cursor_to_present(synsus);
 			goto again;
 		}
 		if (ret) {
 			if (done)
 				break;
-			goto out_free;
+			goto out;
 		}
-		size = SYNSUS_DLV_SIZE(d);
-		if (done + sizeof(*d) + d->total_len > cap) {
+		size = SYNSUS_DLV_SIZE(&d);
+		if (done + sizeof(d) + d.total_len > cap) {
 			if (done)
 				break;
 			ret = -EMSGSIZE;
-			goto out_free;
+			goto out;
 		}
 
 		p = buf + done;
-		if (copy_to_user(p, d, sizeof(*d))) {
+		if (copy_to_user(p, &d, sizeof(d))) {
 			ret = -EFAULT;
-			goto out_free;
+			goto out;
 		}
-		p += sizeof(*d);
-		for (k = 0; k < d->node_count; k++) {
-			if (!d->node_len[k])
+		p += sizeof(d);
+		for (k = 0; k < d.node_count; k++) {
+			if (!d.node_len[k])
 				continue;
-			if (k == d->self_index) {
+			if (k == d.self_index) {
 				if (synsus_copy_own(synsus, p, own_from, own_n)) {
 					ret = -EFAULT;
-					goto out_free;
+					goto out;
 				}
-				p += d->node_len[k];
+				p += d.node_len[k];
 				continue;
 			}
-			for (f = 0; f < d->frag_count[k]; f++) {
-				const u8 *page = synsus_page_ptr(synsus, d->round_id, k, f);
-				u32 len = get_unaligned_be16(page + 28);
-
-				if (copy_to_user(p, page + SYNSUS_PAGE_PAYLOAD_OFFSET, len)) {
+			for (f = 0; f < d.frag_count[k]; f++) {
+				if (copy_to_user(p, synsus_page_ptr(synsus, d.round_id, k, f) + SYNSUS_PAGE_PAYLOAD_OFFSET,
+						 SYNSUS_PROPOSAL_PIECE_BYTES)) {
 					ret = -EFAULT;
-					goto out_free;
+					goto out;
 				}
-				p += len;
+				p += SYNSUS_PROPOSAL_PIECE_BYTES;
 			}
 		}
-		/* handed over: the entries are the writer's again */
-		if (d->record[SYNSUS_VERDICT_OFF_KIND] == SYNSUS_VERDICT_KIND_COMMIT) {
-			synsus_own_free_to(synsus, d->own_first + d->frag_count[d->self_index]);
-		} else if (d->record[SYNSUS_VERDICT_OFF_KIND] != SYNSUS_VERDICT_KIND_JOIN) {
-			for (i = 0, end = d->own_first; i < 4; i++)
-				end += d->record[SYNSUS_VERDICT_OFF_EVENT_SENT + i];
+		/* Handed over: the entries are the writer's again. A join's own_first
+		 * is the next entry to go: everything before it is behind us (or was
+		 * dropped by a flush and never sent). */
+		kind = d.record[SYNSUS_VERDICT_OFF_KIND];
+		if (kind == SYNSUS_VERDICT_KIND_COMMIT) {
+			synsus_own_free_to(synsus, d.own_first + d.frag_count[d.self_index]);
+		} else if (kind == SYNSUS_VERDICT_KIND_JOIN) {
+			synsus_own_free_to(synsus, d.own_first);
+		} else if (kind == SYNSUS_VERDICT_KIND_HALT || kind == SYNSUS_VERDICT_KIND_LEAVE) {
+			for (i = 0, end = d.own_first; i < 4; i++)
+				end += d.record[SYNSUS_VERDICT_OFF_EVENT_SENT + i];
 			synsus_own_free_to(synsus, end);
 		}
 		WRITE_ONCE(synsus->next_seq, seq + 1);
+		synsus->rd_last_round = d.round_id;
+		synsus->rd_last_run = d.run_id;
+		synsus->rd_last_kind = kind;
 		done += size;
 		if (++n >= max || (!synsus_record_ready(synsus) && !synsus_outcome_next(synsus)))
 			break;
 	}
 	ret = done;
-out_free:
-	kfree(d);
 out:
 	mutex_unlock(&synsus->read_lock);
 	return ret;
@@ -605,18 +671,19 @@ void synsus_datapath_reset_cursor(struct mqnic_app_synsus *synsus)
 	synsus->woken_seq = synsus->next_seq - 1;
 	synsus->out_read = synsus->out_next;
 	mutex_unlock(&synsus->lock);
+	synsus->rd_last_round = 0;
 	mutex_unlock(&synsus->read_lock);
 }
 
 /* --------------------------------------------- mmap(): the zero-copy path */
 
-static int synsus_mmap_pages(struct vm_area_struct *vma, struct page *page, u64 bytes)
+static int synsus_mmap_pages(struct vm_area_struct *vma, const struct synsus_ring *r)
 {
 	unsigned long size = vma->vm_end - vma->vm_start;
 
-	if (size > bytes)
+	if (size > r->bytes)
 		return -EINVAL;
-	return remap_pfn_range(vma, vma->vm_start, page_to_pfn(page), size, vma->vm_page_prot);
+	return remap_pfn_range(vma, vma->vm_start, page_to_pfn(r->page), size, vma->vm_page_prot);
 }
 
 static int synsus_mmap_locked(struct mqnic_app_synsus *synsus, struct vm_area_struct *vma)
@@ -627,28 +694,27 @@ static int synsus_mmap_locked(struct mqnic_app_synsus *synsus, struct vm_area_st
 	switch (off) {
 	case SYNSUS_MMAP_PROP_RING:
 		/* a zero-copy proposer rings the doorbell itself from now on:
-		 * write()'s copy of the producer can no longer be trusted */
+		 * write()'s copy of the producer may be stale */
 		WRITE_ONCE(synsus->producer_stale, true);
-		return synsus_mmap_pages(vma, synsus->prop_page, synsus->info.prop_ring_bytes);
+		return synsus_mmap_pages(vma, &synsus->prop);
 	case SYNSUS_MMAP_PAY_RING:
-		return synsus_mmap_pages(vma, synsus->pay_page, synsus->info.pay_ring_bytes);
+		return synsus_mmap_pages(vma, &synsus->pay);
 	case SYNSUS_MMAP_VER_RING:
-		return synsus_mmap_pages(vma, synsus->ver_page, synsus->info.ver_ring_bytes);
+		return synsus_mmap_pages(vma, &synsus->ver);
 	case SYNSUS_MMAP_OUTCOME:
-		return synsus_mmap_pages(vma, synsus->out_page, PAGE_SIZE);
+		if (size > PAGE_SIZE)
+			return -EINVAL;
+		return remap_pfn_range(vma, vma->vm_start, page_to_pfn(synsus->out_page), size, vma->vm_page_prot);
 	case SYNSUS_MMAP_REGS: {
 		/* the Synsus register page inside the application BAR, uncached */
 		phys_addr_t phys = synsus->mdev->app_hw_regs_phys +
 				   (synsus->synsus_rb->regs - (u8 __iomem *)synsus->app_hw_addr);
 
-		if (size != PAGE_SIZE || (phys & (PAGE_SIZE - 1)))
+		/* MAP_SHARED only: remap_pfn_range() renumbers a private mapping's
+		 * page offset, and remove() finds the mapping by it */
+		if (size != PAGE_SIZE || (phys & (PAGE_SIZE - 1)) || !(vma->vm_flags & VM_SHARED))
 			return -EINVAL;
 		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0)
-		vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
-#else
-		vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
-#endif
 		return io_remap_pfn_range(vma, vma->vm_start, phys >> PAGE_SHIFT, size, vma->vm_page_prot);
 	}
 	default:
@@ -692,6 +758,7 @@ static int synsus_open(struct inode *inode, struct file *file)
 	if (!synsus)
 		return -ENODEV;
 	file->private_data = synsus;
+	file->f_mapping = synsus->inode->i_mapping;
 	return 0;
 }
 
@@ -724,6 +791,13 @@ int synsus_datapath_add(struct mqnic_app_synsus *synsus)
 	mutex_init(&synsus->read_lock);
 	init_waitqueue_head(&synsus->wq);
 	init_waitqueue_head(&synsus->poller_wq);
+
+	synsus->inode = alloc_anon_inode(synsus_fs_mnt->mnt_sb);
+	if (IS_ERR(synsus->inode)) {
+		ret = PTR_ERR(synsus->inode);
+		synsus->inode = NULL;
+		return ret;
+	}
 
 	synsus->minor = ida_alloc_max(&synsus_minor_ida, SYNSUS_MAX_DEVICES - 1, GFP_KERNEL);
 	if (synsus->minor < 0)
@@ -775,9 +849,13 @@ fail_ida:
 
 /* Called by remove() with the device marked dead and no file operation in
  * flight. Files still open keep their references; they get ENODEV from
- * here on and the last of them frees the struct and the pages. */
+ * here on and the last of them frees the struct and the pages. The register
+ * page goes out of every process now: a later access faults (SIGBUS) instead
+ * of reaching whatever the BAR becomes. The rings stay mapped: they are
+ * memory, and still the process's until it unmaps them. */
 void synsus_datapath_remove(struct mqnic_app_synsus *synsus)
 {
+	unmap_mapping_range(synsus->inode->i_mapping, SYNSUS_MMAP_REGS, PAGE_SIZE, 1);
 	kthread_stop(synsus->poller);
 	mutex_lock(&synsus_table_lock);
 	synsus_by_minor[synsus->minor] = NULL;
@@ -789,27 +867,45 @@ void synsus_datapath_remove(struct mqnic_app_synsus *synsus)
 	synsus->minor = -1;
 }
 
+/* At the last put: no file is open, so no mapping is left on the inode. */
+void synsus_datapath_free(struct mqnic_app_synsus *synsus)
+{
+	if (synsus->inode)
+		iput(synsus->inode);
+	synsus->inode = NULL;
+}
+
 int synsus_datapath_module_init(void)
 {
 	int ret;
 
+	synsus_fs_mnt = kern_mount(&synsus_fs_type);
+	if (IS_ERR(synsus_fs_mnt))
+		return PTR_ERR(synsus_fs_mnt);
 	ret = alloc_chrdev_region(&synsus_devt_base, 0, SYNSUS_MAX_DEVICES, "synsus");
 	if (ret)
-		return ret;
+		goto fail_mnt;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
 	synsus_class = class_create(THIS_MODULE, "synsus");
 #else
 	synsus_class = class_create("synsus");
 #endif
 	if (IS_ERR(synsus_class)) {
-		unregister_chrdev_region(synsus_devt_base, SYNSUS_MAX_DEVICES);
-		return PTR_ERR(synsus_class);
+		ret = PTR_ERR(synsus_class);
+		goto fail_region;
 	}
 	return 0;
+
+fail_region:
+	unregister_chrdev_region(synsus_devt_base, SYNSUS_MAX_DEVICES);
+fail_mnt:
+	kern_unmount(synsus_fs_mnt);
+	return ret;
 }
 
 void synsus_datapath_module_exit(void)
 {
 	class_destroy(synsus_class);
 	unregister_chrdev_region(synsus_devt_base, SYNSUS_MAX_DEVICES);
+	kern_unmount(synsus_fs_mnt);
 }

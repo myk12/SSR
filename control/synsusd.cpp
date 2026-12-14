@@ -33,15 +33,14 @@
  * (synsus_csr 0x040-0x084), and synsusd writes them at start-up. It finds its own
  * [nodeN] section by hostname, derives them from [cluster] (round_ns,
  * prop_ns, ctrl_prop_ns, guard_ns, frags_per_round, pipe_depth,
- * ctrl_offset_ns) and the bitstream's BUILD / LIMITS constants - the
- * arithmetic that used to be localparams in synsus_dataplane.v - checks that a
+ * ctrl_offset_ns) and the bitstream's BUILD / LIMITS constants, checks that a
  * round's paced payload fits, and hands the numbers to the driver
  * (SYNSUS_IOC_CONFIGURE). The FPGA derives nothing.
  *
  * THE TWO PORTS (synsus.cfg). Port 0, synsus_iface, carries the Synsus protocol and
  * nothing else; port 1, ctl_iface, carries everything else - PTP, this
- * service, ssh. The testbed keeps every port in its own network namespace
- * (testbed-fabric: fpgaN_p1, fpgaN_p2), so synsusd runs in ctl_iface's namespace -
+ * service, ssh. Each port may sit in its own network namespace
+ * (synsus_netns, ctl_netns), so synsusd runs in ctl_iface's namespace -
  * that is where PTP and its listener live - and reaches over into synsus_netns
  * only to bring synsus_iface up (the MAC has to run for the core's frames).
  *
@@ -59,19 +58,18 @@
  *                                              cluster's grandmaster
  *   phc2sys -s ctl_iface -c CLOCK_REALTIME -w  only with [cluster] phc2sys = 1
  *
- * phc2sys is OFF by default (2026-10-05). CLOCK_REALTIME is the machine's,
- * not ours: on the lab hosts ntpd steers it, and on the GPU servers a lab PTP
- * service (ptp4l-nccl, S5 its grandmaster, CLOCK_REALTIME its source)
- * depends on it - our phc2sys fighting it dragged that whole PTP domain by
- * up to 2 s. Nothing of ours needs the mirror: the core reads the PHC, and
+ * phc2sys is OFF by default. CLOCK_REALTIME is the machine's, not ours:
+ * ntpd or another PTP service may steer it or depend on it, and a phc2sys
+ * fighting that service can drag its whole PTP domain by seconds.
+ * Nothing of ours needs the mirror: the core reads the PHC, and
  * an application keeps its own CLOCK_MONOTONIC_RAW -> PHC mapping (synsus_clock.h).
  *
  * (mqnic sets the PHC from the system time at probe, so the grandmaster's
  * free-running PHC is roughly wall-clock time; run ids need only that it
  * moves forward.) A thread asks ptp4l (pmc over its management socket);
  * GetStatus passes the last answer up with ptp_stable (port locked, within
- * ptp_max_offset_ns for 3 samples), which the coordinator uses; synsusctl and
- * synsustb gate a manual start on it.
+ * ptp_max_offset_ns for 3 samples), which the coordinator uses; synsusctl
+ * gates a manual start on it.
  *
  * The data path is not synsusd's business: an application opens the same device and uses write()/read() or
  * mmap() itself.
@@ -131,8 +129,8 @@ pid_t spawn(std::vector<const char *> argv, const char *log = nullptr)
     if (pid == 0) {
         if (log) {
             /* detached, and its output in a file of its own: on our stdout it
-             * kept writing at its old offset into the synsusd.log the next synsusd
-             * truncated, which made the log sparse and unreadable */
+             * would keep writing at its old offset into the synsusd.log the next
+             * synsusd truncates, which makes the log sparse and unreadable */
             setsid();
             int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (fd >= 0) {
@@ -187,24 +185,23 @@ bool start_ptp(const char *iface, bool gm, bool phc2sys, const std::string &log,
     bool kept = false;
     /* ptp4l outlives synsusd (detached, reused by the next one): a synsusd that
      * dies and comes back finds its clock still locked, instead of waiting
-     * seconds for a new ptp4l to converge (F1w, 2026-10-08); synsustb stop stops
-     * it. A fast Sync rate (ptp_log_sync_interval, below) for fresh samples
+     * seconds for a new ptp4l to converge. A fast Sync rate
+     * (ptp_log_sync_interval, below) for fresh samples
      * after a fault, and a step for an offset over 500 ns: a PHC
-     * stepped away (F5) comes back at the next Sync instead of slewing for
+     * stepped away comes back at the next Sync instead of slewing for
      * seconds - a running node's offset is +-20 ns, far below it.
      * tx_timestamp_timeout 50 ms and fault_reset_interval ASAP: with the
-     * defaults (1 ms, 2^4 s) the grandmaster missed one TX timestamp while its
-     * host sent the incast (E11, 2026-10-19 00:49), went FAULTY for 16 s and
-     * MASTER again 6 s later; the slaves free-ran for 22 s, drifted ~0.3 us
-     * apart and the cluster could not hold a run for 9 s. */
+     * defaults (1 ms, 2^4 s) a grandmaster whose host is busy sending can miss
+     * one TX timestamp and go FAULTY for 16 s; the slaves free-run, drift
+     * ~0.3 us apart and the cluster cannot hold a run. */
     if (ptp4l_running(iface)) {
         printf("ptp4l: already running on %s, kept\n", iface);
         kept = true;
     } else {
         /* [cluster] ptp_log_sync_interval: log2 seconds between Syncs, -7 (128 a
          * second) unless set; the slaves follow the grandmaster's rate. 128 against
-         * 16 (2026-10-19, 5 NICs, 10 min each): sd 7.2 -> 6.9 ns, samples over
-         * 50 ns 78 -> 6.5 per million; 256 a second gained nothing more. */
+         * 16 (5 NICs, 10 min each): sd 7.2 -> 6.9 ns, samples over
+         * 50 ns 78 -> 6.5 per million; 256 a second gains nothing more. */
         static std::string sync_arg;
         sync_arg = "--logSyncInterval=" + std::to_string(log_sync);
         std::vector<const char *> ptp4l = {"ptp4l", "-i", iface, "-H", "-2", "-m", "-q",
@@ -266,97 +263,84 @@ Ptp ptp_query(const std::string &uds)
 
 /* THE ROUND, DERIVED. The inputs are the physical facts in synsus.cfg and the
  * bitstream's own constants (synsus_info); the outputs are the instants the
- * core and the tx engine compare against. docs/round_structure.md 3,
- * docs/count_ack.md 5, docs/rev104.md 3 (pacing) and docs/pipeline.md 2 (D,
- * x) are the argument:
+ * core and the tx engine compare against:
  *
- *   frame_ns     one fragment on the wire: a page (1024 B since rev106, 2048 in
- *                rev104-105, 4096 before) plus FCS, preamble and inter-frame
- *                gap, 1048 B (83.84 ns at 100G)
+ *   frame_ns     one fragment on the wire: a page (1024 B) plus FCS, preamble
+ *                and inter-frame gap, 1048 B (83.84 ns at 100G)
  *   ctrl_ns      one 64 B control frame (6)
- *   tx_start     x (ctrl_offset_ns, below; default the settle). Our control
+ *   tx_start     x (ctrl_offset_ns, below; default ack_freeze). Our control
  *                frame carries round cur - D's counts, final once its last
- *                fragment has landed and the tracker has settled - and the
- *                cutoff guarantees that, skew included. Two
- *                terms used to sit here and both are gone: a dead zone of a
- *                whole prop (round_structure.md 2's reasoning from before the
- *                cutoff existed, when payload ran to the boundary; count_ack.md
- *                5 carried it over unexamined and on the board it cost a
- *                one-hop delay per round) and a guard, meant to keep a fast
- *                peer's control frame from reaching us before our own boundary.
- *                That needs the frame to cross the fabric in less than the
- *                clock skew; measured, a control hop is ~1.6 us against a skew
- *                of tens of ns, so the fabric absorbs the skew on its own and
- *                the guard belongs where it is still needed: in the deadline
- *                (2026-10-03, the author's observation). Checked below as
- *                ctrl_prop > 2 guard (and prop > 2 guard).
+ *                fragment has landed and the tracker's counts have frozen - and the
+ *                cutoff guarantees that, skew included. No dead zone is
+ *                needed: the cutoff keeps payload clear of the boundary. No
+ *                guard is needed either: a fast peer's control frame could
+ *                reach us before our own boundary only if it crossed the
+ *                fabric faster than the clock skew, and a control hop is
+ *                ~1.6 us against a skew of tens of ns. The guard belongs in
+ *                the deadline. Checked below as ctrl_prop > 2 guard (and
+ *                prop > 2 guard).
  *   deadline     a peer's control frame left at its tx_start on a clock up to
  *                guard behind ours, arrived ctrl_prop later, N-1 of them
- *                serialised, and the ladder's settle. ctrl_prop is the CONTROL
+ *                serialised, and ack_freeze for the receive ladder. ctrl_prop is the CONTROL
  *                frame's one-hop delay, apart from prop: at tx_start the egress
  *                queues are empty (the cutoff saw to that), so a 64 B control
  *                frame crosses in ~1.6 us, while a 1 KiB fragment takes ~1.9-2.0
  *                us and may wait behind another peer's fragment at the
- *                receiver's egress (2026-10-05, 4 KiB: 1.6 against 2.5 us).
- *                Defaults to prop.
+ *                receiver's egress. Defaults to prop.
  *   prop         the FRAGMENT's one-hop delay UNDER LOAD, egress queueing
  *                included: the loaded maximum plus a margin (1 KiB: max 2.03
  *                us at N = 3, one frame more per extra peer: prop 2150 + (N-3)
  *                x 84). Set from an unloaded figure, a fragment started just
- *                before the cutoff landed after a peer's boundary, that peer's
- *                count fell one short and it halted (2026-10-05, 4 KiB)
- *   pay_gap      after our control frame, before payload: 2*guard + ctrl_ns,
- *                so our payload cannot queue ahead of a late peer's control
- *                frame at a switch egress
+ *                before the cutoff can land after a peer's boundary: that
+ *                peer's count falls one short and it halts
+ *   pay_start    where our payload after the control frame may start:
+ *                x + 2*guard + ctrl_ns, when every peer's control frame of the
+ *                round has left, so our payload cannot queue ahead of a late
+ *                one at a switch egress
  *   pace_period  the rate cap: a fragment every (N-1) frame times (plus
  *                PACE_MARGIN), counted from one fragment's start to the next
  *                one's, so a receiver taking from N-1 peers never exceeds line
- *                rate. Until rev104 the tx engine counted a gap from the
- *                frame's last beat, the bus hands a frame over faster than the
- *                wire takes it, and this had to subtract the bus time; with
- *                (N-2) frame times instead the sender spaced fragments 592 ns
- *                apart instead of 659 (2026-10-06), two peers overfilled a
- *                receiver's port by 12 %, the hop reached 4.6 us at 43
- *                fragments a round, past prop_ns, and a node halted. If the
+ *                rate. With (N-2) frame times instead, two peers overfill a
+ *                receiver's port by 12 %, the hop grows past prop_ns and a
+ *                node halts. If the
  *                MAC stalls the period between starts only grows, which is safe
  *   geometry     region_shift, pay_depth_log2, prop_depth_log2: below
  *   cutoff       the last start whose fragment is counted at every peer
  *                before that peer's boundary into R+D
- *   pipe_depth   D (docs/pipeline.md): round R's fragments may arrive until the
+ *   pipe_depth   D: round R's fragments may arrive until the
  *                boundary into R+D, its ack goes out in R+D's control frame and
  *                R is decided at R+D's deadline. 1 is the round without a
  *                pipeline. The cutoff is the earliest of the arrival bound (D x
- *                round + (x - settle) - frame - prop - guard - settle), our own
+ *                round + (x - ack_freeze) - frame - prop - guard - ack_freeze), our own
  *                wire before the next round (round - frame) and the next
  *                round's control band (round + x - (prop - ctrl_prop), see the
  *                code), so no control frame waits behind one of our fragments.
  *                The control frame is not pipelined: it arrives and is judged
  *                inside its own round
  *
- *   ctrl_offset_ns  x, where in the round our control frame leaves (rev107, docs/pipeline.md
- *                "The control-frame offset x"; default the settle = the round's start).
- *                Round cur - D's counts freeze at x - settle, so the arrival bound
- *                above becomes D x round + (x - settle) - frame - prop - guard -
- *                settle, the deadline moves with x, and the round's payload may
+ *   ctrl_offset_ns  x, where in the round our control frame leaves (default
+ *                ack_freeze = the round's start).
+ *                Round cur - D's counts freeze at x - ack_freeze, so the arrival bound
+ *                above becomes D x round + (x - ack_freeze) - frame - prop - guard -
+ *                ack_freeze, the deadline moves with x, and the round's payload may
  *                also go out BEFORE the control frame: the pre-window [16,
  *                pre_end), pre_end = x - (prop - ctrl_prop) (no fragment of ours
  *                meets the round's control frames at a receiver's egress) and at
  *                least a frame before x (none still on our wire then). With x at
- *                the settle every formula is the one before.
+ *                ack_freeze every formula is the one before.
  *
- * and the checks that used to be $error()s at elaboration. */
+ * and the checks the configuration must pass. */
 synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t node_id, uint32_t node_count)
 {
     const long long round = cfg.num("cluster", "round_ns"), prop = cfg.num("cluster", "prop_ns"),
                     guard = cfg.num("cluster", "guard_ns"), frags = cfg.num("cluster", "frags_per_round");
     const long long ctrl_prop = cfg.s.at("cluster").count("ctrl_prop_ns") ? cfg.num("cluster", "ctrl_prop_ns") : prop;
     const long long depth = cfg.s.at("cluster").count("pipe_depth") ? cfg.num("cluster", "pipe_depth") : 1;
-    const long long settle = info.settle_ns, clk = info.clk_mhz, rate = info.line_rate_gbps;
-    const long long x = cfg.s.at("cluster").count("ctrl_offset_ns") ? cfg.num("cluster", "ctrl_offset_ns") : settle;
+    const long long ack_freeze = info.ack_freeze_ns, clk = info.clk_mhz, rate = info.line_rate_gbps;
+    const long long x = cfg.s.at("cluster").count("ctrl_offset_ns") ? cfg.num("cluster", "ctrl_offset_ns") : ack_freeze;
     const long long wire_bits = ((long long)info.page_bytes + 4 + 8 + 12) * 8, ctrl_bits = 64 * 8;   /* + FCS, preamble, IFG */
     const long long frame_ns = (wire_bits + rate - 1) / rate, ctrl_ns = (ctrl_bits + rate - 1) / rate;
     const double PACE_MARGIN = 0.02;   /* the senders' combined rate at 98 % of the port: its queue drains */
-    auto cycles = [&](long long ns) { return (ns * clk + 999) / 1000; };
     auto fail = [](const std::string &why) { fprintf(stderr, "synsus.cfg: %s\n", why.c_str()); exit(2); };
 
     synsus_config c{};
@@ -368,10 +352,9 @@ synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t nod
     c.round_ns = round;
     c.rounds_per_sec = 1000000000LL / round;
     c.tx_start_ns = x;
-    c.ctrl_deadline_ns = c.tx_start_ns + guard + ctrl_prop + (node_count - 1) * ctrl_ns + settle;
-    c.pay_gap = cycles(2 * guard + ctrl_ns);
-    /* The rate cap is a period, start to start (rev104; until then a gap after
-     * the last beat, and this subtracted the bus time): N-1 senders share a
+    c.ctrl_deadline_ns = c.tx_start_ns + guard + ctrl_prop + (node_count - 1) * ctrl_ns + ack_freeze;
+    c.pay_start_ns = x + 2 * guard + ctrl_ns;
+    /* The rate cap is a period, start to start: N-1 senders share a
      * receiver's port at 98 % of it. 43 cycles (172 ns) at N = 3, 1 KiB. */
     c.pace_period = (uint32_t)ceil((double)wire_bits * (node_count - 1) / rate * clk / 1000.0 * (1.0 + PACE_MARGIN));
     /* With a pipeline the last fragments of a round are in flight when the next
@@ -379,17 +362,17 @@ synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t nod
      * egress at about s + prop, the next round's control frames at round + tx_start
      * + ctrl_prop, and a control frame queued behind a fragment misses its deadline
      * (2 us, D = 3, cutoff 1916: 15-25 k late control frames a node in 10 s and a
-     * halt every ~75 ms; the same D with the cutoff at 1684: none, 2026-10-12). So
+     * halt every ~75 ms; the same D with the cutoff at 1684: none). So
      * the cutoff stays (prop - ctrl_prop) before the next round's control frame.
-     * With D = 1 and x at the settle the arrival bound is the smallest of the three. */
-    c.pay_cutoff_ns = std::min({depth * round + (x - settle) - frame_ns - prop - guard - settle, round - frame_ns,
+     * With D = 1 and x at ack_freeze the arrival bound is the smallest of the three. */
+    c.pay_cutoff_ns = std::min({depth * round + (x - ack_freeze) - frame_ns - prop - guard - ack_freeze, round - frame_ns,
                                 round + x - (prop - ctrl_prop)});
     /* The pre-window, with the control frame mid-round (above). Its first
      * fragment can start ~24 ns in (the window opens at 16, registered); one
      * that would not fit a whole pace period is not worth a window. */
     const long long PRE_FIRST_NS = 24;
     long long pre_end = 0;
-    if (x > settle) {
+    if (x > ack_freeze) {
         pre_end = std::min(x - (prop - ctrl_prop), x - frame_ns - 16);
         if (pre_end < PRE_FIRST_NS + (long long)c.pace_period * 1000 / clk) pre_end = 0;
     }
@@ -398,57 +381,57 @@ synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t nod
     c.frags_per_round = frags;
     c.probe = cfg.s.at("cluster").count("probe") ? (uint32_t)cfg.num("cluster", "probe") : 1;
 
-    /* When the fragments really start (measured 2026-10-07, 8000/2500/16 under a
-     * full ring: 15.27 fragments a round, not 16). The tx engine counts in core
+    /* When the fragments really start (measured at round 8000, prop 2500, 16
+     * fragments, under a full ring: 15.27 fragments a round, not 16). The tx engine counts in core
      * cycles, and the core clock is the PCIe user clock: the host's reference is
      * spread-spectrum (down to -0.5 %), so a cycle is 4.00 to 4.02 PHC ns, 340.85
      * on average over a pace period (+2500 ppm, the mean of the spread). Counted
-     * in cycles from the start pulse, which comes one cycle after the first core
-     * cycle whose offset reaches tx_start (so up to two cycles late): first start
-     * = pulse + pay_gap + 1 cycles (148..152 ns at 8000 ns, measured), each next
-     * one P cycles later. On top, the core's view of the PHC (Corundum's ToD CDC
-     * into that clock) wanders: fragment starts 5 periods apart vary by -19..+22
-     * ns (p1..p99). The old model (ctrl_ns + pay_gap_ns + (frags-1) P x 4 ns) put
-     * the 16th start 6 ns before the cutoff; it really lands 5248..5278 and
-     * missed the cutoff in 3 rounds of 4. A config that fails this check still
+     * in cycles from the first admission after the control frame, which comes up
+     * to two cycles after the core's offset reaches pay_start (the cycle that
+     * reaches it, and the window's register) - or a pace period after the
+     * pre-window's last fragment, if that is later: the rate cap runs across
+     * the control frame. Each next one is P cycles later. On top, the core's
+     * view of the PHC (Corundum's ToD CDC into that clock) wanders: fragment
+     * starts 5 periods apart vary by -19..+22 ns (p1..p99). A config that fails this check still
      * runs safely (the cutoff is enforced in hardware), it just sends fewer
      * fragments a round than it says, and every load computed from frags is off. */
     const double SSC = 0.005;            /* the longest core cycle, relative */
     const long long TOD_WANDER_NS = 20;  /* the core's ToD against the PHC */
-    const long long first_start = c.tx_start_ns + 2 * 1000 / clk + (c.pay_gap + 1) * 1000 / clk;
     const long long period_ns = (long long)c.pace_period * 1000 / clk;     /* start to start, nominal */
-    /* the pre-window's share (rev107): starts at PRE_FIRST_NS, one a period
+    /* the pre-window's share: starts at PRE_FIRST_NS, one a period
      * (slow core clock), the last before pre_end; the rest goes after the
      * control frame and is checked against the cutoff below */
     const long long n_pre = pre_end ? std::max(0LL, (long long)floor((pre_end - PRE_FIRST_NS - TOD_WANDER_NS) /
                                                                    (period_ns * (1.0 + SSC))) + 1) : 0;
     const long long post = std::max(1LL, frags - n_pre);
-    const long long last_start = c.tx_start_ns + 2 * 1000 / clk +
-        (long long)ceil((c.pay_gap + 1 + (post - 1) * (double)c.pace_period) * 1000.0 / clk * (1.0 + SSC)) + TOD_WANDER_NS;
+    const long long first_start = std::max((long long)c.pay_start_ns + 2 * 1000 / clk,
+                                           n_pre ? PRE_FIRST_NS + (long long)ceil(n_pre * period_ns * (1.0 + SSC)) + TOD_WANDER_NS : 0LL);
+    const long long last_start = first_start +
+        (long long)ceil((post - 1) * (double)c.pace_period * 1000.0 / clk * (1.0 + SSC)) + TOD_WANDER_NS;
     if (node_count < 2 || node_count > info.node_count_max)
         fail("node count must be 2.." + std::to_string(info.node_count_max) + " (the bitstream's LIMITS2[31:24]; the ack vector has 8 bytes)");
     if (node_id >= node_count) fail("node id past the node count");
     if (c.quorum < 1 || c.quorum > node_count) fail("quorum must be 1..N");
     if (1000000000LL % round) fail("round_ns must divide 1e9, or every second ends with a short round");
-    /* the registers' widths (synsus_csr CFG WIDTHS, RB 0xA00): every instant in the
-     * round [14:0], the rounds a second [18:0], the two cycle counts [7:0]; the
+    /* the registers' widths (synsus_csr CFG WIDTHS): every instant in the
+     * round [14:0], the rounds a second [18:0], the pace period [7:0]; the
      * instants are all below round_ns (checked below) */
     if (round < 1908 || round > 32767) fail("round_ns must be 1908..32767 (CFG_ROUND_NS [14:0], CFG_ROUNDS_PER_SEC [18:0])");
-    if (c.pace_period > 255 || c.pay_gap > 255) fail("the pace period and the skew gap must be below 256 cycles (CFG_PACE_PERIOD, CFG_PAY_GAP [7:0])");
+    if (c.pace_period > 255) fail("the pace period must be below 256 cycles (CFG_PACE_PERIOD [7:0])");
     if (c.ctrl_deadline_ns <= c.tx_start_ns + ctrl_prop) fail("no control frame could ever be in time: raise round_ns or cut prop_ns");
     if (ctrl_prop <= 2 * guard) fail("ctrl_prop_ns must exceed twice guard_ns: the fabric delay is what keeps a fast peer's control frame from arriving before our boundary");
     if (prop <= 2 * guard) fail("prop_ns must exceed twice guard_ns: the fabric delay is what keeps a fast peer's control frame from arriving before our boundary");
     if (c.ctrl_deadline_ns + info.eval_settle_cycles * 1000 / clk + 100 >= round)
         fail("the control deadline plus the evaluation settle leaves no payload period");
-    if (c.pay_cutoff_ns <= c.tx_start_ns) fail("the payload cutoff is before the control frame: round_ns is too short");
-    if (x < settle || x >= round)
-        fail("ctrl_offset_ns must be in [the settle (" + std::to_string(settle) + "), round_ns)");
+    if (c.pay_cutoff_ns <= c.pay_start_ns) fail("the payload cutoff is before the payload after the control frame may start: round_ns is too short");
+    if (x < ack_freeze || x >= round)
+        fail("ctrl_offset_ns must be in [ack_freeze (" + std::to_string(ack_freeze) + "), round_ns)");
     if (depth < 1 || depth > (long long)info.pipe_depth_max)
         fail("pipe_depth must be 1.." + std::to_string(info.pipe_depth_max));
     if (frags < 1 || frags > (long long)info.region_pages)
         fail("frags_per_round must be 1.." + std::to_string(info.region_pages) + " (the largest region's pages)");
 
-    /* The rings' geometry for this round (docs/rev104.md 2). A region holds a
+    /* The rings' geometry for this round. A region holds a
      * round's fragments of one node, in a power of two of pages; the payload
      * ring as many rounds as the driver's ring (allocated once, pay_ring_mib)
      * holds, so every round length keeps the same memory and the longest span
@@ -469,10 +452,10 @@ synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t nod
             c.pay_depth_log2++;
         if (c.pay_depth_log2 < 4)
             fail("the payload ring holds fewer than 16 rounds at this geometry: load the module with a larger pay_ring_mib");
-        /* Local delivery (docs/local_delivery.md): an entry is the host's
+        /* Local delivery: an entry is the host's
          * until its round is decided, D+1 rounds after it was sent at the
          * latest, so those rounds' fragments are in use on top of the NIC's
-         * slots and the two rounds of queue the ring held before. */
+         * slots and two rounds of queue. */
         const uint32_t want = ((uint32_t)c.pipe_depth + 1 + 2) * (uint32_t)frags + info.prop_slots;
         c.prop_depth_log2 = 6;
         while ((1u << c.prop_depth_log2) < want && c.prop_depth_log2 < info.prop_depth_log2_max) c.prop_depth_log2++;
@@ -487,9 +470,8 @@ synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t nod
     }
     /* No check of the receive stage against the round: under speculative delivery a frame holds its slot only
      * until its DMA write completes, so the stage is sized by the port rate times the DMA turnaround plus the PCIe
-     * stalls it should ride out, whatever the round length, depth, N or frags. The rule that stood here,
-     * (N-1) x frags x rounds still arriving <= stage slots, sized it as if the NIC held whole rounds (2026-11-23,
-     * ~/synsus-results/e19_stage: ~25 slots at line rate, ~87 under a 7.9-us PCIe write stall, 256 built). A full
+     * stalls it should ride out, whatever the round length, depth, N or frags: ~25 slots at line rate, ~87 under
+     * a 7.9-us PCIe write stall, 256 built. A full
      * stage drops the frame and counts it (STAGE_FULL): that node halts like after a lost frame, never unsafely. */
     if (frags > n_pre && last_start > c.pay_cutoff_ns)
         fail("a round's paced payload does not fit: the last of " + std::to_string(post) + " fragments after the control frame (" +
@@ -497,25 +479,24 @@ synsus_config derive_round(const Cfg &cfg, const synsus_info &info, uint32_t nod
              std::to_string(last_start) + " ns, past the cutoff at " + std::to_string(c.pay_cutoff_ns) +
              " ns; fewer frags_per_round or a longer round_ns");
     printf("round: %u ns, pipeline depth %u, N %u, quorum %u; ctrl frame at %u, deadline %u, payload [24, %u) + [%lld, %u], %u frags, "
-           "pace %u cycles (a fragment every %lld ns), skew gap %u cycles (prop %lld, ctrl_prop %lld, guard %lld, settle %lld, frame %lld ns), probe %s; "
+           "pace %u cycles (a fragment every %lld ns), payload after the control frame from %u (prop %lld, ctrl_prop %lld, guard %lld, ack_freeze %lld, frame %lld ns), probe %s; "
            "payload ring 2^%u-byte regions x 2^%u rounds (%.1f ms), proposal ring 2^%u\n",
            c.round_ns, c.pipe_depth, node_count, c.quorum, c.tx_start_ns, c.ctrl_deadline_ns,
-           c.pay_pre_end_ns, first_start, c.pay_cutoff_ns, c.frags_per_round, c.pace_period, period_ns, c.pay_gap,
-           prop, ctrl_prop, guard, settle, frame_ns, c.probe ? "on" : "off",
+           c.pay_pre_end_ns, first_start, c.pay_cutoff_ns, c.frags_per_round, c.pace_period, period_ns, c.pay_start_ns,
+           prop, ctrl_prop, guard, ack_freeze, frame_ns, c.probe ? "on" : "off",
            c.region_shift, c.pay_depth_log2, (double)(1u << c.pay_depth_log2) * round / 1e6, c.prop_depth_log2);
     return c;
 }
 
-/* KEEP OFF THE BENCHMARK'S CORES. synsus-bench pins its consumer, producer and
- * workers (--cpu C: C, C+2, C+4, C+6; and, for busy RX, the driver's poller) to
+/* KEEP OFF THE BENCHMARK'S CORES. A benchmark pins its threads (and, for busy
+ * RX, the driver's poller) to
  * cores of the NIC's NUMA node and binds its memory there; synsusd's threads - the
  * record observer waking every 100 us, the heartbeats, the kicks - and phc2sys
  * inherit whatever synsusd has, so synsusd takes cores the bench never uses: every
  * core off the NIC's node, or on a one-node host the lower half of the
  * physical cores and their SMT siblings; then only the first [cluster]
  * synsusd_cores of them (the ones keep_awake spins on). A wake-up on a bench core
- * preempts a pinned thread and shows up in the latency tail (E1's max is host
- * noise, EVALUATION.md 2a). [cluster] synsusd_cpus ("0-11", "0,2,4-7") replaces
+ * preempts a pinned thread and shows up in the latency tail. [cluster] synsusd_cpus ("0-11", "0,2,4-7") replaces
  * the candidate set; synsusd_cores still applies. A ptp4l kept from an earlier
  * synsusd keeps that one's mask. */
 std::vector<int> pin_off_bench(const std::string &dev_path, const std::string &spec, int ncores)
@@ -549,11 +530,9 @@ std::vector<int> pin_off_bench(const std::string &dev_path, const std::string &s
         for (int c = 0; c < ncpu; c++)
             if (node < 0 || !on_node(c, node)) CPU_SET(c, &set);
         if (CPU_COUNT(&set) == 0) {
-            /* One node (the GPU servers: 16 cores, core c's SMT sibling c + 16):
-             * the lower half of the physical cores and their siblings, so the
-             * bench has the upper half (--cpu 8: 8, 10, 12, 14) with idle
-             * siblings. Until 2026-10-13 synsusd took all but the top four, the
-             * cores a 4-thread bench needs. */
+            /* One node (say 16 cores, core c's SMT sibling c + 16): the lower
+             * half of the physical cores and their siblings, so the bench has
+             * the upper half with idle siblings. */
             for (int c = 0; c < ncpu; c++)
                 if (c % (ncpu / 2) < ncpu / 4) CPU_SET(c, &set);
         }
@@ -578,12 +557,12 @@ std::vector<int> pin_off_bench(const std::string &dev_path, const std::string &s
 }
 
 /* KEEP SYNSUSD'S CORES AWAKE. Every RPC of a recovery wakes a sleeping thread on
- * each end, and a core in C6 takes 170 us to come back (intel_idle on the lab
- * Xeons): a GetStatus took 0.4-0.7 ms of which the work is 40 us, and a
+ * each end, and a core in C6 takes 170 us to come back (intel_idle on Xeons):
+ * a GetStatus takes 0.4-0.7 ms of which the work is 40 us, and a
  * recovery is three rounds of RPCs. A SCHED_IDLE thread spinning on each of
  * synsusd's cores keeps them in C0 - any normal thread preempts it at once - so a
  * wake-up costs microseconds. Process-local: nothing machine-wide is touched
- * (the hosts are shared: no cpu_dma_latency, no C-state settings); the price
+ * (no cpu_dma_latency, no C-state settings); the price
  * is synsusd's cores busy while it runs. [cluster] synsusd_cores (2), 0 = off. */
 void keep_awake(const std::vector<int> &cpus)
 {
@@ -618,9 +597,9 @@ std::string dev_for_iface(const std::string &iface)
     return "";
 }
 
-/* RECOVERY (docs/recovery.md). synsusd reads its own core's record stream -
+/* RECOVERY. synsusd reads its own core's record stream -
  * commits and the halt / leave / join events, in round order, from the
- * verdict ring the application polls too (docs/count_ack.md 12) - kicks the
+ * verdict ring the application polls too - kicks the
  * core's watchdog, and asks every peer for its status every heartbeat. The
  * coordinator - the lowest node id that is running, or the lowest reachable one
  * when none is - acts on what it sees:
@@ -630,13 +609,13 @@ std::string dev_for_iface(const std::string &iface)
  *                        (members = sound set + it; the running ones live, it
  *                        rebooted), then Start at an E chosen only now: the
  *                        furthest clock seen (replies, our PHC) plus the join
- *                        margin (0.5 ms; no backoff by default) plus 3 rounds. The
+ *                        margin (1 ms; no backoff by default) plus 3 rounds. The
  *                        core takes the new run at E without stopping (rounds
  *                        E-D..E-1 carry no payload).
  *   none running         every node halted or left: the reachable, stable
  *                        nodes (a majority) are prepared, the rounds nobody
  *                        among them committed are decided from their replies
- *                        by the recovery rule (verify/README.md: adopt the one
+ *                        by the recovery rule (verify/tla/README.md: adopt the one
  *                        candidate, cut where there is none, stay down where
  *                        it is ambiguous), and Start carries the decisions.
  *
@@ -645,7 +624,7 @@ std::string dev_for_iface(const std::string &iface)
  * two configurations can never both commit; a node that misses a Start falls
  * behind, halts and is brought back next time. The one decision that matters
  * for safety is the recovery rule's, and it is made like a Paxos value with
- * run ids as ballots (verify/README.md, "Reconfiguration": without this the
+ * run ids as ballots (verify/tla, SynsusControl.tla: without this the
  * checker finds two different decisions for one round after one crash and
  * one lost Prepare):
  *   - Prepare(run) is phase 1. A node promises run (refuses any run id not
@@ -674,10 +653,10 @@ struct Peer {
 class Node final : public synsus::Node::Service {
 public:
     /* The PTP status is refreshed by a thread (every 63 ms while not ready,
-     * once a second when ready) and only read from a reply. Asking pmc inline used to put tens of milliseconds into
+     * once a second when ready) and only read from a reply. Asking pmc inline would put tens of milliseconds into
      * every GetStatus, and synsusctl derives the cluster's start round from a
-     * GetStatus - the round was stale by ~100 ms and the nodes activated one
-     * by one instead of together. */
+     * GetStatus - the round would be stale by ~100 ms and the nodes would
+     * activate one by one instead of together. */
     Node(synsus_dev *dev, std::string ptp_uds, std::vector<Peer> peers, long long ptp_max_offset,
          uint32_t watchdog_rounds, int heartbeat_ms, int join_margin_us, int join_margin_max_us, std::string state_path,
          std::string synsus_netns, std::string synsus_iface, int phc_fd, const synsus_config &conf)
@@ -690,7 +669,7 @@ public:
         why_.resize(peers_.size());
         conf_ = conf;
         load_state();
-        /* The log's round offset back into the core (docs/run_timebase.md 6):
+        /* The log's round offset back into the core:
          * a module reload or a reflash leaves it 0. Same round length only; a
          * different one needs the offset a manual prepare computes from every
          * node's log (synsusctl), until then the core counts with O = 0. */
@@ -727,7 +706,7 @@ public:
          * "not ready", or the coordinator brings the node straight back into
          * the dead link or the stepped clock that halted it, the node halts
          * at its first evaluation, and each attempt costs the running nodes a
-         * round (F2, F5, 2026-10-08: 4-6 attempts in the first second). */
+         * round. */
         std::thread([this] {
             /* a ptp4l an earlier synsusd left running is locked already: one
              * good sample is enough, not three */
@@ -753,17 +732,16 @@ public:
                      * "not ready": a halt that came while pmc or ip ran makes
                      * this pass's results stale - its sample does not count
                      * and its link check is not published, the next pass
-                     * checks again (a pmc answer from before a time fault had
-                     * put the node back to "ready" 16 ms after it, and the
-                     * coordinator brought it back into the stepped clock five
-                     * times, 2026-10-08). */
+                     * checks again (else a pmc answer from before a time fault
+                     * puts the node back to "ready" right after it, and the
+                     * coordinator brings it back into the stepped clock). */
                     std::scoped_lock lock(ptp_mu_);
                     const int rc = recheck_.exchange(0);
                     if (sample) {
                         /* Locked, not only a small offset: TIME_STATUS_NP
                          * keeps the last offset of a slave that lost its
-                         * master (LISTENING, free-running), and ready stayed
-                         * "yes" through the 22 s without a grandmaster. A
+                         * master (LISTENING, free-running), so ready would stay
+                         * "yes" without a grandmaster. A
                          * slave must be SLAVE with a grandmaster present, the
                          * grandmaster MASTER (not FAULTY / LISTENING). */
                         const bool locked = p.port_state == "MASTER" || (p.port_state == "SLAVE" && p.gm_present);
@@ -833,15 +811,15 @@ public:
              * 2 x the ceiling it fell while whatever took it down (an incast
              * burst: 1-20 ms) was still there, or its Start came too late:
              * double the margin. Longer: the trouble passed, start from the
-             * base again. OFF by default since 2026-10-26 (join_margin_max_us
-             * = join_margin_us): E14's ablation, 1 h of the random-port incast
+             * base again. OFF by default (join_margin_max_us
+             * = join_margin_us): 1 h of a random-port incast
              * trace a setting, ceiling 8 / 1 / 0.5 ms - a victim's outage past
              * its burst's end p50 / p90 (bursts > 10 ms) 3.6 / 11.9, 1.5 / 2.9,
              * 1.2 / 2.4 ms; the cluster below half its rate 7.1, 3.8, 3.3 s an
              * hour; p99.99 29.9, 3.4, 3.1 ms. A try made while the burst lasts
              * fails at no cost to the running members (a live reconfiguration,
-             * one empty round); the doubling only made the victim wait for the
-             * next try after the burst had ended. */
+             * one empty round); the doubling only makes the victim wait for the
+             * next try after the burst has ended. */
             int lim = 0;
             while (join_margin_us_ > 0 && (join_margin_us_ << lim) < join_margin_max_us_)
                 lim++;
@@ -914,10 +892,10 @@ public:
         uint64_t run;
 
         {
-        /* Under mu_ only up to ACTIVATE: the wait for the run below used to
-         * hold it until E, and with a 1 ms heartbeat every GetStatus, Prepare
-         * and the next attempt's Start queued behind it - polls timed out,
-         * Starts came late, restarts cascaded (2026-10-08). */
+        /* Under mu_ only up to ACTIVATE: held through the wait for the run
+         * below, until E, it would queue every GetStatus, Prepare and the next
+         * attempt's Start behind it at a 1 ms heartbeat - polls time out,
+         * Starts come late, restarts cascade. */
         std::scoped_lock lock(mu_);
         /* The core must be able to take it, checked before anything is
          * accepted. A live Prepare does not reboot: if the core halted since
@@ -926,16 +904,15 @@ public:
          * run's activation is still pending (two coordinators' attempts
          * crossed: its Start came first), the configuration registers are
          * locked until it fires, so this one's writes would be dropped and
-         * the core would enter the earlier run while we believed the later
-         * (E11, 2026-10-19: ad644 entered instead of ad645, the rejoiner alone
-         * in ad645). Refuse both: the earlier run goes ahead, the next attempt
+         * the core would enter the earlier run while we believed the later.
+         * Refuse both: the earlier run goes ahead, the next attempt
          * reboots or brings back whoever is left. */
         if ((ret = synsus_dev_status(dev_, &s)))
             return errno_status("SYNSUS_IOC_GET_STATUS", ret);
         if ((s.core_status & SYNSUS_CORE_STATUS_RUNNING) && s.cur_run_id == (uint32_t)req->run_id()) {
             /* Already in it: a second Start of the same run (an operator's start
              * naming the run a coordinator just started) would activate it again
-             * at a later E and cost the run another D quiet rounds (2026-10-19). */
+             * at a later E and cost the run another D quiet rounds. */
             printf("start: run 0x%llx refused: already running in it\n", (unsigned long long)req->run_id());
             return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "already running in this run");
         }
@@ -960,13 +937,12 @@ public:
                  * one any more (every node forgets its commits now): the
                  * application hears they are unknown. */
                 settle_all(SYNSUS_OUTCOME_UNKNOWN, "a new log");
-                /* A new log (docs/run_timebase.md 7): nothing of the old one is
-                 * compared with the new one's rounds again. The old round
-                 * numbers stayed here before (a running maximum): after a change
-                 * to a longer round every new round id was below them, decide()
-                 * took lo = the old last commit and decided nothing, and the
-                 * pruning floor dropped every new decision. The log's mapping is
-                 * the one configured now. */
+                /* A new log: nothing of the old one is compared with the new
+                 * one's rounds again. Were the old round numbers kept, then
+                 * after a change to a longer round every new round id would be
+                 * below them, decide() would take lo = the old last commit and
+                 * decide nothing, and the pruning floor would drop every new
+                 * decision. The log's mapping is the one configured now. */
                 kept_halt_ = false;
                 no_state_ = false;
                 last_commit_round_ = 0;
@@ -1054,9 +1030,9 @@ public:
                         uint32_t len;
                         const uint8_t *page = synsus_zc_page(dev_, r, k, f, &len);
                         uint64_t pr = 0;
-                        for (int b = 0; b < 8; b++) pr = pr << 8 | page[20 + b];
+                        for (int b = 0; b < 8; b++) pr = pr << 8 | page[SYNSUS_HDR_OFF_ROUND_ID + b];
                         if (pr != r) { bytes.clear(); break; }     /* the payload ring went round */
-                        bytes.append((const char *)page + 64, len);
+                        bytes.append((const char *)page + SYNSUS_PAGE_PAYLOAD_OFFSET, len);
                     }
                 rd->add_pages(bytes);
             }
@@ -1110,7 +1086,6 @@ private:
         out->set_halt_reason(s.halt_reason);
         out->set_halt_round(s.halt_round);
         out->set_halt_witness(s.halt_witness);
-        out->set_fault(s.fault);
         out->set_seq(s.seq);
         out->set_tx_ctrl_tod(s.tx_ctrl_tod);
         out->set_tx_mac_tod(s.tx_mac_tod);
@@ -1187,17 +1162,17 @@ private:
         for (;;) {
             int got = 0;
             /* obs_mu_ only when a record is there. Taking it on every turn of
-             * the spin (every 1-2 us, a record coming every round) starved the
-             * RPCs that need it too: std::mutex is not fair, the observer took
-             * it back before a woken Start ran, and Starts were handled 0.4-15
-             * ms after they were sent - past the effective round, so refused
-             * (2% of the bring-backs in the cross-traffic runs, 2026-10-16). */
+             * the spin (every 1-2 us, a record coming every round) starves the
+             * RPCs that need it too: std::mutex is not fair, the observer takes
+             * it back before a woken Start runs, and a Start can be handled
+             * 0.4-15 ms after it was sent - past the effective round, so
+             * refused. */
             if (synsus_zc_ready(dev_)) {
                 std::scoped_lock lock(obs_mu_);
                 got = drain();
             }
             /* spin, not sleep: the stream is what wakes the coordinator, and
-             * usleep(100) was 150 us with the timer slack; synsusd's cores are
+             * usleep(100) takes 150 us with the timer slack; synsusd's cores are
              * kept awake anyway (keep_awake) - with synsusd_cores 0 it sleeps */
             if (!got) {
                 if (spin_)
@@ -1285,7 +1260,7 @@ private:
 
     /* ---- local delivery: the rounds a HALT or LEAVE left open ----
      *
-     * Our own entries are delivered from the proposal ring (docs/local_delivery.md):
+     * Our own entries are delivered from the proposal ring:
      * a commit record names them, a HALT or LEAVE names the rounds it left
      * unjudged here and what each sent (U .. U+3). Their outcome is ours to
      * find and post to the driver's outcome ring, where the application reads
@@ -1357,7 +1332,7 @@ private:
                     if (accepted_applied_)
                         for (const synsus::Decision &d : accepted_) {
                             /* (a decision names its round only: round ids are one time base across
-                             * the runs of a log, docs/run_timebase.md; run_id is unset) */
+                             * the runs of a log; run_id is unset) */
                             if (d.run_id() && (uint32_t)d.run_id() != it->run32)
                                 continue;
                             if (d.outcome() == synsus::Decision::CUT && it->round >= d.round()) {
@@ -1438,7 +1413,7 @@ private:
      * off one completion queue as they come (at[i]: when node i's came).
      * Not a thread per call: a new thread on a core whose SCHED_IDLE spinner
      * runs (keep_awake) waits for the next tick, up to 4 ms - measured 3.8 ms
-     * between deciding and the Prepares leaving (2026-10-08). */
+     * between deciding and the Prepares leaving. */
     template <class Rep, class Call>
     std::vector<grpc::Status> fanout(const std::vector<uint32_t> &ids, int deadline_ms, Call call, std::vector<Rep> &rep,
                                      std::vector<std::chrono::steady_clock::time_point> *at = nullptr)
@@ -1509,14 +1484,13 @@ private:
             std::vector<View> v = poll_all();
             /* a run on its way (an activation pending somewhere: synsusctl start,
              * or our own Start whose E has not come yet) is not "nothing
-             * running" - restarting over it threw away every manual start
-             * once the heartbeat was 1 ms */
+             * running" - restarting over it would throw away every manual
+             * start at a 1 ms heartbeat */
             bool starting = false;
             /* ...but a halted core never takes its activation (S_HALT leaves
-             * only by a reboot): counting it as "on its way" stopped every
-             * coordinator for good (E11 tuned, 2026-10-18: two coordinators'
-             * attempts crossed, two cores halted with ad4 pending, the cluster
-             * sat out the remaining 28 minutes) */
+             * only by a reboot): counting it as "on its way" would stop every
+             * coordinator for good (two coordinators' attempts that cross can
+             * leave halted cores with an activation pending) */
             for (const View &x : v)
                 if (x.ok && (x.st.core_status() & SYNSUS_CORE_STATUS_ACT_PENDING) &&
                     !(x.st.core_status() & SYNSUS_CORE_STATUS_HALTED)) starting = true;
@@ -1577,12 +1551,11 @@ private:
      * rounds E-D..E-1 carry no payload (D rounds; one at D = 1). A node that
      * keeps failing is retried once per reconfiguration: two RPC rounds plus
      * the join margin (a backoff up to join_margin_max_us is off by default,
-     * see Prepare) - a fraction of a percent of the rounds lost. Until 2026-10-16 there was an exponential backoff (50 ms
-     * doubling to 10 s, reset after 1 s in): it was meant for a flapping link,
-     * but it turned short, memoryless outages - an incast burst halting the
-     * node it congests (docs/xtraffic.md), gone again in ~2 ms - into seconds
-     * out of the cluster, because a node hit every ~100 ms never stays in for
-     * 1 s: 90-95 % of the victim's time was spent waiting it out. */
+     * see Prepare) - a fraction of a percent of the rounds lost. An exponential
+     * backoff (50 ms doubling to 10 s, reset after 1 s in) would suit a flapping
+     * link, but it turns short, memoryless outages - an incast burst halting the
+     * node it congests, gone again in ~2 ms - into seconds out of the cluster,
+     * because a node hit every ~100 ms never stays in for 1 s. */
     void try_rejoin(const std::vector<View> &v)
     {
         const uint32_t sound = v[dev_->info.node_id].st.sound_set();
@@ -1609,7 +1582,7 @@ private:
     }
 
     /* The decisions a Start carries, from the members' Prepare replies
-     * (verify/README.md, "Reconfiguration"): the highest run's accepted
+     * (verify/tla, SynsusControl.tla): the highest run's accepted
      * decisions as they are, then the recovery rule for the rounds after them
      * and after every last commit, up to the last halt. False if a round is
      * ambiguous, if fewer than a majority can speak for their past (no state
@@ -1648,9 +1621,7 @@ private:
          * round the node is outside the view - and the rest must still be a
          * majority, or the round cannot be told (stay down until the nodes
          * that know come back). The round is decided even if it lies past
-         * every record: a witness's vote may have completed a commit there.
-         * (verify/README.md: found on the board 2026-10-08, F4: the restart
-         * ran with the two rebooted nodes while the halted one was not ready.) */
+         * every record: a witness's vote may have completed a commit there. */
         for (uint32_t i = 0; i < n; i++)
             if ((view >> i & 1) && rep[i].uninformed_round())
                 hi = std::max<uint64_t>(hi, rep[i].uninformed_round());
@@ -1726,10 +1697,10 @@ private:
      * and a slow Prepare never invalidates it. */
     void reconfigure(const std::vector<View> &v, uint32_t members, uint32_t live)
     {
-        /* The ballot (docs/run_timebase.md 5, as built in 10): our PHC in us, our node id in the
+        /* The ballot: our PHC in us, our node id in the
          * low RUN_NODE_BITS - unique, ordered by time, never run ahead of the clock.
-         * Only if some node has seen an id at or above it (a clock behind, ids
-         * from the counter of before) the next id above that, ours in the low bits. */
+         * Only if some node has seen an id at or above it (a clock behind)
+         * the next id above that, ours in the low bits. */
         uint64_t top = 0;
         for (const View &x : v)
             if (x.ok) top = std::max<uint64_t>(top, x.st.highest_run());
@@ -1807,8 +1778,8 @@ private:
         /* Every reply's CUR_ROUND carried forward to now from when that reply
          * came: a live member answers at once, a rebooted one milliseconds
          * later, so the live members' rounds are old by the slowest Prepare
-         * (taking "the furthest round + the time since the last reply" put E
-         * 1-2 ms in the past and every Start was refused, 2026-10-08). */
+         * (taking "the furthest round + the time since the last reply" would
+         * put E 1-2 ms in the past and every Start would be refused). */
         const uint64_t round_ns = dev_->info.round_ns;
         const auto now = std::chrono::steady_clock::now();
         uint64_t cur = 0;
@@ -1818,7 +1789,7 @@ private:
         }
         /* ...and our own PHC: a reply's CUR_ROUND was read before the reply
          * travelled, ~100 rounds (200 us) before it came, which the above
-         * does not see (Starts came 0.2 ms later than the margin meant) */
+         * does not see (Starts would come 0.2 ms later than the margin means) */
         cur = std::max<uint64_t>(cur, phc_round());
         int margin_us;
         {
@@ -1836,9 +1807,9 @@ private:
                (unsigned long long)phc_round());
         std::vector<synsus::Status> o(v.size());
         /* Only until shortly after E: a member's Start waits for its run to
-         * begin (for synsusctl), up to 2 s past E when it never does, and the
-         * coordinator held up behind it brought nobody back for 2 s (E11,
-         * 2026-10-19). Late replies are dropped; the handlers finish alone. */
+         * begin (for synsusctl), up to 2 s past E when it never does, and a
+         * coordinator held up behind it would bring nobody back for 2 s.
+         * Late replies are dropped; the handlers finish alone. */
         const auto sst = fanout(ids, std::max(5, margin_us / 1000 + 5), [&](uint32_t i, grpc::ClientContext *c, grpc::CompletionQueue *cq) {
             return peers_[i].stub->AsyncStart(c, req, cq);
         }, o);
@@ -1883,8 +1854,8 @@ private:
     /* The round now, from the card's PHC (round ids are PHC time / round
      * length + O, CFG_ROUND_OFFSET; CUR_ROUND reads 0 while the core's timing
      * is off): the stamp on
-     * the coordinator's and the readiness lines, so the failure plots
-     * place them on the records' time axis. */
+     * the coordinator's and the readiness lines, so they can be placed on
+     * the records' time axis. */
 public:
     uint64_t phc_round_now() { return phc_round(); }
 
@@ -1934,7 +1905,7 @@ private:
     uint64_t kept_halt_round_ = 0, kept_halt_row_ = 0;
     uint32_t kept_halt_used_ = 0;
     uint64_t accepted_run_ = 0;
-    /* The log's mapping (docs/run_timebase.md 6): the round length and offset
+    /* The log's mapping: the round length and offset
      * its round ids are counted with. 0: no log yet. */
     uint32_t log_round_ns_ = 0;
     uint64_t log_offset_ = 0;
@@ -1973,7 +1944,7 @@ private:
          * cache does that, and a host that died comes back with a fresh
          * record ring, which the replay check turns into no_state (observe());
          * a file cut short by that crash has no "end" line, the same.
-         * fsync was 0.5-1.2 ms and the rename 0.3-0.4 ms, twice on the
+         * fsync takes 0.5-1.2 ms and a rename 0.3-0.4 ms, twice on the
          * recovery's critical path (Prepare, Start). */
         if (state_fd_ < 0)
             state_fd_ = open(state_path_.c_str(), O_RDWR | O_CREAT, 0644);
@@ -2138,7 +2109,7 @@ int main(int argc, char **argv)
         return 1;
     }
     dev.zc_next_seq = dev.zc_next_seq > 64 ? dev.zc_next_seq - 64 : 0;
-    /* The watchdog (count_ack.md 12): if synsusd stops kicking, the node leaves at
+    /* The watchdog: if synsusd stops kicking, the node leaves at
      * a round boundary by itself. [cluster] watchdog_ms, 0 = off. */
     auto opt = [&](const char *key, long long dflt) {
         return cfg.s.at("cluster").count(key) ? cfg.num("cluster", key) : dflt;
@@ -2152,8 +2123,8 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < node_count; i++) {
         const std::string sec = "node" + std::to_string(i), addr = cfg.get(sec, "ctl");
         /* gRPC's reconnect backoff after a peer's server went away starts
-         * near 1 s and grows: a restarted synsusd answered for a second before
-         * its coordinator heard it (F1w, 2026-10-08). 10 ms, at most 100. */
+         * near 1 s and grows: a restarted synsusd would answer for a second
+         * before its coordinator hears it. 10 ms, at most 100. */
         grpc::ChannelArguments args;
         args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 10);
         args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 10);
@@ -2177,7 +2148,7 @@ int main(int argc, char **argv)
     /* The restart decision's state (promise, halt record, decisions): on a
      * local disk, [cluster] state_dir, default /var/tmp/synsus. */
     Node node(&dev, "/var/run/ptp4l", std::move(peers), opt("ptp_max_offset_ns", 50), watchdog_rounds,
-              (int)opt("heartbeat_ms", 10), (int)opt("join_margin_us", 500), (int)opt("join_margin_max_us", 0),
+              (int)opt("heartbeat_ms", 10), (int)opt("join_margin_us", 1000), (int)opt("join_margin_max_us", 0),
               state_dir + "/synsusd.node" + std::to_string(node_id) + ".state", synsus_netns, synsus_iface, phc_fd, conf);
     grpc::ServerBuilder builder;
     int port = 0;

@@ -2,8 +2,7 @@
 `timescale 1ns / 1ps
 `default_nettype none
 /*
- * synsus_own_log - which proposal-ring entries each round sent, for local delivery
- * (docs/local_delivery.md).
+ * synsus_own_log - which proposal-ring entries each round sent, for local delivery.
  *
  * WHY THE HOST NEEDS IT
  *   The NIC never writes a node's own fragments back to its host: they are in
@@ -19,8 +18,8 @@
  *
  *   and own_first(R+1) = own_first(R) + sent(R). A commit's frag_count[self]
  *   IS sent(R): a node commits a round only with a quorum of witnesses whose
- *   rows equal its own, and its own row counts every fragment it started
- *   (count_ack.md section 2). So a commit record needs only own_first.
+ *   rows equal its own, and its own row counts every fragment it started.
+ *   So a commit record needs only own_first.
  *
  *   A halt or a leave leaves up to D+1 rounds the node sent in but never
  *   judged itself; their outcome comes from the control plane later, and the
@@ -46,7 +45,7 @@
  *                                            U = H, the last sending round L = H+D
  *       HALT, a time fault (reason 6)        in the open round O: U = O-D, L = O
  *       LEAVE                                silent from B: U = B-D, L = B-1
- *       JOIN                                 none; own_first = NEXT, where the run starts
+ *       JOIN                                 none; own_first = own_first(E), where the run starts
  *   sent(r) = own_first(r+1) - own_first(r) for r < L, NEXT - own_first(L)
  *   for L, 0 past L. A round U+i the host has a commit for is simply known
  *   already (a time fault after O's deadline: O-D was committed).
@@ -57,6 +56,12 @@
  *   (the core is halted, or stopped). The writer also waits a few cycles
  *   before it builds the event, for a fragment admitted on the halt's own
  *   cycle to reach NEXT.
+ *
+ *   A JOIN reads E's slot, not NEXT: by the time its record is built, E's
+ *   first fragments may already have started (with the control frame
+ *   mid-round they may start 16 ns into E). E's slot was latched at E's
+ *   boundary, before any of them. No hold is pending then: the control plane
+ *   reads a halt's or leave's record before it starts the activation.
  */
 module synsus_own_log #
 (
@@ -78,7 +83,7 @@ module synsus_own_log #
     input  wire [63:0]              i_commit_round_id,
     output wire [31:0]              o_commit_first,
     // an event, when its record is built
-    input  wire [1:0]               i_event_kind,      // SYNSUSV_KIND_*
+    input  wire [1:0]               i_event_kind,      // SYNSUSV_KIND_*[1:0]
     input  wire [7:0]               i_event_reason,
     input  wire [63:0]              i_event_round_id,
     // registered: valid the cycle after the event's fields are, which the
@@ -88,10 +93,11 @@ module synsus_own_log #
     output wire [31:0]              o_next
 );
 
-localparam [1:0] KIND_HALT  = 2'd1;
-localparam [1:0] KIND_LEAVE = 2'd2;
-localparam [1:0] KIND_JOIN  = 2'd3;
-localparam [7:0] HALT_TIME_FAULT = 8'd6;
+`include "synsus_verdict.vh"
+
+localparam [1:0] KIND_HALT  = SYNSUSV_KIND_HALT[1:0];
+localparam [1:0] KIND_LEAVE = SYNSUSV_KIND_LEAVE[1:0];
+localparam [7:0] HALT_TIME_FAULT = 8'd6;   // synsus_core's HALT_TIME_FAULT
 
 reg [31:0] next_reg = 32'd0;
 reg [31:0] first_reg [0:3];
@@ -111,11 +117,11 @@ assign o_commit_first = first_reg[i_commit_round_id[1:0]];
 
 // The rounds an event leaves open are U .. U+n (the table above): U = the
 // event's round, or that less D for a time fault and a leave; n = D for a halt
-// (both kinds), D-1 for a leave; none for a join. Only their slots (round mod 4)
-// and each count's low byte are needed, so the arithmetic is 2 and 8 bits wide.
-// Until rev110p it took u, l and u+k as 64-bit round ids with 64-bit compares:
-// the same for every round id >= D, which every run's are (ids are the PHC's
-// time in rounds).
+// (both kinds), D-1 for a leave; none for a join, whose U is E. Only their
+// slots (round mod 4) and each count's low byte are needed, so the arithmetic
+// is 2 and 8 bits wide: U's slot is the round's low two bits less D modulo 4,
+// which is U's own for every round id >= D (round ids count the PHC's time in
+// rounds).
 wire       ev_leave = (i_event_kind == KIND_LEAVE);
 wire       ev_none  = (i_event_kind != KIND_HALT) && !ev_leave;
 wire       ev_back  = ev_leave || (!ev_none && i_event_reason == HALT_TIME_FAULT);   // U = round - D
@@ -126,7 +132,7 @@ reg  [31:0] ev_first, ev_counts;
 reg  [1:0]  rs, rn;      // slots of U+k and U+k+1, two bits so they wrap (in an index expression they would not)
 integer k;
 always @* begin
-    ev_first  = (i_event_kind == KIND_JOIN) ? next_reg : first_reg[u2];
+    ev_first  = first_reg[u2];
     ev_counts = 32'd0;
     for (k = 0; k < 4; k = k + 1) begin
         rs = u2 + k;

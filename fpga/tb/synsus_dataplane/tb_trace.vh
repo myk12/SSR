@@ -1,5 +1,5 @@
-// tb_trace.vh - a transaction trace of every port of the DUT, for the
-// equivalence check of the dataplane simplification (docs/simplify.md 3).
+// tb_trace.vh - a transaction trace of every port of the DUT, for equiv.sh's
+// check that an RTL change keeps the dataplane's function.
 // With +trace, every handshake on every interface is one line: the time, the
 // interface, and what crossed it (outputs whenever valid && ready; the DUT's
 // ready for its inputs only as the cycles they were accepted). Values on a

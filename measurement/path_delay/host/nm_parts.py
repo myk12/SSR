@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """nm_parts.py - the NIC and switch latency of nicmeas's measured flow, segment by segment, from the
-CSV of `nicmeas --role meas --out` (../METHOD.md). nicprobe's np_parts.py with nicmeas's file names.
+CSV of `nicmeas --role meas --out` (../METHOD.md).
 
   nm_parts.py RUN.csv [RUN.csv ...] [--tsv OUT.tsv] [--skip-s 0]
 
 Every stamp is the low 32 bits of the card's relative PTP clock in ns, so a segment is a difference
-modulo 2^32 (read as integers: a PHC time in float64 keeps only ~256 ns, the 2026-10-30 lesson).
+modulo 2^32 (read as integers: a PHC time in float64 keeps only ~256 ns).
 The segments, in the frame's path order:
 
   gen -> sync_tx          ~0: the generator joins at the sync tap

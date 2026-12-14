@@ -1,30 +1,31 @@
 #!/bin/bash
-# equiv.sh [BASE] [VARIANT ...] - is the working tree's dataplane the same function as BASE's?
-# (docs/simplify.md 3)
+# equiv.sh BASE [VARIANT ...] - is the working tree's dataplane the same function as BASE's?
 #
-# tb_synsus_dataplane runs on BASE's RTL (a commit, default 131b7e8 = rev110p) and on the working tree's, as
-# node 0 on interface 0 (n0) and as node 1 on interface 1 with a short soak (n1), the regress's two builds.
-# With +trace the bench writes every handshake on every DUT port, its cycle and its data (tb_trace.vh); the
-# two traces must be identical. Both runs use the working tree's bench. Products in build/fpga/equiv/
-# (BASE's run is kept and reused while the bench is unchanged).
+# For an RTL change meant to keep behaviour (a refactor, a simplification): tb_synsus_dataplane runs on
+# BASE's RTL (any commit) and on the working tree's, as node 0 on interface 0 (n0) and as node 1 on
+# interface 1 with a short soak (n1), the regress's two builds. With +trace the bench writes every
+# handshake on every DUT port, its cycle and its data (tb_trace.vh); the two traces must be identical.
+# Both runs use the working tree's bench. Products in build/fpga/equiv/ (BASE's run is kept and reused
+# while the bench is unchanged).
 #
 # The working tree (fpga/rtl and the bench) is copied at the start, so edits made while the check runs do
-# not leak into it, and each invocation runs in its own directory: two sessions may run it at once. BASE's
-# runs are shared, under a lock.
+# not leak into it, and each invocation runs in its own directory: two may run at once. BASE's runs are
+# shared, under a lock.
 #
-#   fpga/tb/synsus_dataplane/equiv.sh                  # against rev110p
-#   fpga/tb/synsus_dataplane/equiv.sh 131b7e8 n0       # one variant
+#   fpga/tb/synsus_dataplane/equiv.sh HEAD             # the uncommitted change
+#   fpga/tb/synsus_dataplane/equiv.sh HEAD~3 n0        # one variant
 #
-# Two knobs for a change that is meant to show (docs/simplify.md batch 3):
+# Two knobs for a change that is meant to show:
 #   EQUIV_IGNORE='ERE'          trace lines matching it are left out of both sides
 #                               (e.g. ' csrr 000004 ' - a register read whose value moved on purpose)
 #   EQUIV_BASE_SED='FILE|EXPR'  sed EXPR applied to BASE's FILE (relative to fpga/) before it is
-#                               built, e.g. to build BASE the way the working tree always is now;
-#                               one FILE|EXPR a line, for several
+#                               built, e.g. to build BASE with a parameter the working tree now
+#                               always has; one FILE|EXPR a line, for several
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
-BASE=${1:-131b7e8}; [ $# -gt 0 ] && shift
+[ $# -ge 1 ] || { echo "usage: $0 BASE [n0|n1 ...]" >&2; exit 2; }
+BASE=$1; shift
 VARIANTS=${*:-n0 n1}
 OUT=$REPO/build/fpga/equiv
 COR=$REPO/fpga/corundum
@@ -33,7 +34,7 @@ mkdir -p $OUT
 C=$(mktemp -d $OUT/cur.XXXXXX)
 mkdir -p $C/fpga/tb && cp -r $REPO/fpga/rtl $C/fpga/ && cp -r $HERE $C/fpga/tb/ || exit 1
 # The stimulus is the working tree's bench, run on both: the check is about the RTL, and a stimulus change
-# (docs/simplify.md 4, batch 2) must reach BASE too. BASE's runs are keyed by the bench's hash.
+# must reach BASE too. BASE's runs are keyed by the bench's hash.
 TBH=$(cat $C/fpga/tb/synsus_dataplane/tb_synsus_dataplane.v $C/fpga/tb/synsus_dataplane/tb_trace.vh | md5sum | cut -c1-8)
 IGN=${EQUIV_IGNORE:-}
 BSED=${EQUIV_BASE_SED:-}

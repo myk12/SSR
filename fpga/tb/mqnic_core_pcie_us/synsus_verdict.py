@@ -5,34 +5,42 @@ synsus_packet.vh do. Change one, change the other.
 
 Under speculative delivery the host does not receive a round's payload when
 the round is decided. It receives it as it ARRIVES: every fragment is DMA'd
-into the host's payload ring the moment it lands, a round and a control period
-before anyone knows whether the round will commit. What arrives at decision time is this
-record - 64 bytes that say which of those pages the host may now read.
+into the host's payload ring the moment it lands, up to D rounds and a control
+period before anyone knows whether the round will commit. What arrives at
+decision time is this record - 64 bytes that say which of those pages the host
+may now read. The core's other state changes (HALT, LEAVE, JOIN) are records
+of their own kind in the same ring.
 
     offset  size  field
     ------  ----  -----------------------------------------------------------
          0     8  round_id      the round this record decides. NOT the round in
                                which it was written - synsus_core decides
-                               round R at round R+1's control deadline.
+                               round R at round R+D's control deadline.
          8     8  seq           record number, from 0 at reset, never repeating.
                                The proof a ring entry is new, and its index.
         16     4  run_id        fences configurations, same value as the frames
         20     1  commit_set    bitmap: the SOUND SET this decision left in force,
                                who is still in. It does not gate reads.
-        21     1  present_set   bitmap: this host's copy of node k's pages is
-                               intact (no DMA error for this round)
+        21     1  present_set   COMMIT: every node of the cluster
+                               ((1 << node_count) - 1). HALT: the witnesses.
         22     1  node_count    the cluster size this record was built for
         23     1  self_index    this node's index: which region is its own
         24    16  frag_count[0..7]  2 bytes each: the COMMITTED PREFIX - pages
                                0..frag_count[k]-1 of node k's region are decided
+                               (HALT: our row, the ack byte sent for node k)
         40     4  own_first     local delivery: the proposal-ring index of this
                                node's first fragment of the round; its fragments
                                are own_first .. + frag_count[self_index] - 1
                                (on a JOIN the next entry to go; on a HALT /
                                LEAVE own_first(U) of the first unjudged round U,
                                and bytes 48..51 = sent(U) .. sent(U+3))
-    ---------------- reserved ----------------
-        44    20  zero.
+        44    16  the latency probe: decide_ts, landed_ts, last_frag_ts,
+                  last_ctrl_ts (4-byte stamps; 0 without the probe)
+        60     1  kind          0 COMMIT, 1 HALT, 2 LEAVE, 3 JOIN
+        61     1  reason        HALT / LEAVE reason, 0 on a commit
+        62     1  used_set      the sound set the decision was taken under:
+                               frag_count[k] is 0 outside it
+        63     1  zero.
 
 Multi-byte fields are network byte order.
 
@@ -43,17 +51,14 @@ WHERE THE PAGES ARE
 
     and page f of it is at + (f << 10). Every page carries the frame header it
     arrived with in its first 64 bytes and the payload from offset 64. D_HOST,
-    N and REGION_SHIFT come from the GEOMETRY register (synsus_csr, 0x018).
+    N and REGION_SHIFT come from CFG_NODE and CFG_PAY_GEOMETRY (synsus_csr).
 
-READ PAGES 0 .. frag_count[k]-1 OF NODE k WHERE present_set[k].
+READ PAGES 0 .. frag_count[k]-1 OF NODE k.
     frag_count is the protocol's decision: the prefix of each node's
-    fragments a quorum agreed it holds (docs/count_ack.md). present_set is a
-    fact about bytes on this host: a page DMA of node k's failed. The ack
-    reports the wire, so such a node is committed all the same - committed but
-    not present, a loss the host should count rather than read as zero.
-    commit_set says who is still in: a node with a non-zero count outside it
-    left in this round, and those pages are its last.
-    readable_nodes() is the intended accessor; lost_nodes() is the fault.
+    fragments a quorum agreed it holds. commit_set says who is still in: a
+    node with a non-zero count outside it left in this round, and those pages
+    are its last. readable_nodes() is the intended accessor; lost_nodes() names
+    committed nodes outside present_set, which a commit never has.
 """
 
 from __future__ import annotations
@@ -78,7 +83,7 @@ OFF_LAST_FRAG_TS = 52     # when the round's latest peer fragment was counted
 OFF_LAST_CTRL_TS = 56     # when the latest witness for the round was taken
 OFF_KIND = 60             # 0 commit, or KIND_HALT / KIND_LEAVE / KIND_JOIN (synsus_verdict.vh)
 OFF_REASON = 61           # halt reason, or LEAVE_*
-OFF_USED_SET = 62         # the sound set the decision was taken under = the one our sent ack was zeroed by (count_ack.md 13)
+OFF_USED_SET = 62         # the sound set the decision was taken under = the one our sent ack was zeroed by
 OFF_RESERVED = 63
 
 RESERVED_BYTES = 1
@@ -129,13 +134,13 @@ class VerdictRecord:
         return self.kind == KIND_COMMIT
 
     def readable_nodes(self) -> list[int]:
-        """Nodes with committed pages that reached this host."""
+        """Nodes with committed pages."""
         return [n for n in range(self.node_count)
                 if self.frag_counts[n] > 0 and (self.present_set >> n) & 1]
 
     def lost_nodes(self) -> list[int]:
-        """Nodes with committed pages this host's copy of is broken. A
-        non-empty list is a fault to count, not a set of empty proposals."""
+        """Nodes with committed pages outside present_set. A commit's
+        present_set is every node, so a non-empty list is a fault."""
         return [n for n in range(self.node_count)
                 if self.frag_counts[n] > 0 and not (self.present_set >> n) & 1]
 
@@ -161,19 +166,6 @@ def page_offset(round_id: int, node: int, frag_idx: int, **geometry) -> int:
 def record_offset(seq: int, *, verdict_depth_log2: int) -> int:
     """Byte offset of record seq inside the verdict ring."""
     return (seq % (1 << verdict_depth_log2)) * RECORD_BYTES
-
-
-def encode(*, round_id: int, seq: int, run_id: int, commit_set: int,
-           present_set: int, node_count: int, self_index: int,
-           frag_counts, own_first: int = 0) -> bytes:
-    """One complete 64-byte record, reserved bytes zeroed."""
-    counts = list(frag_counts) + [0] * (MAX_NODES - len(frag_counts))
-    if len(counts) != MAX_NODES:
-        raise ValueError(f"at most {MAX_NODES} counts, got {len(frag_counts)}")
-    rec = RECORD_FIELDS.pack(round_id, seq, run_id, commit_set, present_set,
-                             node_count, self_index, *counts, own_first)
-    assert len(rec) == RECORD_USED_BYTES
-    return rec + b"\x00" * (RECORD_BYTES - RECORD_USED_BYTES)   # stamps unwritten, reserved zero
 
 
 def decode(raw: bytes) -> VerdictRecord:

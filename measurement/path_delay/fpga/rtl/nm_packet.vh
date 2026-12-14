@@ -1,7 +1,7 @@
 // nicmeas - the measurement frame (METHOD.md)
 //
 // A UDP/IPv4 frame to port NM_UDP_PORT whose payload starts with the
-// measurement header: hopvar's hopvar_hdr_v1 (testbed-fabric vartest) with
+// measurement header: hop_delay's hopvar_hdr_v1 (hop_delay/hopvar_hdr.h) with
 // ts_count turned into flow_id, two bytes of padding so the stamp slots fill
 // the second 64-byte beat, and the reserved word dropped. Every frame carries
 // it, measured and load alike, so the receiver can count every flow.
@@ -17,10 +17,10 @@
 //     60 flow_id (16; the counters use bits 3:0)   62 pad
 //   beat 1 (bytes 64..127): ten 48-bit stamp slots at 64 + 6k and the
 //   valid bitmap at 124 (bit k = slot k written). A NIC stamp is the relative
-//   PTP clock's 32-bit ns, zero-extended to 48 bits (a Tofino stamp, if a
-//   switch program ever writes slots 3 and 4, is 48-bit ns already).
+//   PTP clock's 32-bit ns, zero-extended to 48 bits (a Tofino stamp is
+//   48-bit ns already).
 //
-// The taps write beat 1, not beat 0, for nicprobe's reason: a tap learns that
+// The taps write beat 1, not beat 0, because a tap learns that
 // a frame is ours at its first beat's handshake and writes one beat later
 // from a register, so the match and the stamp mux never share a
 // combinational path through Corundum's streams (322 MHz on the direct taps).
@@ -54,8 +54,8 @@ localparam integer NM_OFF_VALID     = 124;
 localparam integer NM_SLOT_GEN       = 0;
 localparam integer NM_SLOT_SYNC_TX   = 1;
 localparam integer NM_SLOT_DIRECT_TX = 2;
-localparam integer NM_SLOT_IF_TX_OLD = 3;        // version 3: if_tx on mqnic's own core-clock copy (was reserved for
-localparam integer NM_SLOT_IF_RX_OLD = 4;        //   the switch, which never wrote it); and if_rx, likewise: the A/B check
+localparam integer NM_SLOT_IF_TX_OLD = 3;        // if_tx on mqnic's own core-clock copy, and
+localparam integer NM_SLOT_IF_RX_OLD = 4;        //   if_rx likewise: the A/B check of nm_clean_now
 localparam integer NM_SLOT_MAC_RX    = 5;        // record only
 localparam integer NM_SLOT_DIRECT_RX = 6;
 localparam integer NM_SLOT_SYNC_RX   = 7;
@@ -67,7 +67,7 @@ localparam integer NM_FLAG_HOST      = 4;        // flags bit: a host frame
 localparam integer NM_MIN_LEN = 128;
 localparam integer NM_FLOWS   = 16;              // counters a port, by flow_id[3:0]
 
-// The transmit tag of a generated frame, as nicprobe's: top bit clear
+// The transmit tag of a generated frame: top bit clear
 // (Corundum's tx_engine acts only on completions whose top bit is set, and
 // every host frame has it), bit 14 set, seq[13:0] below. A completion with
 // tag[15:14] == 2'b01 is ours.

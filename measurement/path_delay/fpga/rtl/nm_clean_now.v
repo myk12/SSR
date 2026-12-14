@@ -7,8 +7,8 @@
  * 100 MHz reference, which the host spreads (down-spread up to 0.5 %, a
  * ~33 kHz triangle). mqnic's copy of the PTP clock in that domain
  * (ptp_sync_ts_rel, a ptp_td_leaf) follows the mean frequency but not the
- * sweep, so a stamp read from it is off by +-25..30 ns at ~33 kHz (nicprobe's
- * README). Every segment from a core-clock stamp to a MAC stamp carried it.
+ * sweep, so a stamp read from it is off by +-25..30 ns at ~33 kHz (seen on
+ * the board). Every segment from such a stamp to a MAC stamp carries it.
  * The MAC clocks come from the QSFP reference and do not spread.
  *
  * How: count cycles of a clean clock (a port's MAC clock, which has its own
@@ -25,7 +25,7 @@
  * neither the clock's nominal frequency nor its crystal's offset enters.
  * The error is the count's quantisation (one clean period, 3.1 ns at
  * 322 MHz) plus which side of a transition the synchroniser lands on (one
- * more), against +-25..30 ns before. The core's own clock only times the
+ * more), against +-25..30 ns for mqnic's copy. The core's own clock only times the
  * fixed pipeline below (6 cycles, ~0.1 ns of spread-spectrum variation).
  *
  * Alternatives rejected: carrying the 48-bit ns across with a toggle each
@@ -37,12 +37,12 @@
  *
  * Latency: o_now at a core edge is the clean count seen at the edge 6 cycles
  * earlier, which on average lies half a clean period after that count's
- * leaf value. LAG_PS adds both back, so o_now means what the old
- * now_core_reg meant: the time at the previous core edge. By count that is 5
+ * leaf value. LAG_PS adds both back, so o_now means what the old copy's
+ * now_core_reg means: the time at the previous core edge. By count that is 5
  * core cycles of 4.01 ns (the spread clock's mean) + half of 3.103 ns = 21.6
- * ns; the bench (tb_nm_clean_now) found the new clock's mean 1.45 ns below
+ * ns; the bench (tb_nm_clean_now) finds the new clock's mean 1.45 ns below
  * the old copy's with it, so LAG_PS = 23.05 ns makes the two agree on
- * average and the segments measured before stay comparable.
+ * average and segments from either clock stay comparable.
  *
  * Until two pairs have arrived o_now is i_fallback (the old copy).
  */
@@ -93,9 +93,9 @@ endfunction
 // ---- clean side: the count, its Gray code (always gray(cnt)), and the pairs
 reg [CNT_W-1:0] c_cnt_reg  = {CNT_W{1'b0}};
 // DONT_TOUCH: these four are the sources of the clock crossings, and syn/nm_clean_now.tcl finds them by name.
-// Without it the tools rename them: build4 / build5 merged c_gray_reg[11] with c_cnt_reg[11] (the top Gray bit
-// is the top binary bit), the placer replicated it as c_cnt_reg_reg[11]_replica, the constraint missed that
-// name, and the one path was timed as synchronous (the only failing endpoint, -1.8 ns).
+// Without it the tools rename them: synthesis merges c_gray_reg[11] with c_cnt_reg[11] (the top Gray bit
+// is the top binary bit), the placer replicates it as c_cnt_reg_reg[11]_replica, the constraint misses that
+// name, and the path is timed as synchronous and fails.
 (* DONT_TOUCH = "TRUE" *) reg [CNT_W-1:0] c_gray_reg = {CNT_W{1'b0}};
 (* DONT_TOUCH = "TRUE" *) reg [CNT_W-1:0] c_snap_cnt_reg = {CNT_W{1'b0}};
 (* DONT_TOUCH = "TRUE" *) reg [47:0]      c_snap_ts_reg  = 48'd0;
@@ -120,9 +120,9 @@ end
 reg             tgl_seen_reg = 1'b0;
 
 // the pair as the core first takes it: registers of their own that nothing else may be merged into, so that
-// the crossing ends here and the arithmetic below is core-clock logic (build3 failed timing without them:
-// synthesis pulled the subtraction of per_reg into the multiplier's DSP, and the path from the clean side
-// into the DSP was timed as synchronous)
+// the crossing ends here and the arithmetic below is core-clock logic (without them synthesis pulls the
+// subtraction of per_reg into the multiplier's DSP, and the path from the clean side into the DSP is
+// timed as synchronous and fails)
 (* DONT_TOUCH = "TRUE" *) reg [CNT_W-1:0] cap_cnt_reg = {CNT_W{1'b0}};
 (* DONT_TOUCH = "TRUE" *) reg [47:0]      cap_ts_reg  = 48'd0;
 reg             cap_valid_reg = 1'b0;

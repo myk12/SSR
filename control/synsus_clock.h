@@ -1,10 +1,9 @@
 /* synsus_clock.h - CLOCK_MONOTONIC_RAW mapped onto a PHC.
  *
  * Every time a host program of Synsus takes is on the PHC, the clock the core,
- * the hardware stamps and PTP use. It used to be CLOCK_REALTIME with phc2sys
- * making that a mirror of the PHC, but CLOCK_REALTIME is the machine's: ntpd
- * steps it on the lab hosts, and on the GPU servers a lab PTP service drives
- * it - our phc2sys fighting that one dragged a whole PTP domain (2026-10-05).
+ * the hardware stamps and PTP use. CLOCK_REALTIME cannot be made a mirror of
+ * the PHC (phc2sys): it is the machine's, ntpd or another PTP service may step
+ * or drive it, and a phc2sys fighting that service drags its PTP domain.
  * So the programs read CLOCK_MONOTONIC_RAW (vDSO, ~25 ns, never stepped or
  * slewed by anyone) and map it: a thread pairs it with the PHC every 2 ms
  * (PTP_SYS_OFFSET_EXTENDED, the latch bracketed to a few hundred ns) and fits
@@ -36,7 +35,7 @@ extern uint64_t synsus_clock_dropped;  /* samples that failed or were dropped (C
 /* Called by the clock thread with every accepted sample, BEFORE it enters the
  * fit: m (raw ns), p (PHC ns), w (the latch's bracket, ns). synsus_clock_cur is
  * still the model the readers used until now, so p - model(m) is the error
- * of what they read. NULL (the default) for everyone but selfint. */
+ * of what they read. NULL by default. */
 extern void (*synsus_clock_hook)(uint64_t m, uint64_t p, int64_t w);
 
 static inline uint64_t synsus_ts_ns(const struct timespec *t)

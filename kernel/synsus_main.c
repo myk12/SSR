@@ -3,8 +3,8 @@
  * synsus_main.c - mqnic_app_synsus.ko: the module and the auxiliary driver.
  *
  * mqnic creates one auxiliary device per NIC whose application block reports
- * APP_ID 0x53535201 (kept from the measured bitstream; README); this driver binds to it. Probe runs the bring-up
- * in the order the simulator's driver model does (tb/mqnic_core_pcie_us/
+ * APP_ID 0x53535201; this driver binds to it. Probe runs the bring-up in the
+ * order the simulator's driver model does (fpga/tb/mqnic_core_pcie_us/
  * synsus_dataplane.py):
  *
  *   find the Synsus register block -> self test -> identity ->
@@ -25,11 +25,10 @@
 
 #include "synsus_drv.h"
 
-/* The payload ring, allocated once at probe: synsusd cuts it for the round length
- * (region size x rounds x N within it), so every round length keeps the same
- * memory; synsusd takes as many rounds as fit (at least 16): ~2 ms or more at N = 3,
- * less at N >= 5 with short rounds (docs/rev104.md 2). A larger size is a reload,
- * not a CONFIGURE. */
+/* The payload ring, allocated once at probe: CONFIGURE cuts it for the round
+ * length (region size x rounds x N within it), so every round length keeps the
+ * same memory, and the control plane takes as many rounds as fit. A larger
+ * size is a module reload, not a CONFIGURE. */
 unsigned int synsus_pay_ring_mib = 48;
 module_param_named(pay_ring_mib, synsus_pay_ring_mib, uint, 0444);
 MODULE_PARM_DESC(pay_ring_mib, "payload ring, MiB of contiguous memory");
@@ -57,27 +56,27 @@ static int synsus_self_test(struct mqnic_app_synsus *synsus)
 }
 
 /* Node id, cluster size, round length, D, O and the payload geometry are the
- * 0x040 block as it stands: the bitstream's defaults at probe, synsusd's numbers
- * after SYNSUS_IOC_CONFIGURE. The verdict ring depth and the BUILD / LIMITS
+ * 0x040 block as it stands: the bitstream's defaults at probe, the control
+ * plane's numbers after SYNSUS_IOC_CONFIGURE. The verdict ring depth and the BUILD / LIMITS
  * constants are the bitstream's. Caller
  * holds synsus->lock, or is probe. */
 int synsus_read_identity(struct mqnic_app_synsus *synsus)
 {
 	struct synsus_info *inf = &synsus->info;
-	u32 node = synsus_readl(synsus, SYNSUS_REG_NODE);
-	u32 geom = synsus_readl(synsus, SYNSUS_REG_GEOMETRY);
+	u32 node = synsus_readl(synsus, SYNSUS_REG_CFG_NODE);
+	u32 geom = synsus_readl(synsus, SYNSUS_REG_CFG_PAY_GEOMETRY);
 	u32 build = synsus_readl(synsus, SYNSUS_REG_BUILD);
 	u32 lim = synsus_readl(synsus, SYNSUS_REG_LIMITS);
 	u32 lim2 = synsus_readl(synsus, SYNSUS_REG_LIMITS2);
 
 	inf->node_id = SYNSUS_NODE_ID(node);
 	inf->node_count = SYNSUS_NODE_COUNT(node);
-	inf->round_ns = synsus_readl(synsus, SYNSUS_REG_ROUND_NS);
+	inf->round_ns = synsus_readl(synsus, SYNSUS_REG_CFG_ROUND_NS);
 	inf->page_bytes = synsus_readl(synsus, SYNSUS_REG_PAGE_BYTES);
-	inf->region_shift = SYNSUS_GEOM_REGION_SHIFT(geom);
-	inf->pay_depth_log2 = SYNSUS_GEOM_PAY_DEPTH_LOG2(geom);
-	inf->ver_depth_log2 = SYNSUS_GEOM_VER_DEPTH_LOG2(geom);
-	if (!inf->prop_depth_log2)          /* probe: 64 entries until synsusd configures */
+	inf->region_shift = SYNSUS_PAY_GEOM_REGION_SHIFT(geom);
+	inf->pay_depth_log2 = SYNSUS_PAY_GEOM_DEPTH_LOG2(geom);
+	inf->ver_depth_log2 = synsus_readl(synsus, SYNSUS_REG_VERDICT_DEPTH);
+	if (!inf->prop_depth_log2)          /* probe: 64 entries until CONFIGURE */
 		inf->prop_depth_log2 = 6;
 	inf->prop_depth_log2_max = SYNSUS_PROP_DEPTH_LOG2_MAX;
 	inf->region_shift_max = SYNSUS_LIMITS2_REGION_SHIFT_MAX(lim2);
@@ -88,7 +87,7 @@ int synsus_read_identity(struct mqnic_app_synsus *synsus)
 	inf->round_offset = (u64)synsus_readl(synsus, SYNSUS_REG_CFG_ROUND_OFFSET_HI) << 32 |
 			    synsus_readl(synsus, SYNSUS_REG_CFG_ROUND_OFFSET_LO);
 	inf->regs_bytes = PAGE_SIZE;
-	inf->settle_ns = SYNSUS_BUILD_SETTLE_NS(build);
+	inf->ack_freeze_ns = SYNSUS_BUILD_ACK_FREEZE_NS(build);
 	inf->eval_settle_cycles = SYNSUS_BUILD_EVAL_SETTLE_CYC(build);
 	inf->clk_mhz = SYNSUS_BUILD_CLK_MHZ(build);
 	inf->line_rate_gbps = SYNSUS_BUILD_LINE_RATE_GBPS(build);
@@ -98,8 +97,8 @@ int synsus_read_identity(struct mqnic_app_synsus *synsus)
 
 	if (inf->page_bytes != SYNSUS_PROPOSAL_ENTRY_BYTES || inf->node_count == 0 ||
 	    inf->node_count > SYNSUS_VERDICT_MAX_NODES || inf->node_id >= inf->node_count ||
-	    inf->region_shift < SYNSUS_PAGE_SHIFT || SYNSUS_GEOM_NODE_COUNT(geom) != inf->node_count) {
-		dev_err(synsus->dev, "implausible identity: NODE 0x%08x GEOMETRY 0x%08x PAGE_BYTES %u\n",
+	    inf->region_shift < SYNSUS_PAGE_SHIFT) {
+		dev_err(synsus->dev, "implausible identity: CFG_NODE 0x%08x CFG_PAY_GEOMETRY 0x%08x PAGE_BYTES %u\n",
 			node, geom, inf->page_bytes);
 		return -ENODEV;
 	}
@@ -136,13 +135,11 @@ static int mqnic_app_synsus_probe(struct auxiliary_device *adev, const struct au
 	synsus->app_hw_addr = mdev->app_hw_addr;
 	synsus->app_hw_size = mdev->app_hw_regs_size;
 
-	/* The proposal reads must be issued as 512-byte requests. With the
-	 * card's MaxReadReq at 4096 (the BIOS default after a host reboot; the
-	 * hot-reload path leaves 512) every proposal left the NIC carrying the
-	 * ring entry's PREVIOUS contents - the peers received stale payloads
-	 * while every counter looked right (2026-10-04, node 0 after its
-	 * reboot; nodes 1 and 2 at 512 were fine). Not understood in the DMA
-	 * read path yet; pinned here so a reboot cannot bring it back. */
+	/* Proposal reads go out at the card's MaxReadReq. At 4096 (a common
+	 * firmware default) every proposal left the NIC carrying the ring
+	 * entry's PREVIOUS contents while every counter looked right; at 512
+	 * they are correct. The cause in the DMA read path is not known, so the
+	 * size is pinned here rather than left to the firmware. */
 	pcie_set_readrq(mdev->pdev, 512);
 	mutex_init(&synsus->lock);
 	synsus->minor = -1;
@@ -171,7 +168,6 @@ static int mqnic_app_synsus_probe(struct auxiliary_device *adev, const struct au
 	if (ret)
 		goto fail_rb;
 
-	// allocate the rings and map them for DMA
 	ret = synsus_rings_alloc(synsus);
 	if (ret) {
 		dev_err(dev, "ring allocation failed (payload ring needs %llu KiB contiguous)\n",
@@ -201,16 +197,18 @@ fail_rb:
 	synsus->app_rb_list = NULL;
 fail_alloc:
 	dev_set_drvdata(dev, NULL);
-	kfree(synsus);
+	kref_put(&synsus->ref, synsus_last_put);
 	return ret;
 }
 
-/* The last reference is gone: the driver's own at remove(), or the last
- * open file's, which may be long after the device. No device access here. */
+/* The last reference is gone: the driver's own at remove() (or a failed
+ * probe), or the last open file's, which may be long after the device. No
+ * device access here. */
 void synsus_last_put(struct kref *ref)
 {
 	struct mqnic_app_synsus *synsus = container_of(ref, struct mqnic_app_synsus, ref);
 
+	synsus_datapath_free(synsus);
 	synsus_rings_free_pages(synsus);
 	kfree(synsus);
 }

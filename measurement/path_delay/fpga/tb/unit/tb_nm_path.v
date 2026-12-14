@@ -5,8 +5,7 @@
 /*
  * tb_nm_path - nicmeas's modules along a frame's path, with Corundum's parts
  * replaced by behavioural models (the cocotb bench, ../mqnic_core_pcie_us, has
- * the real core). nicprobe's tb_np_path with nicmeas's frame, flows and
- * counters:
+ * the real core):
  *
  *   nm_gen -> nm_tx_mux (host frames mixed in) -> nm_stamp sync tx
  *     -> CDC (core -> MAC tx clock) -> nm_stamp direct tx

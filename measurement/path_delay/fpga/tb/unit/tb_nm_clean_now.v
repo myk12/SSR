@@ -7,8 +7,8 @@
 // edge both copies are compared with the simulation's own time, the PHC's epoch taken from the clean
 // leaf. Pass: the new clock's error within +-1.5 ns on average, its peak to peak at most two clean periods
 // (6.3 ns) above the clean leaf's own (the leaf's tracking error is the floor); and the old copy's
-// peak to peak above 20 ns, i.e. the bench reproduces the error it is meant to remove (nicprobe saw
-// +-25..30 ns on the board). Run twice: the clean clock at exactly twice the PHC's (port 0: the same
+// peak to peak above 20 ns, i.e. the bench reproduces the error it is meant to remove (+-25..30 ns
+// on the board). Run twice: the clean clock at exactly twice the PHC's (port 0: the same
 // QSFP reference) and 100 ppm off it (port 1's own oscillator).
 `timescale 1ns / 1fs
 `default_nettype none

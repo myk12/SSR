@@ -23,8 +23,8 @@ foreach inst [get_cells -hier -filter {(ORIG_REF_NAME == nm_clean_now || REF_NAM
     # the pair itself: written on the toggle's clean edge, taken (into cap_*_reg, which DONT_TOUCH keeps as
     # registers of their own) two to three core cycles after the toggle crossed, and then left alone for
     # 2^SNAP_LOG2 clean cycles; a core period bounds it with room to spare. No -to: whatever the pair's
-    # registers drive is this crossing (build3 named the destinations, synthesis renamed them, and the
-    # paths were timed as synchronous: WNS -2.4 ns)
+    # registers drive is this crossing (synthesis renames named destinations, and the paths would then be
+    # timed as synchronous)
     set_max_delay -from [get_cells "$inst/c_snap_cnt_reg_reg[*]"] -datapath_only $dst_period
     set_max_delay -from [get_cells "$inst/c_snap_ts_reg_reg[*]"] -datapath_only $dst_period
 }

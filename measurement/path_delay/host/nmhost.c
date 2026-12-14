@@ -25,7 +25,7 @@
  *          [--len 1024] [--period-ns 20000] [--jitter-ns 2000] [--seconds 60] [--flow 0] [--threads 1]
  *          [--cpu-tx C,..] [--cpu-rx C,..] [--cpu-aux C,..] [--out FILE.csv]
  *
- * The host's load is this tool's own traffic (the author, 2026-11-14: no iperf, every frame carries the header
+ * The host's load is this tool's own traffic (no iperf: every frame carries the header
  * and is measured): --threads K senders, each with its own socket (source port 5000 + k) and its own seq space
  * (seq = k << 28 | i), each sending every --period-ns (+ jitter) on an absolute schedule, so K x 1e9 / period
  * frames a second in total; a sender behind its schedule sends back to back until it is on time again (open loop,
@@ -34,7 +34,7 @@
  * --cpu-tx and --cpu-rx one a thread, --cpu-aux the clock sampler then the K error-queue readers; a list shorter
  * than needed repeats its last entry.
  *
- * --mode tx | rx (2026-11-24, the cross-host runs of run_x.sh, METHOD.md): the two ends on two
+ * --mode tx | rx (the cross-host runs of run_x.sh, METHOD.md): the two ends on two
  * hosts and two cards. tx: only the sending side (senders, error-queue readers, load senders), writes
  * seq,t_app,t_sw_tx,t_hw_tx; rx: only the receiving side (receivers, load receivers), listens --seconds and writes
  * seq,t_hw_rx,t_sw_rx,t_app_rx,valid and the slots. Each writes its own host's clock samples (<out>_clk.csv);
@@ -172,7 +172,7 @@ static double listen_s;                  /* --mode rx: listen this long (default
                                           * early: run_x.sh ends it after the sender, which may run past --seconds
                                           * when it falls behind its schedule (it still sends every scheduled frame) */
 
-/* The host's load without its measurement (the author, 2026-11-16): --load-threads L more flows p1 -> p2, each a
+/* The host's load without its measurement: --load-threads L more flows p1 -> p2, each a
  * sender and a receiver of its own on UDP port NM_UDP_PORT + 1, plain frames of the measured length with no
  * nicmeas header, no timestamps, no record. The measured flow then is the idle run's one flow (one sender, one
  * receiver, the same rate) on a busier host, so the two runs' tails compare frame for frame; with --threads K
@@ -465,8 +465,8 @@ int main(int argc, char **argv)
 		usage();
 	rx_cap = tx_cap * nthreads;
 	/* Every page of the records is written here, before the run. Left to fault in during the run, the receiving
-	 * thread refilled its per-cpu page list from the zone, 2016 pages (8 MB = ~100k records) at once under the zone
-	 * lock, every ~2.2 s: a 150-400 us stall that set Host's p99.99 on S5 (2026-11-25, seen with ftrace).
+	 * thread refills its per-cpu page list from the zone, 2016 pages (8 MB = ~100k records) at once under the zone
+	 * lock, every ~2.2 s: a 150-400 us stall that sets Host's p99.99 on S5 (seen with ftrace).
 	 * A plain memset after calloc / malloc does not help: GCC folds malloc + memset(0) into calloc. */
 	rx = do_rx ? calloc(rx_cap, sizeof *rx) : NULL;   /* each end allocates only its own side's records */
 	if (rx)
@@ -563,7 +563,7 @@ int main(int argc, char **argv)
 	if (k == 0)
 		hwtstamp(tx_sock, tx_if, 1);
 	/* the error queue (both stamps of every frame) is charged to the receive buffer: the default (~200 KiB)
-	 * dropped 80 % of the stamps once the reader lost its core to the host load's softirqs for a while */
+	 * drops up to 80 % of the stamps when the reader loses its core to the host load's softirqs for a while */
 	v = 64 << 20;
 	setsockopt(tx_sock, SOL_SOCKET, SO_RCVBUFFORCE, &v, sizeof v);
 	v = 1;

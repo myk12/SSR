@@ -12,8 +12,7 @@
  *   entry and leaves its first 64 bytes alone (synsus_packet.vh, "A PROPOSAL ENTRY
  *   HAS THE SAME SHAPE AS A FRAME"); the DMA copies the whole entry into a slot,
  *   and synsus_tx_engine composes the header and puts it in front. So the transmit
- *   side streams beats 1..15 of a slot (a beat is 64 bytes), and the length it
- *   reports is the slot less the header beat.
+ *   side streams beats 1..15 of a slot (a beat is 64 bytes).
  *
  * HOW A BEAT SITS IN THE RAM
  *   Corundum's DMA RAM is RAM_SEG_COUNT segments side by side, one RAM row being
@@ -53,13 +52,11 @@
  *   o_buf_rd_valid is the response of the segment holding the next beat,
  *   i_buf_rd_ready is its ready. dma_psdpram keeps each segment's responses in
  *   order and holds them while ready is low, so taking beats from alternating
- *   segments keeps them in order, and the stream runs at one beat per cycle - 128 Gbit/s at 250 MHz,
- *   above the 100 Gbit/s the port can take - and a 1 KiB frame costs 16
- *   cycles, well inside synsus_tx_engine's pace period.
- *
- *   The previous engine issued one command, waited for its response, handed
- *   it on and only then issued the next: four cycles a beat, a quarter of line
- *   rate. A 4 KiB fragment took ~1 us on the wire and only three fitted in a round.
+ *   segments keeps them in order, and the stream runs at one beat per cycle -
+ *   128 Gbit/s at 250 MHz, above the 100 Gbit/s the port can take - and a 1 KiB
+ *   frame costs 16 cycles, well inside synsus_tx_engine's pace period. Waiting
+ *   for each response before the next command would take the RAM's pipeline
+ *   depth per beat, a fraction of line rate.
  *
  *   Commands for the next slot start only after the current one's last beat
  *   has been handed out. The bubble that leaves (the RAM's pipeline depth) is
@@ -82,7 +79,6 @@ module synsus_proposal_buffer #
 (
     parameter DMA_LEN_WIDTH = 16,
     parameter RAM_SEL_WIDTH = 1,
-    parameter RAM_SEL_PROP = 0,
     parameter RAM_ADDR_WIDTH = 17,
     parameter RAM_SEG_COUNT = 2,
     parameter RAM_SEG_DATA_WIDTH = 512*2/RAM_SEG_COUNT,
@@ -116,7 +112,6 @@ module synsus_proposal_buffer #
     input  wire                                             i_hold,        // a flush is pending: start no new slot
 
     // ---- DMA RAM write interface (the read engine writes the slots) --------
-    input  wire [RAM_SEG_COUNT*RAM_SEL_WIDTH-1:0]           dma_ram_wr_cmd_sel,
     input  wire [RAM_SEG_COUNT*RAM_SEG_BE_WIDTH-1:0]        dma_ram_wr_cmd_be,
     input  wire [RAM_SEG_COUNT*RAM_SEG_DATA_WIDTH-1:0]      dma_ram_wr_cmd_data,
     input  wire [RAM_SEG_COUNT*RAM_SEG_ADDR_WIDTH-1:0]      dma_ram_wr_cmd_addr,
@@ -127,21 +122,21 @@ module synsus_proposal_buffer #
     // ---- the stream to synsus_tx_engine -------------------------------------------
     // One beat: one RAM segment.
     output wire [RAM_SEG_DATA_WIDTH-1:0]                    o_buf_rd_data,
-    output wire [RAM_SEG_BE_WIDTH-1:0]                      o_buf_rd_be,
     output wire                                             o_buf_rd_valid,
     input  wire                                             i_buf_rd_ready,
     output wire                                             o_buf_tx_last,
-    output wire [DMA_LEN_WIDTH-1:0]                         o_buf_tx_len,
-    // The PHC when the slot being streamed committed (its DMA read finished):
-    // synsus_tx_engine stamps it into the header (ts_arrive). A latency probe.
+    // The head slot's latency stamps (synsus_packet.vh's 4-byte format), which
+    // synsus_tx_engine writes into the fragment: ts_arrive, when the slot
+    // committed (its DMA read finished), taken here from the PHC; ts_db and
+    // ts_issue, the reader's.
     input  wire [47:0]                                      i_ptp_tod,
-    output wire [47:0]                                      o_buf_tx_tod,
-    output wire [31:0]                                      o_buf_tx_db,      // the head slot's ts_db
-    output wire [31:0]                                      o_buf_tx_issue,   // and ts_issue
+    output wire [31:0]                                      o_buf_tx_arrive,
+    output wire [31:0]                                      o_buf_tx_db,
+    output wire [31:0]                                      o_buf_tx_issue,
 
-    // How many whole slots are committed right now. Nothing in synsus_dataplane
-    // reads it any more - synsus_tx_engine starts a fragment when the first beat
-    // is offered, it does not plan a round - but the proposal-ring bench does.
+    // How many whole slots are committed right now: with the head's started
+    // flag and the reader's consumer, synsus_own_log finds where the next
+    // fragment starts in the ring.
     output wire [7:0]                                       o_buf_slot_count,
     // The head slot has a beat on the wire (its first leaves on the cycle
     // synsus_tx_engine admits it). With the slot count and the reader's
@@ -210,12 +205,13 @@ assign o_resv_addr  = {{(RAM_ADDR_WIDTH-SLOT_PTR_WIDTH){1'b0}}, resv_slot} << SL
 wire commit_fire = (commit_ptr_reg != resv_ptr_reg) && done_reg[commit_slot];
 assign o_commit  = commit_fire;
 
-// when each slot committed, for the latency probe in the frame header
-reg [47:0] slot_tod [0:PROPOSAL_SLOT_COUNT-1];
+// when each slot committed, as a stamp (written bit, the PHC's ns), for the
+// latency probe in the fragment
+reg [31:0] slot_arrive [0:PROPOSAL_SLOT_COUNT-1];
 integer tod_i;
-initial for (tod_i = 0; tod_i < PROPOSAL_SLOT_COUNT; tod_i = tod_i + 1) slot_tod[tod_i] = 48'd0;
-always @(posedge clk) if (commit_fire) slot_tod[commit_slot] <= i_ptp_tod;
-assign o_buf_tx_tod = slot_tod[head_slot];
+initial for (tod_i = 0; tod_i < PROPOSAL_SLOT_COUNT; tod_i = tod_i + 1) slot_arrive[tod_i] = 32'd0;
+always @(posedge clk) if (commit_fire) slot_arrive[commit_slot] <= {2'b10, i_ptp_tod[29:0]};
+assign o_buf_tx_arrive = slot_arrive[head_slot];
 
 // ... and when its doorbell came and its read was issued, from the reader.
 reg [31:0] slot_db    [0:PROPOSAL_SLOT_COUNT-1];
@@ -289,13 +285,10 @@ wire [3:0] resp_fire_count = popcount(resp_fire);
 wire [RAM_SEG_ADDR_WIDTH-1:0] cmd_addr = head_slot * SLOT_ROWS + cmd_beat_reg / RAM_SEG_COUNT;
 
 assign o_buf_rd_data  = ram_rd_resp_data[out_seg*RAM_SEG_DATA_WIDTH +: RAM_SEG_DATA_WIDTH];
-assign o_buf_rd_be    = {RAM_SEG_BE_WIDTH{1'b1}};
 assign o_buf_rd_valid = out_valid;
 assign o_buf_tx_last  = out_valid && out_last;
-assign o_buf_tx_len   = PROPOSAL_SLOT_BYTES - BEAT_BYTES;
 
 // ---------------------------------------------------------------- sequential
-integer di;
 always @(posedge clk) begin
     // ---- reader side
     if (i_resv) resv_ptr_reg <= resv_ptr_reg + 1'b1;

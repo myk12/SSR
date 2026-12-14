@@ -11,13 +11,12 @@
  *   status                          GetStatus everywhere, and the hop latencies
  *                                   (below)
  *   prepare [run_id] [membership]   Prepare: a run id (default: the nodes' PHC
- *                                   in us << 4 | 15, docs/run_timebase.md 10,
+ *                                   in us << 4 | 15,
  *                                   or the next id above every node's highest
  *                                   run) and a membership bitmap (default:
  *                                   every configured node). Across a change of
  *                                   round length it also sends the round
  *                                   offset that continues the log's count
- *                                   (docs/run_timebase.md 6)
  *   start [rounds_ahead] [continue] check the clocks (below), read CUR_ROUND
  *                                   from the first node whose timing is armed,
  *                                   add the margin ([cluster] rounds_ahead,
@@ -30,14 +29,14 @@
  *                                   last, else the highest run the nodes
  *                                   report (synsusd takes only the run it
  *                                   promised). Without `continue` it is a new
- *                                   log (docs/run_timebase.md 7): no decisions;
+ *                                   log: no decisions;
  *                                   the nodes forget their kept halt records
  *                                   and the old log's round numbers.
  *                                   `continue` keeps the log.
  *   stop                            automatic recovery off everywhere, then Stop
  *                                   everywhere (each node leaves at a round boundary)
- *   auto on|off                     the coordinators' automatic rejoin / restart
- *                                   (docs/recovery.md); on by default from the
+ *   auto on|off                     the coordinators' automatic rejoin / restart;
+ *                                   on by default from the
  *                                   first start after synsusd starts; stop turns it
  *                                   off, and only `auto on` (or a new synsusd)
  *                                   turns it back on
@@ -63,10 +62,10 @@
  * THE CLOCK GATE. A run only works if every node's PHC agrees to within the
  * round's guard ([cluster] guard_ns, 50 ns): that is the skew the round
  * structure was designed for, and the FPGA cannot tell for itself (its
- * TIME_VALID is tied high). So start refuses unless every node's ptp4l
- * answers, they all name the same grandmaster, and every |master_offset| is
- * within [cluster] ptp_max_offset_ns (50; 0 turns the gate off, for a
- * single-node test). A step after the start is the core's own time_fault.
+ * TIME_VALID only says the dataplane's clock follows the card's own PHC). So
+ * start refuses unless every node's ptp4l answers, they all name the same
+ * grandmaster, and every |master_offset| is within [cluster] ptp_max_offset_ns
+ * (50; 0 turns the gate off, for a single-node test). A step after the start is the core's own time_fault.
  *
  *   synsusctl [--cfg synsus.cfg]     (control/synsus.cfg is an example)
  *
@@ -141,10 +140,10 @@ void print(const std::vector<Node> &nodes, const std::vector<Reply> &replies)
             continue;
         }
         const synsus::Status &s = r.st;
-        printf("status 0x%02x run 0x%x sound 0x%02x member 0x%02x round %llu commits %llu halts %u fault 0x%x seq %llu\n",
+        printf("status 0x%02x run 0x%x sound 0x%02x member 0x%02x round %llu commits %llu halts %u seq %llu\n",
                s.core_status(), s.cur_run_id(), s.sound_set(), s.membership(),
                (unsigned long long)s.cur_round(), (unsigned long long)s.commit_count(),
-               s.halt_count(), s.fault(), (unsigned long long)s.seq());
+               s.halt_count(), (unsigned long long)s.seq());
         if (s.core_status() & SYNSUS_CORE_STATUS_HALTED)
             printf("    HALTED: reason %u round %llu witness 0x%02x, row %016llx compared under 0x%02x\n", s.halt_reason(),
                    (unsigned long long)s.halt_round(), s.halt_witness(), (unsigned long long)s.halt_self_ack(),
@@ -182,12 +181,6 @@ void print(const std::vector<Node> &nodes, const std::vector<Reply> &replies)
     }
 }
 
-/* A ToD from the probes (sec << 32 | ns) as nanoseconds. */
-long long tod_ns(uint64_t tod)
-{
-    return (long long)(tod >> 32) * 1000000000LL + (long long)(tod & 0xffffffffu);
-}
-
 /* a - b, modulo the round: the two were sampled in different rounds */
 long long mod_round(long long a, long long b, long long round)
 {
@@ -205,14 +198,17 @@ void print_hops(const std::vector<Reply> &replies)
         for (const Reply &from : replies) {
             if (!from.rpc.ok() || from.id == to.id || (int)to.st.rx_mac_tod_size() <= (int)from.id)
                 continue;
-            const uint64_t rx_mac = to.st.rx_mac_tod(from.id), rx_ladder = to.st.rx_ladder_tod(from.id);
-            if (!rx_mac || !from.st.tx_mac_tod())
+            /* the ns within the PHC's second: the round divides the second,
+             * so a difference modulo the round survives the wrap */
+            const long long rx_mac = to.st.rx_mac_tod(from.id), rx_ladder = to.st.rx_ladder_tod(from.id);
+            const long long tx_mac = from.st.tx_mac_tod(), tx_ctrl = from.st.tx_ctrl_tod();
+            if (!rx_mac || !tx_mac)
                 continue;
             printf("hop %u -> %u: tx %lld ns, fabric %lld ns, rx %lld ns  (control frame, mod %lld ns round)\n",
                    from.id, to.id,
-                   mod_round(tod_ns(from.st.tx_mac_tod()), tod_ns(from.st.tx_ctrl_tod()), round),
-                   mod_round(tod_ns(rx_mac), tod_ns(from.st.tx_mac_tod()), round),
-                   mod_round(tod_ns(rx_ladder), tod_ns(rx_mac), round), round);
+                   mod_round(tx_mac, tx_ctrl, round),
+                   mod_round(rx_mac, tx_mac, round),
+                   mod_round(rx_ladder, rx_mac, round), round);
         }
     }
 }
@@ -308,11 +304,9 @@ int main(int argc, char **argv)
             const auto st = fan_out(nodes, rpc_timeout, [](synsus::Node::Stub &s, grpc::ClientContext &c, synsus::Status *o) {
                 return s.GetStatus(&c, synsus::Empty(), o);
             });
-            /* The ballot (docs/run_timebase.md 5): the nodes' PHC in us, the
+            /* The ballot: the nodes' PHC in us, the
              * operator's id (15) in the low 4 bits; above every run a node has
-             * seen, or the next id above that. (A counter seeded from the wall
-             * clock in seconds used to run ahead of it: 8000 past it after a halt
-             * storm on 2026-10-12.) */
+             * seen, or the next id above that. */
             uint64_t phc = 0, top = 0;
             for (const Reply &r : st)
                 if (r.rpc.ok()) {
@@ -326,8 +320,8 @@ int main(int argc, char **argv)
                 run = strtoull(a.c_str(), nullptr, 0);
             cfg.set_run_id(run);
             cfg.set_membership(b.empty() ? everyone : (uint32_t)strtoul(b.c_str(), nullptr, 0));
-            /* Across a change of round length the count continues (docs/run_timebase.md
-             * 6): the offset that puts the new round length's first round past the
+            /* Across a change of round length the count continues:
+             * the offset that puts the new round length's first round past the
              * last round of every node's log. Nodes whose log has this round length
              * keep their offset unless another node's log needs more. */
             bool change = false, mixed = false, have = false;
@@ -358,8 +352,8 @@ int main(int argc, char **argv)
                 continue;
             }
             /* Also without a change of length when the nodes' offsets differ: a node
-             * with no log at this length (a newcomer: S4 joining the five whose log
-             * already ran 8000-ns rounds, 2026-10-23) keeps O = 0, its round ids are
+             * with no log at this length (a newcomer joining nodes whose log
+             * already runs at this length) keeps O = 0, its round ids are
              * on another count and the Start's E lies years ahead of it. */
             bool differ = false;
             for (const Reply &r : st)
@@ -406,8 +400,8 @@ int main(int argc, char **argv)
                 printf("clocks not synced; not starting (ptp_max_offset_ns = 0 in synsus.cfg starts anyway)\n");
                 continue;
             }
-            /* the run prepared here, or (a fresh synsusctl, as synsustb runs it)
-             * the one the nodes promised last */
+            /* the run prepared here, or (a fresh synsusctl) the one the nodes
+             * promised last */
             uint64_t run = 0;
             for (const Reply &r : now)
                 if (r.rpc.ok()) run = std::max<uint64_t>(run, r.st.highest_run());

@@ -28,11 +28,10 @@ PROJECT_ROOT := $(abspath $(PWD)/..)
 CORUNDUM_MQNIC_DIR := $(PROJECT_ROOT)/fpga/corundum/modules/mqnic
 
 # Everything built lands in build/kernel/<kernel release>/ at the top of the
-# repository (kernel/ holds sources only). A module
-# is per host kernel and the tree is shared over NFS between hosts that do not
-# all run the same kernel (2026-09-28: S1 is 6.1.178, S4/S3 are 6.1.157),
-# so each kernel gets its own directory and a build on one host cannot
-# overwrite what another host loads. kbuild is entered with -C, so the path
+# repository (kernel/ holds sources only). A module is per kernel, and one
+# tree may be shared (over NFS) between hosts that run different kernels, so
+# each kernel gets its own directory and a build on one host cannot overwrite
+# what another host loads. kbuild is entered with -C, so the path
 # handed to it as M= has to be absolute.
 KREL      := $(shell uname -r)
 BUILD_DIR ?= ../build/kernel/$(KREL)

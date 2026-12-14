@@ -25,21 +25,18 @@ import synsus_packet
 # ----------------------------------------------------------
 
 SYNSUS_RB_TYPE     = 0x53535201
-SYNSUS_RB_VERSION  = 0x00000A00   # docs/simplify.md batch 3; the sound set in the ack, docs/count_ack.md 13
+SYNSUS_RB_VERSION  = 0x00000B00
 
-# identity and build geometry
+# identity and build constants
 REG_TYPE        = 0x000
 REG_VERSION     = 0x004
 REG_NEXT_PTR    = 0x008
 REG_SCRATCH     = 0x00C
-REG_NODE        = 0x010   # [7:0] this node's id, [15:8] node count
-REG_ROUND_NS    = 0x014
-REG_GEOMETRY    = 0x018   # node_count | region_shift<<8 | pay_depth_log2<<16 (configured) | ver_depth_log2<<24
 REG_PAGE_BYTES  = 0x01C
-REG_FAULT       = 0x020   # sticky: an internal contract broke (synsus_csr.v, FAULT BITS)
-REG_BUILD       = 0x024   # settle_ns | eval_settle_cycles<<8 | clk_mhz<<16 | line_rate_gbps<<24
+REG_BUILD       = 0x024   # ack_freeze_ns | eval_settle_cycles<<8 | clk_mhz<<16 | line_rate_gbps<<24
 REG_LIMITS      = 0x028   # staging slots [15:0] | proposal slots<<16 | max frags per round<<24
 REG_LIMITS2     = 0x02C   # max region shift | max payload depth log2<<8 | max pipeline depth<<16 | max nodes<<24
+REG_VERDICT_DEPTH = 0x030 # [7:0] the verdict ring's depth, log2 records
 
 # the cluster and the round: written by the control plane before the first
 # activation, only while CORE_CONTROL.enable is 0 and CORE_STATUS.running has
@@ -54,20 +51,20 @@ REG_CFG_ROUNDS_PER_SEC  = 0x054   # 1e9 / round_ns
 REG_CFG_TX_START_NS     = 0x058   # our control frame leaves here
 REG_CFG_CTRL_DEADLINE_NS = 0x05C  # peers' control frames in by; R is decided here in R+D
 REG_CFG_PAY_CUTOFF_NS   = 0x060   # no fragment starts at or after
-REG_CFG_PACE_PERIOD     = 0x064   # [15:0] cycles from one fragment's start to the next one's
-REG_CFG_PAY_GAP         = 0x068   # [15:0] cycles control frame -> first fragment
+REG_CFG_PACE_PERIOD     = 0x064   # [7:0] cycles from one fragment's start to the next one's
+REG_CFG_PAY_START_NS    = 0x068   # [14:0] fragments after the control frame start from: x + the skew gap
 REG_CFG_FRAGS_PER_ROUND = 0x06C   # [7:0]
 REG_CFG_PROBE           = 0x070   # bit 0: the latency probe into every fragment's payload
 REG_CFG_PAY_GEOMETRY    = 0x074   # [4:0] region shift, [12:8] payload depth log2; core and delivery off
-REG_CFG_PIPE_DEPTH      = 0x078   # [1:0] D, the pipeline depth (docs/pipeline.md); clamped to LIMITS2[23:16]
+REG_CFG_PIPE_DEPTH      = 0x078   # [1:0] D, the pipeline depth; clamped to LIMITS2[23:16]
 REG_CFG_PAY_PRE_END_NS  = 0x07C   # fragments may start in [16, this) before our control frame; 0 = off
-REG_CFG_ROUND_OFFSET_LO = 0x080   # O: round_id = PHC ns / round_ns + O (docs/run_timebase.md 6)
+REG_CFG_ROUND_OFFSET_LO = 0x080   # O: round_id = PHC ns / round_ns + O
 REG_CFG_ROUND_OFFSET_HI = 0x084
 
 # latency probes (synsus_probe.v), read-only ToDs {sec16 in HI, ns32 in LO}
 REG_TX_CTRL_TOD_LO      = 0x540
 REG_TX_MAC_TOD_LO       = 0x548
-REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO (+0), RX_LADDER_TOD_LO (+8); ns only since 0xA00
+REG_RX_PROBE_BASE       = 0x550   # + 16k: RX_MAC_TOD_LO (+0), RX_LADDER_TOD_LO (+8); ns only
 
 # consensus (synsus_core)
 REG_CORE_CONTROL      = 0x100   # bit 0 enable; W bit 1 activate, bit 2 reboot (one-shot)
@@ -98,7 +95,7 @@ REG_CORE_KICK         = 0x130   # W: any write restarts the watchdog
 # doorbell. CONSUMER says how many entries are whole on the NIC. With local
 # delivery an entry stays the host's until its round is decided: every commit
 # record says which entries its round sent (own_first + frag_count[self]), and
-# NEXT is the next entry to start on the wire (docs/local_delivery.md).
+# NEXT is the next entry to start on the wire.
 REG_PROP_CONTROL      = 0x200   # bit 0 enable; W bit 1 flush, bit 2 clear error (one-shot)
 REG_PROP_STATUS       = 0x204   # bit 0 enabled, 1 idle, 2 error, 3 pending
 REG_PROP_ERROR_CODE   = 0x208
@@ -132,21 +129,19 @@ REG_TIME_FAULT_COUNT  = 0x414
 
 TX_COUNTERS = {
     "tx_ctrl_frames": 0x440, "tx_pay_frames": 0x444, "tx_empty": 0x448, "tx_overrun": 0x44C,
-    "tx_missed": 0x450, "tx_host_frames": 0x454,   # (0x458..0x464 TX_CPL_*: gone in 0xA00)
+    "tx_host_frames": 0x454,
 }
 RX_COUNTERS = {
     "rx_frames": 0x480, "rx_accept": 0x484, "rx_ctrl": 0x488, "rx_malformed": 0x48C,
     "rx_ctrl_late": 0x490, "rx_window_drop": 0x494, "rx_member_drop": 0x498,
     "rx_sound_drop": 0x49C, "rx_run_drop": 0x4A0, "rx_round_drop": 0x4A4,
-    "rx_stall": 0x4A8, "rx_host_frames": 0x4AC, "rx_ack_disagree": 0x4B0,
+    "rx_host_frames": 0x4AC, "rx_ack_disagree": 0x4B0,
 }
 REG_PROP_READS        = 0x4C0
 REG_PROP_READ_ERRORS  = 0x4C4
 DLV_COUNTERS = {
     "stage_push": 0x500, "stage_full": 0x504, "pay_desc": 0x508, "pay_cpl": 0x50C,
-    "pay_err": 0x510, "pay_starve": 0x514, "pres_late": 0x51C,
-    "pres_err": 0x520, "pres_err_miss": 0x524, "verdict_records": 0x528,
-    "verdict_err": 0x52C, "verdict_overflow": 0x530, "verdict_stale": 0x534,
+    "pay_starve": 0x514, "pres_late": 0x51C, "verdict_overflow": 0x530,
 }
 
 CORE_CTRL_ENABLE   = 0x1
@@ -160,10 +155,6 @@ CORE_CTRL_REBOOT   = 0x4
 def _validate_u32(value: int, name: str) -> None:
     if not (0 <= value <= 0xFFFFFFFF):
         raise ValueError(f"{name} must be a 32-bit unsigned integer, got {value}")
-
-def _validate_u64(value: int, name: str) -> None:
-    if not (0 <= value <= 0xFFFFFFFFFFFFFFFF):
-        raise ValueError(f"{name} must be a 64-bit unsigned integer, got {value}")
 
 async def poll_register(read_func: Callable[[], Any], condition_func: Callable[[Any], bool], *, timeout_polls: int = 10000, what: str = "register") -> Any:
     for poll_count in range(timeout_polls):
@@ -203,7 +194,7 @@ class CoreStatus(IntFlag):
 # HALT_REASON (synsus_core)
 HALT_NONE            = 0
 HALT_NO_AGREED_ROW   = 1     # fewer than a quorum of witnesses
-HALT_TIME_FAULT      = 6     # (2..5 retired: never reported)
+HALT_TIME_FAULT      = 6     # (2..5 are never reported)
 
 
 @dataclass(frozen=True)
@@ -217,7 +208,6 @@ class HaltRecord:
     sound_set_before: int   # the set it compared under
     self_ack: tuple[int, ...] = ()   # our ack vector about the halted round (round_id - D after
                                      # a time fault): the row the control plane's recovery reads
-                                     # (verify/README.md)
 
 # ----------------------------------------------------------
 #                   Data structures
@@ -237,8 +227,8 @@ class SynsusIdentity:
 
 @dataclass(frozen=True)
 class DeliveryGeometry:
-    """What the driver reads out of GEOMETRY / PAGE_BYTES instead of being
-    built against the bitstream's parameters."""
+    """What the driver reads out of CFG_NODE / CFG_PAY_GEOMETRY / VERDICT_DEPTH /
+    PAGE_BYTES instead of being built against the bitstream's parameters."""
     node_count: int
     region_shift: int
     pay_depth_log2: int
@@ -351,9 +341,6 @@ class ProposalRing:
 
     async def read_next(self) -> int:
         return int(await self.rb.read_dword(REG_PROP_NEXT))
-
-    async def read_fetch(self) -> int:
-        return int(await self.rb.read_dword(REG_PROP_FETCH))
 
     async def read_error_code(self) -> int:
         return int(await self.rb.read_dword(REG_PROP_ERROR_CODE))
@@ -470,10 +457,6 @@ class ProposalRing:
                                        f"code={await self.read_error_code()}, consumer={consumer}")
         return ProposalResult(first=first, count=len(pieces), consumer=consumer)
 
-    async def propose_stream(self, stream: bytes, **kw) -> ProposalResult:
-        """The application's byte stream for a round, cut at FRAG_BYTES."""
-        return await self.propose(self.pieces_of(stream), **kw)
-
     async def clear_error(self) -> None:
         """After a failed read: the NIC re-reads the failed entry and every
         entry after it, in order. Nothing to re-post."""
@@ -531,10 +514,12 @@ class Delivery:
         return self._geometry
 
     async def read_geometry(self) -> DeliveryGeometry:
-        g = int(await self.rb.read_dword(REG_GEOMETRY))
+        node = int(await self.rb.read_dword(REG_CFG_NODE))
+        g = int(await self.rb.read_dword(REG_CFG_PAY_GEOMETRY))
+        ver = int(await self.rb.read_dword(REG_VERDICT_DEPTH))
         page = int(await self.rb.read_dword(REG_PAGE_BYTES))
-        return DeliveryGeometry(node_count=g & 0xFF, region_shift=(g >> 8) & 0xFF,
-                                pay_depth_log2=(g >> 16) & 0xFF, ver_depth_log2=(g >> 24) & 0xFF,
+        return DeliveryGeometry(node_count=(node >> 8) & 0xFF, region_shift=g & 0x1F,
+                                pay_depth_log2=(g >> 8) & 0x1F, ver_depth_log2=ver & 0xFF,
                                 page_bytes=page)
 
     async def read_seq(self) -> int:
@@ -544,10 +529,6 @@ class Delivery:
 
     async def read_counters(self) -> dict[str, int]:
         return {name: int(await self.rb.read_dword(reg)) for name, reg in DLV_COUNTERS.items()}
-
-    async def read_fault(self) -> int:
-        """FAULT: non-zero means an internal contract broke somewhere."""
-        return int(await self.rb.read_dword(REG_FAULT))
 
     async def open(self) -> None:
         """Read the geometry, allocate both rings, program their bases. The
@@ -702,11 +683,6 @@ class ConsensusCore:
     async def read_halt_count(self) -> int:
         return int(await self.rb.read_dword(REG_HALT_COUNT))
 
-    async def read_round_count(self) -> int:
-        lo = int(await self.rb.read_dword(REG_ROUND_COUNT_LO))
-        hi = int(await self.rb.read_dword(REG_ROUND_COUNT_HI))
-        return (hi << 32) | lo
-
     async def read_tx_counters(self) -> dict[str, int]:
         return {name: int(await self.rb.read_dword(reg)) for name, reg in TX_COUNTERS.items()}
 
@@ -743,7 +719,7 @@ class ConsensusCore:
 
     async def wait_running(self, *, run_id: int | None = None, timeout_polls: int = 10000) -> None:
         """Running: the run id the config named is installed (the one given, or
-        the last activate()'s), the activation is no longer pending and the
+        the last activate()'s), the activation is not pending and the
         node is not halted."""
         want = self._last_run_id if run_id is None else run_id
         try:
@@ -940,28 +916,15 @@ class SynsusDevice:
         await self._delivery.close()
         self._state = SynsusDeviceState.PROBED
 
-    async def remove(self) -> None:
-        """
-        Remove the Synsus auxiliary device:
-            1. Stop the proposal and commit DMA engines
-            2. Release DMA buffers
-            3. Release control of the proposal and commit DMA engines
-            4. Unbind from the parent MQNIC driver
-        """
-        self._require_state(SynsusDeviceState.PROBED)
-
-
-        self._state = SynsusDeviceState.UNINITIALIZED
-
     async def read_identity(self) -> SynsusIdentity:
         """Who this node is and how long a round is: the 0x040 block as it
         stands (the build's defaults until write_config() runs)."""
-        node = int(await self._rb.read_dword(REG_NODE))
+        node = int(await self._rb.read_dword(REG_CFG_NODE))
         return SynsusIdentity(node_id=node & 0xFF, node_count=(node >> 8) & 0xFF,
-                           round_ns=int(await self._rb.read_dword(REG_ROUND_NS)))
+                           round_ns=int(await self._rb.read_dword(REG_CFG_ROUND_NS)))
 
     async def write_config(self, *, node_id, node_count, round_ns, tx_start_ns,
-                           ctrl_deadline_ns, pay_cutoff_ns, pace_period, pay_gap,
+                           ctrl_deadline_ns, pay_cutoff_ns, pace_period, pay_start_ns,
                            frags_per_round, region_shift, pay_depth_log2,
                            quorum=None, src_mac=None, probe=False, pipe_depth=1, pay_pre_end_ns=0,
                            round_offset=0):
@@ -985,7 +948,7 @@ class SynsusDevice:
         await wr(REG_CFG_CTRL_DEADLINE_NS, ctrl_deadline_ns)
         await wr(REG_CFG_PAY_CUTOFF_NS, pay_cutoff_ns)
         await wr(REG_CFG_PACE_PERIOD, pace_period)
-        await wr(REG_CFG_PAY_GAP, pay_gap)
+        await wr(REG_CFG_PAY_START_NS, pay_start_ns)
         await wr(REG_CFG_FRAGS_PER_ROUND, frags_per_round)
         await wr(REG_CFG_PROBE, 1 if probe else 0)
         await wr(REG_CFG_PIPE_DEPTH, pipe_depth)
@@ -997,7 +960,7 @@ class SynsusDevice:
                 | int(await self._rb.read_dword(REG_CFG_ROUND_OFFSET_LO))) == round_offset
         assert int(await self._rb.read_dword(REG_CFG_PIPE_DEPTH)) == pipe_depth, \
             "CFG_PIPE_DEPTH did not take: past LIMITS2[23:16]?"
-        # the payload ring's geometry (docs/rev104.md 2): delivery is still off
+        # the payload ring's geometry: delivery is still off
         assert (1 << (region_shift - synsus_packet.PAGE_SHIFT)) >= frags_per_round
         await wr(REG_CFG_PAY_GEOMETRY, region_shift | (pay_depth_log2 << 8))
         assert int(await self._rb.read_dword(REG_CFG_PAY_GEOMETRY)) == region_shift | (pay_depth_log2 << 8)

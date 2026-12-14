@@ -13,8 +13,7 @@
  *     engine model gives each read a random latency), and still streamed in
  *     ring order
  *   - the stream: beats 1..63 of each slot, never beat 0, tx_last on beat 63,
- *     ONE BEAT PER CYCLE while the sink is ready - the property whose absence
- *     made synsus_tx_engine break its announcement (a fragment at 1/4 rate)
+ *     ONE BEAT PER CYCLE while the sink is ready (not a fragment at 1/4 rate)
  *   - flow control: never more than 8 slots in use; CONSUMER counts entries
  *     whole in the buffer
  *   - an error: CONSUMER stops on the failed entry, nothing more is read,
@@ -131,7 +130,7 @@ wire [31:0] consumer_out;
 reg  [2*SEG_BE-1:0] wr_be = 0; reg [2*SEG_DW-1:0] wr_data = 0; reg [2*SEG_AW-1:0] wr_addr = 0; reg [1:0] wr_valid = 0;
 wire [1:0] wr_ready, wr_done;
 
-wire [DW-1:0] out_data; wire [63:0] out_be; wire out_valid, out_last; wire [15:0] out_len; wire [7:0] slot_count;
+wire [DW-1:0] out_data; wire out_valid, out_last; wire [7:0] slot_count;
 reg  out_ready = 1'b0;
 
 wire        p_enable, p_flush, p_clear, p_idle, p_error, p_pending;
@@ -159,21 +158,20 @@ synsus_csr csr (
     // not in this bench: the core, delivery, the datapath counters
     .o_core_enable(), .o_core_reboot(), .o_activate_pending(), .o_cfg_run_id(), .o_cfg_membership(),
     .o_cfg_effective_round(), .o_pay_enable(), .o_ver_enable(), .o_payload_base(), .o_verdict_base(),
-        .i_fault('0), .i_activate_taken('0), .i_halt('0), .i_timing_armed('0),
+        .i_activate_taken('0), .i_halt('0), .i_timing_armed('0),
         .i_ptp_time_valid('0), .i_config_excludes_self('0), .i_round_id('0), .i_cur_run_id('0),
         .i_cur_sound_set('0), .i_cur_membership('0), .i_halt_reason('0), .i_halt_round_id('0),
         .i_halt_witness('0), .i_halt_membership('0), .i_halt_sound_set('0),
         .i_halt_prev_sound_set('0), .i_round_count('0), .i_commit_count('0),
         .i_halt_count('0), .i_time_fault_count('0), .i_unit_idle('0), .i_tag_high_water('0),
         .i_verdict_seq('0), .i_tx_ctrl_frames('0), .i_tx_pay_frames('0), .i_tx_empty('0),
-        .i_tx_overrun('0), .i_tx_missed('0), .i_tx_host_frames('0),
+        .i_tx_overrun('0), .i_tx_host_frames('0),
         .i_rx_frames('0), .i_rx_accept('0), .i_rx_ctrl('0), .i_rx_malformed('0),
         .i_rx_ctrl_late('0), .i_rx_window_drop('0), .i_rx_member_drop('0), .i_rx_sound_drop('0),
-        .i_rx_run_drop('0), .i_rx_round_drop('0), .i_rx_stall('0), .i_rx_host_frames('0), .i_rx_ack_disagree('0),
-        .i_stage_push('0), .i_stage_full('0), .i_pay_desc('0), .i_pay_cpl('0), .i_pay_err('0),
-        .i_pay_starve('0), .i_pres_late('0), .i_pres_err('0),
-        .i_pres_err_miss('0), .i_verdict_records('0), .i_verdict_err('0), .i_verdict_overflow('0),
-        .i_verdict_stale('0)
+        .i_rx_run_drop('0), .i_rx_round_drop('0), .i_rx_host_frames('0), .i_rx_ack_disagree('0),
+        .i_stage_push('0), .i_stage_full('0), .i_pay_desc('0), .i_pay_cpl('0),
+        .i_pay_starve('0), .i_pres_late('0),
+        .i_verdict_overflow('0)
 );
 
 synsus_proposal_dma_reader #(
@@ -205,11 +203,11 @@ synsus_proposal_buffer #(
     .i_resv_db_ts(resv_db), .i_resv_issue_ts(resv_issue),
     .i_done(done), .i_done_slot(done_slot), .o_commit(commit), .o_settled(settled),
     .i_rewind(rewind), .i_flush(flush), .i_hold(hold),
-    .dma_ram_wr_cmd_sel(2'b00), .dma_ram_wr_cmd_be(wr_be), .dma_ram_wr_cmd_data(wr_data),
+    .dma_ram_wr_cmd_be(wr_be), .dma_ram_wr_cmd_data(wr_data),
     .dma_ram_wr_cmd_addr(wr_addr), .dma_ram_wr_cmd_valid(wr_valid), .dma_ram_wr_cmd_ready(wr_ready),
     .dma_ram_wr_done(wr_done),
-    .o_buf_rd_data(out_data), .o_buf_rd_be(out_be), .o_buf_rd_valid(out_valid), .i_buf_rd_ready(out_ready),
-    .o_buf_tx_last(out_last), .o_buf_tx_len(out_len), .i_ptp_tod(ptp_tod), .o_buf_tx_tod(slot_tod), .o_buf_tx_db(slot_db), .o_buf_tx_issue(slot_issue),
+    .o_buf_rd_data(out_data), .o_buf_rd_valid(out_valid), .i_buf_rd_ready(out_ready),
+    .o_buf_tx_last(out_last), .i_ptp_tod(ptp_tod), .o_buf_tx_arrive(slot_arrive), .o_buf_tx_db(slot_db), .o_buf_tx_issue(slot_issue),
     .o_buf_slot_count(slot_count)
 );
 
@@ -307,9 +305,9 @@ end
 // The PHC: 4 ns a cycle. Every change of the producer is a doorbell, logged
 // with its time; every slot streamed carries ts_db, ts_issue and its commit
 // time, checked against that log: ts_db must be the FIRST doorbell whose
-// producer passed the entry (docs/rev104.md 4.3), and the three in order.
+// producer passed the entry, and the three in order.
 wire [31:0] resv_db, resv_issue, slot_db, slot_issue;
-wire [47:0] slot_tod;
+wire [31:0] slot_arrive;
 reg  [47:0] ptp_tod = 48'd0;
 always @(posedge clk) ptp_tod <= ptp_tod + 48'd4;
 localparam integer DBL = 256;
@@ -353,10 +351,10 @@ always @(posedge clk) if (!rst) begin
             stamp_slots = stamp_slots + 1;
             checks = checks + 1;
             if (slot_db !== db_of(expect_entry) || slot_db[31] !== 1'b1
-                || slot_issue[29:0] < slot_db[29:0] || slot_tod[29:0] < slot_issue[29:0]) begin
+                || slot_issue[29:0] < slot_db[29:0] || slot_arrive[31] !== 1'b1 || slot_arrive[29:0] < slot_issue[29:0]) begin
                 errors = errors + 1;
                 $display("  FAIL [%0t] entry %0d: ts_db %h (expected %h), ts_issue %h, commit %h",
-                         $time, expect_entry, slot_db, db_of(expect_entry), slot_issue, slot_tod[31:0]);
+                         $time, expect_entry, slot_db, db_of(expect_entry), slot_issue, slot_arrive);
             end
         end
         in_slot = 1'b1;

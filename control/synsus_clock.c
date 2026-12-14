@@ -23,9 +23,9 @@ void (*synsus_clock_hook)(uint64_t m, uint64_t p, int64_t w);
 static int clk_fd = -1;
 
 /* One (raw, phc) pair. Since 6.12 PTP_SYS_OFFSET_EXTENDED takes a clock id
- * in what used to be rsv[0] and brackets the PHC latch with
- * CLOCK_MONOTONIC_RAW itself: no host clock involved at all (the GPU
- * servers, 6.18). Older kernels (the lab hosts, 6.1) want rsv[0] == 0 and
+ * in rsv[0] (now named clockid) and brackets the PHC latch with
+ * CLOCK_MONOTONIC_RAW itself: no host clock involved at all. Older kernels
+ * want rsv[0] == 0 and
  * bracket with CLOCK_REALTIME; the bracket's midpoint is then carried over
  * to CLOCK_MONOTONIC_RAW through a (realtime, raw) pair read back to back
  * just before, and a sample across which CLOCK_REALTIME moved differently
@@ -121,8 +121,8 @@ static void clk_take(void)
 
 	/* A read whose bracket is wider than CLK_MAX_WINDOW_NS says little about
 	 * when the PHC was latched: one of 85 us (a PCIe read stalled behind the
-	 * host's own DMA, selfint at 40 %) entered the fit, moved the mapped clock
-	 * by 42 us and made it step back. A good read takes 0.5 us. */
+	 * host's own DMA) in the fit moves the mapped clock by 42 us and makes it
+	 * step back. A good read takes 0.5 us. */
 	if (!clk_sample(&m, &p, &w) || w > CLK_MAX_WINDOW_NS) {
 		synsus_clock_dropped++;
 		return;

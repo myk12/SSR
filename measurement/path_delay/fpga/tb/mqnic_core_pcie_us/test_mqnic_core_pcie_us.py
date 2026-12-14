@@ -3,7 +3,7 @@
 #
 # nicmeas in the whole Corundum core (../../../METHOD.md): the TB class and
 # run_test_nic are Corundum's (app/template), with the PTP clock at the period
-# the core was built for; the nicmeas test follows nicprobe's.
+# the core was built for.
 
 import logging
 import os
@@ -778,8 +778,8 @@ class NicMeasBench:
         assert self.regs is not None, "no application BAR"
         assert await self.regs.read_dword(NM_ID) == 0x4E4D4501
         cocotb.start_soon(self._cable())
-        # every copy of the PTP clock locked before any stamp is compared (nicprobe's lesson:
-        # while they converge the MAC clocks' stamps wander tens of ns against the core's)
+        # every copy of the PTP clock locked before any stamp is compared (while they
+        # converge the MAC clocks' stamps wander tens of ns against the core's)
         core = self.dut.core_pcie_inst.core_inst
         app = core.app.app_block_inst
         leaves = [app.port[n].tx_leaf_inst.locked for n in range(2)] + [app.port[n].rx_leaf_inst.locked for n in range(2)]

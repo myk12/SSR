@@ -7,8 +7,8 @@ peer's control frame, then each peer's fragments, onto the port's receive side
 through the cocotbext-eth MAC model. It also collects everything the RTL node
 transmits: Synsus frames go to recv(), anything else to recv_host().
 
-A control frame carries its sender's ACK VECTOR about the round before
-(docs/count_ack.md): for each node, how many of its fragments the sender holds,
+A control frame carries its sender's ACK VECTOR about the round before:
+for each node, how many of its fragments the sender holds,
 and for itself how many it sent. The harness computes it from what the peers
 put on the wire and what it saw the RTL node send - so a peer agrees with the
 RTL node exactly when a real one would, and a peer with peer_short set (it
@@ -16,7 +16,7 @@ delivers fewer fragments than it believes it sent) does not. A node in
 `excluded` is one the surviving peers have dropped from their sound set: their
 acks report 0 for it whatever it sends, as a real survivor's would - and as
 the RTL's own ack does for every node outside its sound set; a member's entry
-is 1 + its count (docs/count_ack.md section 13). The two agree only if
+is 1 + its count. The two agree only if
 `excluded` follows the RTL's set.
 
 The harness does not implement the protocol. It reads the round id and run id
@@ -52,7 +52,7 @@ def mac_bytes(mac: str) -> bytes:
 
 
 # Where in the round a real peer transmits: synsus_dataplane's TX_START_NS
-# (P_PROP_DEAD_NS + P_GUARD_NS + P_PRESENT_SETTLE_NS = 250 + 50 + 32). Through
+# (P_PROP_DEAD_NS + P_GUARD_NS + P_ACK_FREEZE_NS = 250 + 50 + 32). Through
 # Corundum's receive path a frame sent here reaches synsus_rx_engine some 70-100 ns
 # later, well inside the 646 ns control window.
 TX_START_NS = 332
@@ -79,7 +79,6 @@ class SynsusSimHarness:
                  round_start_pulse: Any,
                  round_id: Any,
                  run_id: Any,
-                 sound_set: Any,
                  cluster_config: ClusterConfig,
                  tx_offset_ns: int = TX_START_NS,
                  frame_gap_ns: int = 0) -> None:
@@ -89,10 +88,6 @@ class SynsusSimHarness:
         self._round_start_pulse = round_start_pulse
         self._round_id = round_id
         self._run_id = run_id
-        # The RTL node's sound set in force: what a healthy peer believes too
-        # (both drop whoever failed the same evaluation), so its control frames
-        # carry it (docs/count_ack.md section 11).
-        self._sound_set = sound_set
         self._tx_offset_ns = tx_offset_ns
         self._frame_gap_ns = frame_gap_ns
 
@@ -104,7 +99,7 @@ class SynsusSimHarness:
         self.peer_short: dict[int, int | None] = {n: None for n in peers}
         # Send with this run id instead of the RTL's (a stale peer).
         self.peer_run_id: dict[int, int | None] = {n: None for n in peers}
-        # Nodes the surviving peers no longer believe: their acks say 0 for them.
+        # Nodes the surviving peers have dropped: their acks say 0 for them.
         self.excluded: set[int] = set()
 
         # The ack model's inputs, by round: what each peer sent (believed,
@@ -121,14 +116,13 @@ class SynsusSimHarness:
         self.rounds_sent = 0
         self.frames_sent = 0
         self.late_rtl_fragments = 0     # RTL fragments seen after their round's acks were built
-        # The pipeline (docs/pipeline.md): a peer's control frame of round R carries
+        # The pipeline: a peer's control frame of round R carries
         # its ack about R - pipe_depth, and with frag_delay = 1 its fragments of R go
         # out in R+1's batch, after the control frames - what a pipelined wire does.
         self.pipe_depth = 1
         self.frag_delay = 0
         self._held: dict[int, list[bytes]] = {}
-        # The control frame at offset x (docs/pipeline.md "The control-frame offset
-        # x"): with frag_early_ns set and frag_delay = 1, a peer's fragments of R go
+        # The control frame at offset x: with frag_early_ns set and frag_delay = 1, a peer's fragments of R go
         # out this far into R+1 - before the control frames at x - instead of in
         # R+1's batch after them. They are taken for R while its ack is still open.
         self.frag_early_ns: int | None = None
@@ -151,7 +145,7 @@ class SynsusSimHarness:
     # ---- building a round ----
     def ack_for(self, node: int, round_id: int) -> list[int]:
         """Peer `node`'s ack vector about round_id, as the wire carries it
-        (docs/count_ack.md section 13): 0 for anyone excluded, and for a member
+        0 for anyone excluded, and for a member
         1 + the count - its own belief, what every other peer delivered, what
         the RTL node sent."""
         cfg = self._cfg
@@ -168,7 +162,7 @@ class SynsusSimHarness:
                 ack.append(1 + log.get(k, (0, 0))[1])
         return ack
 
-    def build_round(self, round_id: int, run_id: int, sound_set: int) -> list[bytes]:
+    def build_round(self, round_id: int, run_id: int) -> list[bytes]:
         """Every peer's control frame first - they all go inside the control
         deadline - then every peer's fragments."""
         cfg = self._cfg
@@ -183,7 +177,7 @@ class SynsusSimHarness:
             rid = run_id if self.peer_run_id[node] is None else self.peer_run_id[node]
             ctrl.append(synsus_packet.encode_ctrl_frame(
                 dst_mac=dst, src_mac=src, node_id=node, run_id=rid, round_id=round_id,
-                ack=self.ack_for(node, round_id - self.pipe_depth), sound_set=sound_set))
+                ack=self.ack_for(node, round_id - self.pipe_depth)))
             pieces = synsus_packet.fragment(self.peer_payload[node])
             send = len(pieces) if self.peer_short[node] is None else self.peer_short[node]
             log[node] = (len(pieces), send)
@@ -196,7 +190,7 @@ class SynsusSimHarness:
         if self.frag_delay:
             self._held[round_id + self.frag_delay] = frags
             frags = [] if self.frag_early_ns is not None else self._held.pop(round_id, [])
-        # Rounds far behind are no longer anyone's ack.
+        # Rounds far behind are nobody's ack any more: forget them.
         for old in [r for r in self._peer_log if r < round_id - 8]:
             del self._peer_log[old]
         for old in [r for r in self._rtl_sent if r < round_id - 8]:
@@ -232,7 +226,7 @@ class SynsusSimHarness:
             await ReadOnly()
             round_id = int(self._round_id.value)
             run_id = int(self._run_id.value)
-            frames = self.build_round(round_id, run_id, int(self._sound_set.value))
+            frames = self.build_round(round_id, run_id)
             self.rounds_sent += 1
             await self._batches.put(frames)
 
@@ -277,6 +271,3 @@ class SynsusSimHarness:
         """The next non-Synsus frame that left the port: the NIC's own traffic."""
         return await self._host_received.get()
 
-    def rtl_fragments(self, round_id: int) -> int:
-        """How many fragments the RTL node put on the wire for round_id."""
-        return self._rtl_sent.get(round_id, 0)

@@ -11,7 +11,7 @@
 //   pages the host may now read.
 //
 //   The record is written by synsus_verdict_dma_writer into a ring of D_VER records
-//   (GEOMETRY[31:24], 4096) at ring_base + (seq mod D_VER) * 64, after every
+//   (VERDICT_DEPTH, 4096) at ring_base + (seq mod D_VER) * 64, after every
 //   payload descriptor of the round
 //   has completed (the fence). The host polls the next ring entry for a seq it
 //   has not seen; a 64-byte record is one PCIe write, so it lands whole.
@@ -32,9 +32,9 @@
 //                               gate reads; frag_count does. A node with
 //                               frag_count[k] > 0 and commit_set[k] = 0 left
 //                               in this round and those pages are its last.
-//       21     1  present_set   bitmap: this host's copy of node k's pages is
-//                               intact - no DMA error for (round, k). READ NODE
-//                               k ONLY WHERE present_set[k].
+//       21     1  present_set   bitmap. COMMIT: every node of the cluster,
+//                               (1 << node_count) - 1. HALT: the witnesses
+//                               (see the kind). Other events: 0.
 //       22     1  node_count    the cluster size this record was built for
 //       23     1  self_index    this node's index, so the host knows which
 //                               region holds its own proposal
@@ -45,8 +45,7 @@
 //                               commit_set says which. A node dropped before
 //                               this round reads 0 even if some of its pages
 //                               landed: they were outside every comparison.
-//                               (docs/count_ack.md sections 3 and 11)
-//       40     4  own_first     LOCAL DELIVERY (docs/local_delivery.md): the
+//       40     4  own_first     LOCAL DELIVERY: the
 //                               proposal-ring index (a free-running 32-bit count
 //                               of entries, compare modulo 2^32) of this node's
 //                               first fragment of round_id. Its fragments of the
@@ -66,7 +65,7 @@
 //                               written when no peer page came
 //       52     4  last_frag_ts  the latest peer fragment of this round counted
 //                               (synsus_presence_tracker): its margin to the
-//                               boundary into R+D (x - settle into it with the
+//                               boundary into R+D (x - ack_freeze into it with the
 //                               control frame mid-round) is prop's
 //       56     4  last_ctrl_ts  the latest control frame of R+D taken as a
 //                               witness for this round (synsus_core): its margin
@@ -74,7 +73,7 @@
 //   ---------------- the kind ----------------
 //       60     1  kind          0 COMMIT (everything above), or one of the
 //                               core's other state changes, in the same ordered
-//                               stream (docs/count_ack.md section 12):
+//                               stream:
 //                                 1 HALT   round_id = the round whose evaluation
 //                                          failed (a time fault: the open
 //                                          round); commit_set = the sound set
@@ -102,12 +101,12 @@
 //                               and bytes 48..51 (the stamps' place) = how many
 //                               fragments each of U, U+1, U+2, U+3 sent, 0 past
 //                               the last round that sent. The control plane
-//                               settles them (synsus_own_log, docs/local_delivery.md).
+//                               settles them (synsus_own_log).
 //       61     1  reason        see kind; 0 on a commit
 //       62     1  used_set      the sound set the decision was taken under
 //                               (commit and halt): the set our ack vector
-//                               about round_id was zeroed by when it was sent
-//                               (count_ack.md section 13), so frag_count[k] is
+//                               about round_id was zeroed by when it was sent,
+//                               so frag_count[k] is
 //                               0 for k outside it and node k's pages count
 //                               only for k in it
 //       63     1  zero.
@@ -122,21 +121,17 @@
 //   page says which node, round and fragment it is. How many of them count is
 //   only in this record: pages past frag_count[k] may hold bytes that arrived
 //   but were not agreed on. D_HOST and REGION_SHIFT are set at run time
-//   (CFG_PAY_GEOMETRY, docs/rev104.md section 2), N with the cluster.
+//   (CFG_PAY_GEOMETRY), N with the cluster.
 //
-// THREE FIELDS, THREE QUESTIONS
+// TWO FIELDS, TWO QUESTIONS
 //   frag_count  what the protocol decided: the prefix of each node's
 //               fragments a quorum agreed it holds. The agreement is over
 //               count vectors, so every node that commits this round commits
 //               exactly these counts.
-//   present_set a fact about bytes on THIS host: a page DMA for (round, k)
-//               failed. The protocol never sees it - the ack reports what
-//               arrived on the wire - so commit & ~present is a local loss the
-//               host must count, not a round it may skip.
 //   commit_set  who is still in, so the host can tell "idle" from "gone" for a
 //               zero count, and "last pages" for a non-zero one.
 //
-// The host reads node k's pages 0 .. frag_count[k]-1 where present_set[k].
+// The host reads node k's pages 0 .. frag_count[k]-1.
 
 // Multi-byte fields are network byte order (big-endian), matching synsus_packet.vh
 // so a capture of a frame and a capture of a record are read the same way.

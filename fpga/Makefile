@@ -14,17 +14,14 @@ ifeq ($(IN_BUILD),1)
 
 # Project paths
 FPGA_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-PROJECT_ROOT := $(abspath $(FPGA_DIR)/..)
 
 # Corundum paths
 CORUNDUM_ROOT ?= $(FPGA_DIR)/corundum/
 CORUNDUM_BOARD ?= $(CORUNDUM_ROOT)/fpga/mqnic/Alveo/fpga_100g
 CORUNDUM_COMMON ?= $(CORUNDUM_ROOT)/fpga/common
 CORUNDUM_LIB ?= $(CORUNDUM_ROOT)/fpga/lib/
-SYNSUS_APP_DIR := $(PROJECT_ROOT)/fpga/
 
 # Local paths
-LOCAL_RTL_DIR := $(FPGA_DIR)/rtl
 LOCAL_CONFIG_TCL := $(FPGA_DIR)/config.tcl
 
 #FPGA settings
@@ -89,35 +86,30 @@ SYN_FILES += $(CORUNDUM_COMMON)/rtl/mac_ts_insert.v
 # module it instantiates (the same list as tb/synsus_dataplane's SYNSUS_DATAPLANE_SRC).
 # Every Synsus module is synsus_<name>: Corundum has its own tx_engine and rx_engine
 # in this same list.
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/mqnic_app_block_synsus_dataplane.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_dataplane.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_csr.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_core.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_tx_engine.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_rx_engine.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_tx_mux.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_rx_demux.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_proposal_dma_reader.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_proposal_buffer.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_own_log.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_fragment_stage.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_fragment_dma_writer.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_dma_tag_pool.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_presence_tracker.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_probe.v
-SYN_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_verdict_dma_writer.v
-INC_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_packet.vh
-INC_FILES += $(SYNSUS_APP_DIR)/rtl/synsus_verdict.vh
+SYN_FILES += $(FPGA_DIR)/rtl/mqnic_app_block_synsus_dataplane.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_dataplane.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_csr.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_core.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_tx_engine.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_rx_engine.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_tx_mux.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_rx_demux.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_proposal_dma_reader.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_proposal_buffer.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_own_log.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_fragment_stage.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_fragment_dma_writer.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_presence_tracker.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_probe.v
+SYN_FILES += $(FPGA_DIR)/rtl/synsus_verdict_dma_writer.v
+INC_FILES += $(FPGA_DIR)/rtl/synsus_packet.vh
+INC_FILES += $(FPGA_DIR)/rtl/synsus_verdict.vh
 
 # Library files
 SYN_FILES += $(CORUNDUM_LIB)/eth/rtl/ptp_td_phc.v
 SYN_FILES += $(CORUNDUM_LIB)/eth/rtl/ptp_td_leaf.v
 SYN_FILES += $(CORUNDUM_LIB)/eth/rtl/ptp_td_rel2tod.v
 SYN_FILES += $(CORUNDUM_LIB)/eth/rtl/ptp_perout.v
-SYN_FILES += $(CORUNDUM_LIB)/eth/rtl/lfsr.v
-SYN_FILES += $(CORUNDUM_LIB)/axi/rtl/axi_vfifo_raw.v
-SYN_FILES += $(CORUNDUM_LIB)/axi/rtl/axi_vfifo_raw_rd.v
-SYN_FILES += $(CORUNDUM_LIB)/axi/rtl/axi_vfifo_raw_wr.v
 SYN_FILES += $(CORUNDUM_LIB)/axi/rtl/axil_cdc.v
 SYN_FILES += $(CORUNDUM_LIB)/axi/rtl/axil_cdc_rd.v
 SYN_FILES += $(CORUNDUM_LIB)/axi/rtl/axil_cdc_wr.v
@@ -177,9 +169,6 @@ XDC_FILES += $(CORUNDUM_BOARD)/placement_au200.xdc
 XDC_FILES += $(CORUNDUM_BOARD)/cfgmclk.xdc
 XDC_FILES += $(CORUNDUM_BOARD)/boot.xdc
 XDC_FILES += $(CORUNDUM_LIB)/axi/syn/vivado/axil_cdc.tcl
-XDC_FILES += $(CORUNDUM_LIB)/axi/syn/vivado/axi_vfifo_raw.tcl
-XDC_FILES += $(CORUNDUM_LIB)/axi/syn/vivado/axi_vfifo_raw_rd.tcl
-XDC_FILES += $(CORUNDUM_LIB)/axi/syn/vivado/axi_vfifo_raw_wr.tcl
 XDC_FILES += $(CORUNDUM_LIB)/axis/syn/vivado/axis_async_fifo.tcl
 XDC_FILES += $(CORUNDUM_LIB)/axis/syn/vivado/sync_reset.tcl
 XDC_FILES += $(CORUNDUM_LIB)/eth/syn/vivado/ptp_td_leaf.tcl
@@ -191,38 +180,31 @@ XDC_FILES += $(CORUNDUM_COMMON)/syn/vivado/rb_drp.tcl
 XDC_FILES += $(CORUNDUM_COMMON)/syn/vivado/cmac_gty_wrapper.tcl
 XDC_FILES += $(CORUNDUM_COMMON)/syn/vivado/cmac_gty_ch_wrapper.tcl
 
-# Application-specific constraints
-XDC_FILES += $(SYNSUS_APP_DIR)/syn/vivado/synsus_core.tcl
-
 # IP
 IP_TCL_FILES = $(CORUNDUM_BOARD)/ip/pcie4_uscale_plus_0.tcl
 IP_TCL_FILES += $(CORUNDUM_BOARD)/ip/cmac_usplus.tcl
 IP_TCL_FILES += $(CORUNDUM_BOARD)/ip/cmac_gty.tcl
 IP_TCL_FILES += $(CORUNDUM_BOARD)/ip/cms.tcl
-IP_TCL_FILES += $(CORUNDUM_BOARD)/ip/ddr4_0.tcl
 
 # Configuration
 CONFIG_TCL_FILES = $(LOCAL_CONFIG_TCL)
 
-# THE PIPELINE (docs/pipeline.md) is always built: CFG_PIPE_DEPTH may be 1..3.
-# (Until rev111 a build option, make fpga PIPE=1; every bitstream since rev106p
-# was built with it.)
-# THE PRODUCT BUILD (docs/product_build.md): make fpga PRODUCT=1 BUILD=build_product
-# leaves out the latency stamps, synsus_probe and port 0's host path (synsus_dataplane
-# SYNSUS_PRODUCT). The define reaches the RTL as the fileset's verilog_define
-# (config.tcl reads SYNSUS_PRODUCT from the environment): Corundum's DEFS go into a
-# defines.v that Vivado compiles as a file of its own, and its `define never
-# reaches the app block (rev106pa, 2026-10-12, with the pipeline's define).
-PRODUCT ?= 0
-ifeq ($(PRODUCT),1)
-export SYNSUS_PRODUCT := 1
+# INSTRUMENT=0 builds the dataplane without its measurement and debug aids
+# (latency stamps, synsus_probe, the Synsus interface's host path; see
+# synsus_dataplane.v INSTRUMENTATION), e.g. make fpga INSTRUMENT=0 BUILD=build_noinst.
+# config.tcl turns it into the define SYNSUS_NO_INSTRUMENT on the fileset:
+# Corundum's DEFS go into a defines.v that Vivado compiles as a file of its own,
+# so a `define there never reaches the app block.
+INSTRUMENT ?= 1
+ifeq ($(INSTRUMENT),0)
+export SYNSUS_NO_INSTRUMENT := 1
 endif
 
 include $(CORUNDUM_BOARD)/common/vivado.mk
 
 program: $(FPGA_TOP).bit
 	@echo "------------------------------------------------"
-	@echo "🚀 Programming FPGA with $(FPGA_TOP).bit..."
+	@echo "Programming FPGA with $(FPGA_TOP).bit..."
 	@echo "------------------------------------------------"
 	echo "open_hw" > program.tcl
 	echo "connect_hw_server" >> program.tcl
@@ -230,6 +212,7 @@ program: $(FPGA_TOP).bit
 	echo "current_hw_device [lindex [get_hw_devices] 0]" >> program.tcl
 	echo "refresh_hw_device -update_hw_probes false [lindex [get_hw_devices] 0]" >> program.tcl
 	echo "set_property PROGRAM.FILE {$(FPGA_TOP).bit} [current_hw_device]" >> program.tcl
+	echo "program_hw_devices [current_hw_device]" >> program.tcl
 	echo "exit" >> program.tcl
 	vivado -nojournal -nolog -mode batch -source program.tcl
 else
@@ -237,7 +220,7 @@ else
 # Outer build section: this is the Makefile that gets called by the user
 # ============================================================
 
-.PHONY: all clean program clean distclean
+.PHONY: all fpga program clean distclean
 
 all: fpga
 

@@ -5,44 +5,46 @@
 /*
  * tb_synsus_tx_engine - the per-round frame SEQUENCE, driven by hand
  *
- * This bench drives the start pulse, the cutoff level and the buffer directly
- * and asks only about the sequence:
+ * This bench plays synsus_core's schedule - the round id, the control window
+ * and the payload window - and the buffer directly, and asks only about the
+ * sequence:
  *
- *     one control frame, always, first, carrying the ack it was given
- *     a gap wide enough to cover the clock-skew spread
- *     then a fragment whenever the buffer offers one, paced, until the cutoff
- *     or the round's budget - and NOTHING when there is nothing to propose
+ *     one control frame a round, always, ahead of any fragment, carrying the
+ *     ack it was given
+ *     a fragment whenever the buffer offers one, paced, inside the payload
+ *     window and the round's budget - and NOTHING when there is nothing to
+ *     propose
+ *
+ * The windows' instants (x, the skew gap, the cutoff) are synsus_core's and
+ * tested in tb_synsus_core_timing; here the payload window after the control
+ * frame opens PAY_GAP cycles after the control window, as the core opens it.
  *
  * Three of these earn their place over the others:
  *
  *   R4  a proposal that arrives halfway through the round goes out in THAT
- *       round. It is the reason the engine no longer plans a round at its
- *       control frame (docs/count_ack.md), and an engine that still did would
- *       pass every other test here.
+ *       round. An engine that planned the round's fragments at its control
+ *       frame would pass every other test here.
  *
  *   R5  nothing starts after the cutoff. A fragment started later could land
- *       after a peer's boundary, where it no longer counts, and the sender's
+ *       after a peer's boundary, where it does not count, and the sender's
  *       own count would disagree with everyone's.
  *
- *   R7  the gap between our control frame and our first fragment. Removing it
- *       breaks nothing locally and nothing in a two-node run; it only shows up
- *       as another node's control frame arriving late behind our payload at a
- *       switch. A bench on one transmitter cannot see that, so it measures the
- *       gap directly instead.
+ *   R7  no fragment starts outside the payload window. The skew gap and the
+ *       cutoff live in it: a fragment started outside it could queue ahead of
+ *       a peer's control frame at a switch egress, or land after a peer's
+ *       boundary. Watched on every admission of the run.
  *
  * NEGATIVE CONTROLS (edit rtl/synsus_tx_engine.v, never this file)
- *   drop "if (!i_tx_pay_open) pay_run_reg <= 0"                R5 fails (sends between the
- *                                                              boundary and the control frame,
- *                                                              with the old round's id)
- *   (pay_accepted's own "&& i_tx_pay_open" only covers the one cycle on
- *   which the level falls, before pay_run_reg follows it; dropping it alone
- *   changes nothing this bench can see.)
  *   pay_accepted: drop "&& pay_budget"                         R2 fails
- *   ctrl_accepted branch: do not reset frag_idx_reg            R2 fails (indices run on)
- *   header: ack on payload frames too (drop "is_ctrl_reg ?")   R1 fails
+ *   round_end branch: do not reset frag_idx_reg                R2 fails (indices run on)
+ *   header: ack on payload frames too (drop "is_ctrl ?")       R1 fails
  *   pacing: load the period at the last beat, not at admission R8 fails (starts a frame
  *                                                              plus a period apart)
  *   probe: drop the ts_db / ts_issue writes                   R9 fails
+ *   ctrl_want: drop "&& !ctrl_sent_reg"                       R1 on fail, then a timeout (control frames all round)
+ *   pay_accepted: drop "&& !ctrl_want"                        R6 fails (the next slot loses its first beat)
+ *   round_end branch: do not clear ctrl_sent_reg              R2 on fail, 20 (no control frame after the first round)
+ *   pay_accepted: drop "i_tx_pay_window &&"                   R1, R5 on fail, then a timeout (fragments outside the window)
  */
 
 module tb_synsus_tx_engine;
@@ -53,7 +55,7 @@ localparam integer UW        = 17;
 localparam integer NODE_ID   = 1;
 localparam integer NODE_CNT  = 3;
 localparam integer FRAGS_MAX = 4;
-localparam integer PAY_GAP   = 32;   // skew gap, once after the control frame
+localparam integer PAY_GAP   = 32;   // cycles from the control window to the payload window (the core's skew gap)
 localparam integer PACE_GAP  = 20;   // idle cycles the rate cap leaves after a fragment
 localparam integer CLK_P     = 4;
 
@@ -71,16 +73,22 @@ always #(CLK_P/2) clk = ~clk;
 initial begin repeat (4) @(posedge clk); rst = 1'b0; end
 
 // ---------------------------------------------------------------- DUT
-reg         start_pulse = 1'b0;
 reg [63:0]  round_id   = 64'd0;
 reg [31:0]  run_id     = 32'd7;
 reg [63:0]  ack        = 64'h0000_0000_0003_0207;
-reg         pay_open   = 1'b0;
-reg         round_open = 1'b0;     // the boundary (synsus_core's o_round_start_pulse)
-reg         pre_open   = 1'b0;     // the pre-window (synsus_core's o_tx_pay_pre_open)
+// synsus_core's schedule. ctrl_win: from x to the round's end. The payload
+// window is the pre-window span (pre_open) or the span after the control
+// frame: from PAY_GAP cycles into the control window until the test's cutoff
+// (post_open cleared by end_round).
+reg         ctrl_win   = 1'b0;
+reg         pre_open   = 1'b0;
+reg         post_open  = 1'b0;
+integer     since_x    = 0;        // cycles the control window has been high
+always @(posedge clk) since_x <= ctrl_win ? since_x + 1 : 0;
+wire        pay_win    = pre_open || (post_open && ctrl_win && since_x >= PAY_GAP);
 reg         probe_on   = 1'b0;
 reg  [47:0] ptp_tod    = 48'h0012_1234_5678;
-reg  [47:0] slot_tod   = 48'h0012_0000_1111;
+reg  [31:0] slot_arrive = 32'h8000_1111;
 reg  [31:0] slot_db    = 32'h8000_0101;
 reg  [31:0] slot_issue = 32'h8000_0202;
 
@@ -99,21 +107,19 @@ wire [UW-1:0] m_tuser;
 wire          lo_sent;
 wire [63:0]   lo_sent_round;
 
-wire [31:0] n_ctrl_frames, n_pay_frames, n_missed;
+wire [31:0] n_ctrl_frames, n_pay_frames;
 wire [31:0] n_empty, n_overrun;
-assign n_missed = n_overrun;   // one counter since rev111 (TX_MISSED reads TX_OVERRUN)
 
 synsus_tx_engine #(
     .AXIS_DATA_WIDTH(DW), .AXIS_USER_WIDTH(UW)
 ) dut (
     .clk(clk), .rst(rst),
     .i_cfg_node_id(NODE_ID), .i_cfg_src_mac(48'h02_00_00_00_00_00),
-    .i_cfg_frags_per_round(FRAGS_MAX), .i_cfg_pay_gap(PAY_GAP), .i_cfg_pace_period(PACE_PERIOD),
-    .i_cfg_probe(probe_on), .i_ptp_tod(ptp_tod), .o_tx_ctrl_ns(), .i_buf_tx_tod(slot_tod),
+    .i_cfg_frags_per_round(FRAGS_MAX), .i_cfg_pace_period(PACE_PERIOD),
+    .i_cfg_probe(probe_on), .i_ptp_tod(ptp_tod), .o_tx_ctrl_ns(), .i_buf_tx_arrive(slot_arrive),
     .i_buf_tx_db(slot_db), .i_buf_tx_issue(slot_issue),
-    .i_tx_start_pulse(start_pulse),
-    .i_tx_round_id(round_id), .i_tx_run_id(run_id), .i_tx_pay_open(pay_open),
-    .i_round_open(round_open), .i_tx_pay_pre_open(pre_open),
+    .i_tx_ctrl_window(ctrl_win), .i_tx_pay_window(pay_win),
+    .i_tx_round_id(round_id), .i_tx_run_id(run_id),
     .i_tx_ack(ack),
 
     .i_buf_rd_data(buf_data), .i_buf_rd_valid(buf_valid),
@@ -166,9 +172,8 @@ reg     in_frame    = 1'b0;
 
 // Ordered log of what actually went out. Checking the monitor's "most recent
 // header" only works while frames are far enough apart that a settle() lands
-// between them - which stopped being true the moment fragments started
-// following the control frame immediately. Order is the property under test, so
-// record it rather than infer it from delays.
+// between them, and fragments follow the control frame immediately. Order is
+// the property under test, so record it rather than infer it from delays.
 localparam integer LOG_MAX = 64;
 reg [7:0]  log_kind  [0:LOG_MAX-1];
 reg [15:0] log_frag  [0:LOG_MAX-1];
@@ -244,24 +249,29 @@ begin @(negedge clk); posted = posted + n; end
 endtask
 
 // ---------------------------------------------------------------- drivers
-// A round as synsus_core plays it: the boundary (round_open, which also gives the
-// round its id), pay_open rises, the start pulse follows (here: a few cycles
-// later), and pay_open falls at the cutoff - end_round - after
-// which the engine finishes the fragment it is on and goes idle before the next
-// boundary. A test that wants a slot to wait for the NEXT round posts it after
-// end_round.
+// A round as synsus_core plays it: the boundary (the round id moves on, and the
+// control window falls on that same cycle), then x a few cycles later (the
+// control window rises, and the payload window after it opens PAY_GAP cycles
+// on), and the cutoff - end_round - after which the engine finishes the
+// fragment it is on and goes idle before the next boundary. A test that wants
+// a slot to wait for the NEXT round posts it after end_round.
+task boundary(input [63:0] r);
+begin
+    @(negedge clk); round_id = r; ctrl_win = 1'b0;
+end
+endtask
+
 task start_round(input [63:0] r);
 begin
-    @(negedge clk); round_id = r; pay_open = 1'b1; round_open = 1'b1;
-    @(posedge clk); @(negedge clk); round_open = 1'b0;
-    @(posedge clk); @(posedge clk); @(negedge clk); start_pulse = 1'b1;
-    @(posedge clk); @(negedge clk); start_pulse = 1'b0;
+    boundary(r);
+    @(posedge clk); @(posedge clk); @(negedge clk); ctrl_win = 1'b1; post_open = 1'b1;
+    @(posedge clk); @(negedge clk);
 end
 endtask
 
 task end_round;
 begin
-    @(negedge clk); pay_open = 1'b0;
+    @(negedge clk); post_open = 1'b0;
     while (dut.state_reg != 2'd0) @(negedge clk);
     @(negedge clk);
 end
@@ -281,11 +291,15 @@ end
 integer base_f, sent_count, n_pre;
 reg [63:0] last_sent_round;
 
-// R7's probe: cycle stamps for "our control frame left" and "our first fragment
-// started", taken from the wire rather than from the DUT's internals.
+// R7's monitor: every admission (o_local_sent, registered on the admission
+// cycle) must come while the payload window was high.
 integer cyc = 0;
-reg     gap_arm = 1'b0;
-integer gap_ctrl_at, gap_pay_at;
+reg     pay_win_d = 1'b0;
+integer win_violations = 0;
+always @(posedge clk) begin
+    if (!rst && lo_sent && !pay_win_d) win_violations = win_violations + 1;
+    pay_win_d <= pay_win;
+end
 
 // Cycle stamp of each fragment's first beat, for the pacing test.
 reg     pace_arm = 1'b0;
@@ -298,12 +312,6 @@ always @(posedge clk) begin
     if (pace_arm && dut.pay_accepted && pace_n < 8) begin
         pace_at[pace_n] = cyc;
         pace_n = pace_n + 1;
-    end
-    if (gap_arm && m_tvalid && m_tready && !in_frame) begin
-        if (m_tdata[SYNSUS_OFF_KIND*8 +: 8] == SYNSUS_KIND_CTRL && gap_ctrl_at == 0)
-            gap_ctrl_at = cyc;
-        if (m_tdata[SYNSUS_OFF_KIND*8 +: 8] == SYNSUS_KIND_PAYLOAD && gap_pay_at == 0)
-            gap_pay_at = cyc;
     end
 end
 
@@ -338,8 +346,7 @@ initial begin : main
     check(log_kind[base_f+2] == SYNSUS_KIND_PAYLOAD && log_frag[base_f+2] == 16'd1, "fragment 1 wrong");
     check(log_kind[base_f+3] == SYNSUS_KIND_PAYLOAD && log_frag[base_f+3] == 16'd2, "fragment 2 wrong");
     check(log_ack[base_f+1] == 64'd0 && log_ack[base_f+3] == 64'd0, "a payload frame must not carry the ack");
-    // Byte 15 carried our sound set until rev111; it is reserved now, zero on
-    // every frame (the set is in the ack, count_ack.md section 13).
+    // Byte 15 is reserved: zero on every frame (the sound set is in the ack).
     check(log_sound[base_f+0] == 8'd0 && log_sound[base_f+1] == 8'd0 && log_sound[base_f+3] == 8'd0,
           "byte 15 is reserved: zero on the control frame and on fragments");
     check(log_round[base_f+3] == 64'd100,       "a fragment carries a different round id");
@@ -399,18 +406,15 @@ initial begin : main
     check(frames_seen == base_f + 2, "the held slot did not go out in the next round");
     check(log_round[base_f+1] == 64'd105 && log_frag[base_f+1] == 16'd0,
           "it went out as fragment 0 of the new round");
-    // The boundary reopens the window a whole dead zone before the next start
-    // pulse. A slot waiting there must still wait for the control frame: sent
-    // now it would carry the round that has just ended.
+    // A slot waiting between the boundary and x, with no pre-window, waits:
+    // both windows are shut there.
     end_round;
     post(1);
     base_f = frames_seen;
-    @(negedge clk); round_id = 64'd200; pay_open = 1'b1; round_open = 1'b1;   // the boundary, no start pulse yet
-    @(posedge clk); @(negedge clk); round_open = 1'b0;
+    boundary(64'd200);                 // the boundary, x not yet
     settle(round_cycles(1) + 200);
     check(frames_seen == base_f, "a fragment went out between the boundary and the control frame");
-    @(negedge clk); start_pulse = 1'b1;
-    @(posedge clk); @(negedge clk); start_pulse = 1'b0;
+    @(negedge clk); ctrl_win = 1'b1; post_open = 1'b1;
     settle(round_cycles(1));
     check(frames_seen == base_f + 2 && log_kind[base_f] == SYNSUS_KIND_CTRL && log_round[base_f+1] == 64'd200,
           "after the control frame, the waiting slot went out with the new round's id");
@@ -428,47 +432,90 @@ initial begin : main
     end_round;
 
     // ------------------------------------------------------------------ R6
-    banner("R6  a start pulse arriving while a frame is on the wire is dropped and counted");
-    post(1);
+    banner("R6  x finding a frame on the bus: the control frame follows it at once, ahead of any fragment");
+    post(2);
     start_round(64'd108);
-    settle(PAY_GAP + 4);              // into the fragment
+    settle(PAY_GAP + 4);              // into the first fragment
     m_tready = 1'b0;                  // freeze it on the wire
     settle(4);
     check(dut.state_reg != 2'd0, "the engine should be mid-frame here");
-    start_round(64'd109);
+    base_f = frames_seen;
+    boundary(64'd109);                // round 109 ...
+    // ... reaches x with the pre-window still open and a slot waiting
+    @(posedge clk); @(negedge clk); ctrl_win = 1'b1; pre_open = 1'b1;
     settle(4);
-    check(n_missed == 32'd1,  "the dropped start pulse was not counted");
-    check(n_overrun == 32'd1, "a round beginning mid-frame was not counted as an overrun");
-    check(dut.pay_run_reg == 1'b0, "the new round's pulse did not end the old round's payload");
+    check(dut.ctrl_want == 1'b1, "the control frame is not wanted while the engine is busy");
+    settle(PACE_PERIOD);              // held past its pacing period: the waiting slot is due too
     m_tready = 1'b1;
+    settle(FRAG_BEATS + 8);
+    @(negedge clk); pre_open = 1'b0; post_open = 1'b1;
+    check(frames_seen >= base_f + 2, "the held fragment and the control frame did not both go out");
+    check(log_kind[base_f] == SYNSUS_KIND_PAYLOAD && log_round[base_f] == 64'd108,
+          "the held fragment of round 108 did not finish first");
+    check(log_kind[base_f+1] == SYNSUS_KIND_CTRL && log_round[base_f+1] == 64'd109,
+          "the control frame of round 109 did not follow it, ahead of the waiting fragment");
+    check(n_overrun == 32'd0, "a control frame that went out was counted as an overrun");
     settle(PAY_GAP + FRAG_BEATS + 40);
     end_round;
+    check(frames_seen == base_f + 3 && log_kind[base_f+2] == SYNSUS_KIND_PAYLOAD && log_round[base_f+2] == 64'd109,
+          "the waiting slot did not follow as round 109's fragment");
+    // The buffer was not read while the control frame was taken: the slot
+    // went out whole, from its first beat.
+    check(first_pl[31:0] == 32'd0 && f_beats == FRAG_BEATS + 1,
+          "the waiting slot lost a beat to the control frame's admission");
+
+    banner("R6b a control frame whose window falls first is given up and counted");
+    // The held fragment ends on the boundary cycle itself: the engine is idle
+    // there for the first time, and the control window has fallen.
+    post(1);
+    start_round(64'd110);
+    settle(PAY_GAP + 4);
+    m_tready = 1'b0;
+    settle(4);
+    start_round(64'd111);             // x finds the fragment frozen
+    settle(4);
+    check(dut.ctrl_want == 1'b1, "round 111's control frame is not wanted");
+    while (!(dut.state_reg == 2'd3 && dut.beat_valid_reg && dut.beat_last_reg)) begin
+        @(negedge clk); m_tready = 1'b1;   // one beat at a time, up to the last
+        @(negedge clk); m_tready = 1'b0;
+    end
+    base_f = frames_seen;
+    @(negedge clk); m_tready = 1'b1;       // the last beat leaves at this edge ...
+    boundary(64'd112);                     // ... and the boundary is the next one
+    settle(2);
+    check(n_overrun == 32'd1, "the control frame given up at the boundary was not counted");
+    check(dut.ctrl_want == 1'b0, "the control frame is still wanted in the next round");
+    settle(FRAG_BEATS + 40);
+    check(frames_seen == base_f + 1 && log_kind[base_f] == SYNSUS_KIND_PAYLOAD,
+          "something besides the held fragment went out: round 111's control frame must not");
+    @(negedge clk); ctrl_win = 1'b1; post_open = 1'b1;     // round 112 goes on as usual
+    settle(PAY_GAP + 40);
+    end_round;
+    check(log_kind[base_f+1] == SYNSUS_KIND_CTRL && log_round[base_f+1] == 64'd112, "round 112's control frame did not go out");
 
     // ------------------------------------------------------------------ R7
-    banner("R7  the skew gap: the payload waits P_PAY_GAP_CYCLES after the control frame");
-    // Measured, not asserted structurally, because the thing this protects
-    // against happens at ANOTHER node's receiver: our payload queueing ahead of
-    // a late peer's control frame at a switch egress. One transmitter cannot
-    // observe that, so the bench checks the only local evidence there is.
+    banner("R7  fragments start only inside the payload window");
+    // A slot waits with the control frame out and the window shut; it goes the
+    // moment the window opens. The monitor below checks every admission of the
+    // whole run.
     post(1);
-    gap_arm   = 1'b1;
-    gap_ctrl_at = 0; gap_pay_at = 0;
-    start_round(64'd110);
-    settle(PAY_GAP + FRAG_BEATS + 40);
+    base_f = frames_seen;
+    boundary(64'd113);
+    @(negedge clk); ctrl_win = 1'b1;                    // x, but no payload window yet
+    settle(PAY_GAP + 100);
+    check(frames_seen == base_f + 1 && log_kind[base_f] == SYNSUS_KIND_CTRL,
+          "something besides the control frame went out with the payload window shut");
+    @(negedge clk); post_open = 1'b1;
+    settle(4);
+    check(sent_count > 0 && last_sent_round == 64'd113, "the waiting slot did not go the moment the window opened");
+    settle(FRAG_BEATS + 20);
     end_round;
-    gap_arm = 1'b0;
-
-    check(gap_ctrl_at != 0, "never saw the control frame leave");
-    check(gap_pay_at  != 0, "never saw a fragment start");
-    check((gap_pay_at - gap_ctrl_at) >= PAY_GAP,
-          "the payload started before the skew gap had elapsed");
-    $display("     control frame out at cycle %0d, first fragment at %0d (gap %0d, need %0d)",
-             gap_ctrl_at, gap_pay_at, gap_pay_at - gap_ctrl_at, PAY_GAP);
+    check(win_violations == 0, "a fragment was admitted outside the payload window");
     settle(400);
 
     // ------------------------------------------------------------------ R8
     banner("R8  the rate cap: consecutive fragments START a pacing period apart");
-    // This is what replaced TDMA. Without it the fragments go back to back at
+    // Without it the fragments go back to back at
     // whatever the transmit path can manage, and (N-1) senders can swamp one
     // receiver. A single transmitter cannot observe the incast it prevents, so
     // the bench checks the only local evidence there is: the spacing.
@@ -524,7 +571,7 @@ initial begin : main
     probe_on = 1'b0;
     check(rd32(first_pl, SYNSUS_PROBE_OFF_TS_DB)     == slot_db,    "ts_db is not the slot's");
     check(rd32(first_pl, SYNSUS_PROBE_OFF_TS_ISSUE)  == slot_issue, "ts_issue is not the slot's");
-    check(rd32(first_pl, SYNSUS_PROBE_OFF_TS_ARRIVE) == {2'b10, slot_tod[29:0]}, "ts_arrive is not the slot's commit, as a stamp");
+    check(rd32(first_pl, SYNSUS_PROBE_OFF_TS_ARRIVE) == slot_arrive, "ts_arrive is not the slot's stamp");
     check(rd32(first_pl, SYNSUS_PROBE_OFF_TS_TX)     == {2'b10, ptp_tod[29:0]},  "ts_tx is not the PHC at admission, as a stamp");
     check(rd32(first_pl, 0) == 32'd0 && rd32(first_pl, SYNSUS_PROBE_OFF_TS_MAC_RX) == 32'd0,
           "the probe wrote outside the sender's stamps");
@@ -533,9 +580,8 @@ initial begin : main
     banner("R10 the pre-window: fragments before the control frame carry the round's id, numbered from 0, and the numbering goes on after it");
     post(3);
     base_f = frames_seen;
-    @(negedge clk); round_id = 64'd120; round_open = 1'b1;
-    @(posedge clk); @(negedge clk); round_open = 1'b0;
-    // synsus_core opens the pre-window at 16 ns, by when the engine holds the round's id
+    boundary(64'd120);
+    // synsus_core opens the pre-window at 16 ns into the round
     @(posedge clk); @(posedge clk); @(negedge clk); pre_open = 1'b1;
     settle(PACE_PERIOD + 20);              // room for one or two, not three
     @(negedge clk); pre_open = 1'b0;
@@ -546,8 +592,7 @@ initial begin : main
           "the first fragment of the pre-window is not round 120's fragment 0");
     settle(40);
     check(frames_seen == base_f + n_pre, "a fragment went out between the pre-window and the control frame");
-    @(negedge clk); pay_open = 1'b1; start_pulse = 1'b1;
-    @(posedge clk); @(negedge clk); start_pulse = 1'b0;
+    @(negedge clk); ctrl_win = 1'b1; post_open = 1'b1;
     settle(round_cycles(3));
     end_round;
     check(log_kind[base_f + n_pre] == SYNSUS_KIND_CTRL && log_round[base_f + n_pre] == 64'd120,
@@ -557,12 +602,14 @@ initial begin : main
           "after the control frame the round's numbering did not go on (the third fragment is not idx 2)");
     settle(4);
 
+    check(win_violations == 0, "the whole run: a fragment was admitted outside the payload window");
+
     // ------------------------------------------------------------------ report
     $display("");
     $display("================================================================");
     $display("  tb_synsus_tx_engine: %0d checks, %0d failures", checks, errors);
-    $display("  ctrl=%0d pay=%0d missed=%0d empty=%0d overrun=%0d",
-             n_ctrl_frames, n_pay_frames, n_missed, n_empty, n_overrun);
+    $display("  ctrl=%0d pay=%0d empty=%0d overrun=%0d",
+             n_ctrl_frames, n_pay_frames, n_empty, n_overrun);
     if (errors == 0) $display("  \033[32mPASS\033[0m");
     else             $display("  \033[31mFAIL\033[0m");
     $display("================================================================");

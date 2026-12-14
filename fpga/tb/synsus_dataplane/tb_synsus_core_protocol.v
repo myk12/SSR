@@ -47,7 +47,8 @@ localparam integer ROUND_LENGTH_NS   = 4000;
 localparam integer GUARD_TIME_NS     = 50;
 localparam integer CTRL_PERIOD_NS      = 646;
 localparam integer PROP_DEAD_NS        = 250;
-localparam integer PRESENT_SETTLE_NS   = 32;
+localparam integer ACK_FREEZE_NS   = 32;
+localparam integer PAY_START_NS    = PROP_DEAD_NS + GUARD_TIME_NS + ACK_FREEZE_NS + 128;   // x + the skew gap
 localparam integer ROUNDS_PER_SECOND = 1_000_000_000 / ROUND_LENGTH_NS;
 localparam integer CYCLES_PER_ROUND  = ROUND_LENGTH_NS / CLK_PERIOD_NS;
 
@@ -105,7 +106,7 @@ always #(CLK_PERIOD_NS/2.0) clk = ~clk;
 reg [47:0] time_seconds     = 48'd7;
 reg [31:0] time_nanoseconds = 32'd0;
 reg        time_valid       = 1'b1;
-reg [1:0]  tb_pipe_depth    = 2'd1;   // D for every core (docs/pipeline.md); the pipeline tests set it
+reg [1:0]  tb_pipe_depth    = 2'd1;   // D for every core; the pipeline tests set it
 reg        time_step        = 1'b0;
 reg        time_advancing   = 1'b0;
 
@@ -142,7 +143,8 @@ wire [63:0] round_id      [0:NODE_COUNT-1];
 reg  [31:0] round_base_ns [0:NODE_COUNT-1];   // ToD ns at the last boundary, per node
 wire [31:0] round_offset_ns [0:NODE_COUNT-1];
 wire        round_start   [0:NODE_COUNT-1];
-wire        tx_start      [0:NODE_COUNT-1];
+wire        tx_start      [0:NODE_COUNT-1];   // the control window's rising edge: our control frame
+wire        ctrl_win      [0:NODE_COUNT-1];   // synsus_core o_tx_ctrl_window
 wire [63:0] tx_round_id   [0:NODE_COUNT-1];
 wire [31:0] tx_run_id     [0:NODE_COUNT-1];
 wire        commit_valid  [0:NODE_COUNT-1];
@@ -161,7 +163,7 @@ reg  [NODE_COUNT-1:0] node_enable_mask = {NODE_COUNT{1'b1}};
 // Which nodes a CORE_KICK write reaches (the bus writes every node at once):
 // a node outside it is one whose control plane has stopped kicking.
 reg  [NODE_COUNT-1:0] kick_mask = {NODE_COUNT{1'b1}};
-wire        pay_open       [0:NODE_COUNT-1];   // synsus_core o_tx_pay_open
+wire        pay_open       [0:NODE_COUNT-1];   // synsus_core o_tx_pay_window
 // the last event each node sent towards the verdict ring
 reg  [1:0]  ev_kind   [0:NODE_COUNT-1];
 reg  [7:0]  ev_reason [0:NODE_COUNT-1];
@@ -200,18 +202,13 @@ reg [7:0]  net_src_reg   = 8'd0;
 reg [63:0] net_vec_reg   = 64'd0;
 reg [63:0] net_round_reg = 64'd0;
 
-// THE MODEL HAS TO SERIALISE, BECAUSE THE NODES NO LONGER DO
+// THE MODEL HAS TO SERIALISE
 //
-//   This loop used to write net_valid_reg / net_src_reg straight from whichever
-//   node was pulsing tx_start, on the assumption that at most one ever was.
-//   That held only because the old core handed each node its own TDMA sub-slot,
-//   so the three pulses landed on three different cycles.
-//
-//   They now all land on the SAME cycle - that is the whole point of the round
-//   structure that replaced the sub-slots - and three non-blocking writes to
-//   one register in one cycle is last-write-wins. Node 2's frame was delivered
-//   and nodes 0 and 1 simply vanished, which the protocol correctly read as two
-//   peers going silent: the sound set shrank and every node halted.
+//   Every node pulses tx_start on the SAME cycle: all nodes send their control
+//   frames at the same round offset. Writing net_valid_reg / net_src_reg
+//   straight from whichever node pulses would be three non-blocking writes to
+//   one register in one cycle - last write wins, two nodes' frames vanish, and
+//   the protocol rightly reads that as two peers going silent.
 //
 //   So the model latches the whole round's frames on the shared pulse and emits
 //   them one per cycle. That is also closer to the wire, where the N control
@@ -276,7 +273,7 @@ wire [7:0]  rx_node_id  [0:NODE_COUNT-1];
 reg [7:0]  heard_model [0:NODE_COUNT-1];
 reg        sent_model  [0:NODE_COUNT-1];
 reg [63:0] vec_prev    [0:NODE_COUNT-1];
-// The pipeline (docs/pipeline.md): the vector goes out D rounds after its round,
+// The pipeline: the vector goes out D rounds after its round,
 // so the model keeps the last three and sends the one D back.
 reg [63:0] vec_d2      [0:NODE_COUNT-1];
 reg [63:0] vec_d3      [0:NODE_COUNT-1];
@@ -379,13 +376,15 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     wire [3:0]  cfg_quorum_w;
     wire [47:0] cfg_mac_w;
     wire [31:0] cfg_round_ns_w, cfg_rps_w, cfg_tx_start_w, cfg_deadline_w, cfg_cutoff_w;
-    wire [15:0] cfg_pace_w, cfg_paygap_w;
+    wire [7:0]  cfg_pace_w;
+    wire [31:0] cfg_paystart_w;
 
     synsus_csr #(
         .P_NODE_ID(node_index), .P_NODE_COUNT(NODE_COUNT), .P_QUORUM((NODE_COUNT >> 1) + 1),
         .P_ROUND_NS(ROUND_LENGTH_NS), .P_ROUNDS_PER_SEC(ROUNDS_PER_SECOND),
-        .P_TX_START_NS(PROP_DEAD_NS + GUARD_TIME_NS + PRESENT_SETTLE_NS),
-        .P_CTRL_DEADLINE_NS(CTRL_PERIOD_NS), .P_SETTLE_NS(PRESENT_SETTLE_NS)
+        .P_TX_START_NS(PROP_DEAD_NS + GUARD_TIME_NS + ACK_FREEZE_NS),
+        .P_CTRL_DEADLINE_NS(CTRL_PERIOD_NS), .P_ACK_FREEZE_NS(ACK_FREEZE_NS),
+        .P_PAY_START_NS(PAY_START_NS)
     ) csr (
         .clk(clk), .rst(rst),
         .reg_wr_addr(csr_write_addr), .reg_wr_data(csr_write_data),
@@ -394,11 +393,10 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .reg_rd_addr(csr_read_addr), .reg_rd_en(csr_read_enable),
         .reg_rd_data(csr_read_data[node_index]), .reg_rd_wait(),
         .reg_rd_ack(csr_read_ack[node_index]),
-        .i_fault(8'd0),
         .o_cfg_node_id(cfg_node_id_w), .o_cfg_node_count(cfg_node_count_w), .o_cfg_quorum(cfg_quorum_w),
         .o_cfg_src_mac(cfg_mac_w), .o_cfg_round_ns(cfg_round_ns_w), .o_cfg_rounds_per_sec(cfg_rps_w),
         .o_cfg_tx_start_ns(cfg_tx_start_w), .o_cfg_ctrl_deadline_ns(cfg_deadline_w),
-        .o_cfg_pay_cutoff_ns(cfg_cutoff_w), .o_cfg_pace_period(cfg_pace_w), .o_cfg_pay_gap(cfg_paygap_w),
+        .o_cfg_pay_cutoff_ns(cfg_cutoff_w), .o_cfg_pace_period(cfg_pace_w), .o_cfg_pay_start_ns(cfg_paystart_w),
         .o_cfg_frags_per_round(cfg_frags_w),
         .o_core_enable(csr_enable), .o_core_reboot(csr_reboot),
         .o_activate_pending(csr_pending), .i_activate_taken(activate_taken),
@@ -421,13 +419,13 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_prop_consumer('0), .i_prop_fetch('0), .i_prop_inflight('0), .i_prop_next('0), .i_prop_reads('0),
         .i_prop_read_errors('0), .i_unit_idle('0), .i_tag_high_water('0), .i_verdict_seq('0),
         .i_tx_ctrl_frames('0), .i_tx_pay_frames('0), .i_tx_empty('0), .i_tx_overrun('0),
-        .i_tx_missed('0), .i_tx_host_frames('0), .i_rx_frames('0),
+        .i_tx_host_frames('0), .i_rx_frames('0),
         .i_rx_accept('0), .i_rx_ctrl('0), .i_rx_malformed('0), .i_rx_ctrl_late('0),
         .i_rx_window_drop('0), .i_rx_member_drop('0), .i_rx_sound_drop('0), .i_rx_run_drop('0),
-        .i_rx_round_drop('0), .i_rx_stall('0), .i_rx_host_frames('0), .i_rx_ack_disagree('0), .i_stage_push('0),
-        .i_stage_full('0), .i_pay_desc('0), .i_pay_cpl('0), .i_pay_err('0), .i_pay_starve('0),
-        .i_pres_late('0), .i_pres_err('0), .i_pres_err_miss('0),
-        .i_verdict_records('0), .i_verdict_err('0), .i_verdict_overflow('0), .i_verdict_stale('0)
+        .i_rx_round_drop('0), .i_rx_host_frames('0), .i_rx_ack_disagree('0), .i_stage_push('0),
+        .i_stage_full('0), .i_pay_desc('0), .i_pay_cpl('0), .i_pay_starve('0),
+        .i_pres_late('0),
+        .i_verdict_overflow('0)
     );
 
     synsus_core dut (
@@ -439,7 +437,7 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .i_cfg_node_id(cfg_node_id_w), .i_cfg_node_count(cfg_node_count_w), .i_cfg_quorum(cfg_quorum_w),
         .i_cfg_round_ns(cfg_round_ns_w), .i_cfg_rounds_per_sec(cfg_rps_w),
         .i_cfg_tx_start_ns(cfg_tx_start_w), .i_cfg_ctrl_deadline_ns(cfg_deadline_w),
-        .i_cfg_pay_cutoff_ns(cfg_cutoff_w), .i_cfg_pay_pre_end_ns(32'd0), .i_cfg_round_offset(64'd0), .i_cfg_pipe_depth(tb_pipe_depth),
+        .i_cfg_pay_cutoff_ns(cfg_cutoff_w), .i_cfg_pay_pre_end_ns(32'd0), .i_cfg_pay_start_ns(cfg_paystart_w), .i_cfg_round_offset(64'd0), .i_cfg_pipe_depth(tb_pipe_depth),
 
         .i_ptp_tod_sec(time_seconds), .i_ptp_tod_ns(time_nanoseconds),
         .i_ptp_time_valid(time_valid), .i_ptp_step(time_step),
@@ -447,13 +445,12 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
 
         .o_round_id(round_id[node_index]),
         .o_round_start_pulse(round_start[node_index]),
-        .o_round_boundary_pulse(),
-        .o_tx_start_pulse(tx_start[node_index]),
         .o_rx_ctrl_window(), .o_rx_pay_enable(),
 
         .o_tx_round_id(tx_round_id[node_index]),
         .o_tx_run_id(tx_run_id[node_index]),
-        .o_tx_pay_open(pay_open[node_index]),
+        .o_tx_ctrl_window(ctrl_win[node_index]),
+        .o_tx_pay_window(pay_open[node_index]),
 
         .i_self_ack(self_ack_of(node_index, round_id[node_index])),
         .i_rx_valid(rx_valid[node_index]),
@@ -470,7 +467,6 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
         .o_watchdog_fired(wd_fired_w),
 
         .o_halt(halt[node_index]),
-        .o_time_fault(),
         .o_timing_armed(timing_armed), .o_config_excludes_self(excludes_self),
         .o_cur_membership(cur_membership),
         .o_halt_reason(halt_reason), .o_halt_round_id(halt_round_id),
@@ -483,10 +479,15 @@ for (node_index = 0; node_index < NODE_COUNT; node_index = node_index + 1) begin
     );
 
     assign node_sound_set[node_index] = dut.current_sound_set_reg;
-    assign node_witness[node_index]   = dut.previous_stage_witness_reg;
-    assign node_running[node_index]   = (dut.state_reg == 2'd2);   // S_RUN
+    assign node_witness[node_index]   = dut.judged_witness_reg;
+    assign node_running[node_index]   = dut.o_running;
     assign node_membership[node_index]   = cur_membership;
     assign node_core_running[node_index] = running_w;
+    // One control frame a round: the control window's rising edge (the tx
+    // engine sends it once while the window is high).
+    reg ctrl_win_d = 1'b0;
+    always @(posedge clk) ctrl_win_d <= ctrl_win[node_index];
+    assign tx_start[node_index] = ctrl_win[node_index] && !ctrl_win_d;
     always @(posedge clk) if (ev_valid_w) begin
         check(!commit_valid[node_index], $sformatf("node %0d: an event on a commit's cycle", node_index));
         ev_kind[node_index]   <= ev_kind_w;   ev_reason[node_index] <= ev_reason_w;
@@ -598,8 +599,7 @@ initial begin
 end
 
 // Continuous invariant: commits from one node must be strictly consecutive.
-// A gap means a round was silently skipped, which is exactly the failure the
-// old single-evaluation bug produced.
+// A gap means a round was silently skipped.
 always @(posedge clk) begin
     for (obs_i = 0; obs_i < NODE_COUNT; obs_i = obs_i + 1) begin
         if (commit_valid[obs_i]) begin
@@ -629,7 +629,7 @@ always @(posedge clk) begin
             // What a commit was compared under is the sound set in force
             // before it: the previous commit's set within a run, the installed
             // membership at a run's first commit. The verdict record masks the
-            // committed counts with it (docs/count_ack.md section 11).
+            // committed counts with it.
             if (commit_seen[obs_i] && tx_run_id[obs_i] == last_commit_run_id[obs_i])
                 check(commit_used[obs_i] == last_commit_set[obs_i],
                       $sformatf("node %0d round %0d: compared under %02h, the set in force was %02h",
@@ -1082,7 +1082,7 @@ initial begin
     // Test 15 (the quiet round): the payload window opens as usual in the
     // rounds before E-1, stays shut through all of E-1, and opens again in E.
     while (round_id[0] < target_round - 64'd2) @(posedge round_start[0]);
-    repeat (40) @(posedge clk);
+    @(posedge tx_start[0]); repeat ((PAY_START_NS - PROP_DEAD_NS - GUARD_TIME_NS - ACK_FREEZE_NS) / CLK_PERIOD_NS + 3) @(posedge clk);
     check(pay_open[0], "Test 15: the payload window must open as usual two rounds before the activation");
     @(posedge round_start[0]);
     #0.1;
@@ -1093,9 +1093,9 @@ initial begin
     end
 
     // Cross the effective round. The continuity monitor handles the run change
-    // by itself now, and will assert that the gap is exactly 3 rounds.
+    // by itself, and will assert that the gap is exactly 3 rounds.
     wait (round_id[0] >= target_round);
-    repeat (40) @(posedge clk);
+    @(posedge tx_start[0]); repeat ((PAY_START_NS - PROP_DEAD_NS - GUARD_TIME_NS - ACK_FREEZE_NS) / CLK_PERIOD_NS + 3) @(posedge clk);
     check(pay_open[0], "Test 15: the payload window must open again in the activation round");
     for (n = 0; n < GAGGED_NODE; n = n + 1)
         check(ev_kind[n] == EV_JOIN && ev_round[n] == target_round && ev_run[n] == 32'h0000_0A07 && ev_set[n] == AFTER_GAG,
@@ -1197,7 +1197,7 @@ initial begin
     // must finish as usual - its evaluation included - and the node must be
     // silent from the boundary on, without halting; the others see no control
     // frame from it in the next round, drop it at that evaluation and go on
-    // (docs/count_ack.md section 11, synsus_core THE STOP).
+    // (synsus_core THE STOP).
     $display("[%0t] Test 10: a stop takes effect at the round boundary", $realtime);
     csr_write(REG_CONTROL, 32'h0000_0004);
     repeat (8) @(posedge clk);
@@ -1336,7 +1336,7 @@ initial begin
     kick_mask = {NODE_COUNT{1'b1}};
 
     // ====== Test 16: the pipeline, D = 2 and D = 3 ============================
-    // Round R is decided at R+D's control deadline (docs/pipeline.md). The
+    // Round R is decided at R+D's control deadline. The
     // commit monitor checks the lag (D) and the gap at a new run (D+1) on every
     // commit; here a run at each depth must commit every round, and a one-way
     // loss in round X must halt its victim on round X - at X+D, not earlier,

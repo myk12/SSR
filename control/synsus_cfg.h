@@ -60,7 +60,7 @@ struct Cfg {
     }
 };
 
-/* The ballot's layout (docs/run_timebase.md 5): run_id = PHC us << RUN_NODE_BITS
+/* The ballot's layout: run_id = PHC us << RUN_NODE_BITS
  * | who proposed it - a node id (0..7) for a coordinator, RUN_OPERATOR for synsusctl.
  * The FPGA sees the low 32 bits, which repeat every 2^28 us (268 s): far longer
  * than any frame or record lives, so its equality tests still fence runs. */

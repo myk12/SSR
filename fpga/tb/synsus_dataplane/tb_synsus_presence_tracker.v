@@ -18,11 +18,13 @@
  *   pl_count: drop the "pl_idx_reg == pl_have" term       5 fail (P3: a gap or a repeat counts)
  *   pl_open:  replace with 1'b1                           3 fail (P4: a late fragment counts)
  *   self_count: drop the "&& self_open" term              2 fail (P5: a late self-send counts)
+ *   pl_open:  ack_open_reg -> i_ack_open                  2 fail (P13: a fragment past its freeze counts)
+ *   o_sent_ack: drop the "+ 8'd1"                         3 fail (P14: a member's entry is its count + 1)
+ *   o_sent_ack: ignore i_sound_set                         3 fail (P14: outside the set is 0)
  */
 
 module tb_synsus_presence_tracker;
 
-localparam integer N        = 3;
 localparam integer SELF     = 0;
 localparam integer DEPTH    = 4;
 
@@ -41,32 +43,32 @@ endtask
 // ---------------------------------------------------------------- DUT
 reg         open = 0;        reg [63:0] open_round = 0;
 reg         loc_sent = 0;    reg [63:0] loc_round = 0;
-reg         pl_sof = 0;      reg [7:0] pl_node = 0;   reg [63:0] pl_round = 0; reg [15:0] pl_idx = 0;
+reg [7:0]   pl_node = 0;   reg [63:0] pl_round = 0; reg [15:0] pl_idx = 0;
 reg         pl_commit = 0;
 reg  [31:0] late0 = 0;
-reg  [1:0]  pipe_depth = 2'd1;  // D (docs/pipeline.md); the T-pipe tests set it
-reg         ack_open   = 1'b0;  // synsus_core's o_ack_open (the control frame mid-round); P12 sets it
-reg  [63:0] qb_round = 0;
-wire [63:0] prev_ack;
-wire        qb_hit;
-wire [7:0]  qb_present;
-wire [127:0] qb_frag;
+reg  [1:0]  pipe_depth = 2'd1;  // D; the pipeline tests set it
+reg         ack_open   = 1'b0;  // synsus_core's o_ack_open (the control frame mid-round); P12, P13 set it
+reg  [63:0] q_round = 0;
+reg  [7:0]  sound_set = 8'b0000_0111;   // the three nodes; P14 drops one
+wire [63:0] prev_ack;           // o_self_row: the counts, under the full set until P14
+wire [63:0] sent_ack;
+wire [127:0] q_frag;
 wire [31:0] late_count;
-wire [31:0] qb_last;
+wire [31:0] q_last;
 reg  [47:0] ptp_tod = 48'd0;
 
 synsus_presence_tracker #(
     .P_ROUND_DEPTH(DEPTH)
 ) dut (
     .clk(clk), .rst(rst),
-    .i_cfg_node_id(SELF), .i_cfg_node_count(N), .i_cfg_pipe_depth(pipe_depth), .i_ack_open(ack_open),
+    .i_cfg_node_id(SELF), .i_cfg_pipe_depth(pipe_depth), .i_ack_open(ack_open),
     .i_open(open), .i_open_round_id(open_round),
     .i_local_sent(loc_sent), .i_local_round_id(loc_round),
-    .i_pl_sof(pl_sof), .i_pl_node_id(pl_node), .i_pl_round_id(pl_round), .i_pl_frag_idx(pl_idx),
+    .i_pl_node_id(pl_node), .i_pl_round_id(pl_round), .i_pl_frag_idx(pl_idx),
     .i_pl_commit(pl_commit),
-    .o_prev_ack(prev_ack),
-    .i_qb_round_id(qb_round), .o_qb_hit(qb_hit), .o_qb_present(qb_present), .o_qb_frag_count(qb_frag),
-    .o_qb_last_frag_ts(qb_last), .i_ptp_tod(ptp_tod),
+    .i_sound_set(sound_set), .o_sent_ack(sent_ack), .o_self_row(prev_ack),
+    .i_q_round_id(q_round), .o_q_frag_count(q_frag),
+    .o_q_last_frag_ts(q_last), .i_ptp_tod(ptp_tod),
     .o_late_count(late_count)
 );
 
@@ -76,7 +78,7 @@ task open_round_t(input [63:0] round);
 begin
     @(negedge clk); open = 1; open_round = round;
     @(negedge clk); open = 0;
-    @(negedge clk);                 // o_prev_ack is registered
+    @(negedge clk);                 // the ack's counts are registered
 end
 endtask
 
@@ -87,14 +89,14 @@ begin
 end
 endtask
 
-// A fragment: sof, three beats of nothing, commit. The tracker only looks at
-// sof and commit.
+// A fragment: its tag, three beats of nothing, commit. The tag stays until
+// the next fragment's, as synsus_rx_engine holds it; the tracker reads it at
+// the commit.
 task fragment(input integer node, input [63:0] round, input integer idx);
 begin
     @(negedge clk);
-    pl_sof = 1; pl_node = node; pl_round = round; pl_idx = idx;
+    pl_node = node; pl_round = round; pl_idx = idx;
     @(negedge clk);
-    pl_sof = 0;
     repeat (3) @(negedge clk);
     pl_commit = 1;
     @(negedge clk);
@@ -105,13 +107,13 @@ endtask
 
 task query(input [63:0] round);
 begin
-    qb_round = round;
+    q_round = round;
     #1;
 end
 endtask
 
 function [15:0] cnt(input integer node);
-    cnt = qb_frag[node*16 +: 16];
+    cnt = q_frag[node*16 +: 16];
 endfunction
 
 function [63:0] ack3(input [7:0] a0, input [7:0] a1, input [7:0] a2);
@@ -124,12 +126,12 @@ initial begin
 
     $display("---- P1  a round counts from zero once it opens; nothing before");
     query(64'd10);
-    check(!qb_hit && prev_ack == 64'd0, "nothing is held before the first opening");
+    check(q_frag == 128'd0 && prev_ack == 64'd0, "nothing is held before the first opening");
     fragment(1, 64'd10, 0);
     check(late_count == 32'd1, "a fragment before any round opened is late");
     open_round_t(64'd10);
     query(64'd10);
-    check(qb_hit && qb_frag == 128'd0 && qb_present == 8'b111, "round 10: held, all zero, all intact");
+    check(q_frag == 128'd0, "round 10: all zero");
     check(prev_ack == 64'd0, "round 9 was never held: our ack is zero");
 
     $display("---- P2  peers and self count up; the ack is the previous round's vector");
@@ -142,7 +144,7 @@ initial begin
     open_round_t(64'd11);
     check(prev_ack == ack3(8'd2, 8'd3, 8'd1), "after the boundary our ack is round 10's vector");
     query(64'd10);
-    check(cnt(0) == 2 && cnt(1) == 3 && cnt(2) == 1, "query B reports the same counts for round 10");
+    check(cnt(0) == 2 && cnt(1) == 3 && cnt(2) == 1, "the query reports the same counts for round 10");
 
     $display("---- P3  the count is a prefix: a gap stops it, a repeat does not add");
     fragment(1, 64'd11, 0);
@@ -160,7 +162,7 @@ initial begin
 
     $display("---- P4  only the open round counts: a fragment landing after its boundary is late");
     open_round_t(64'd12);
-    fragment(1, 64'd11, 1);            // round 11 is no longer open
+    fragment(1, 64'd11, 1);            // round 11 is closed
     query(64'd11);
     check(cnt(1) == 1, "a late fragment does not change round 11's count");
     check(late_count == 32'd2, "and is counted as late");
@@ -175,28 +177,24 @@ initial begin
     query(64'd11);
     check(cnt(0) == 0, "and does not move round 11");
 
-    $display("---- P6  a held round reports every member present, and its ack the counts");
+    $display("---- P6  a held round reports its counts, and its ack the same");
     fragment(1, 64'd12, 0);
     query(64'd12);
-    check(qb_present == 8'b111, "a held round: every member present");
     check(cnt(1) == 1, "node 1's count is what arrived");
     open_round_t(64'd13);
     check(prev_ack == ack3(8'd1, 8'd1, 8'd0), "the ack reports the counts");
     open_round_t(64'd14);              // 14 mod 4 == 10 mod 4: round 10 is gone
-    query(64'd14);
-    check(qb_present == 8'b111, "round 14 held");
 
     $display("---- P7  opening a round clears the slot it reuses");
     query(64'd10);
-    check(!qb_hit, "round 10 no longer hits");
+    check(q_frag == 128'd0 && q_last == 32'd0, "round 10 (counts 2, 3, 1) reads zeros once 14 took its slot");
     query(64'd14);
-    check(qb_hit && qb_frag == 128'd0, "round 14 starts at zero, round 10's counts did not leak");
+    check(q_frag == 128'd0, "round 14 starts at zero, round 10's counts did not leak");
 
     $display("---- P8  a fragment landing on the boundary cycle counts into its own round");
     @(negedge clk);
-    pl_sof = 1; pl_node = 2; pl_round = 64'd14; pl_idx = 0;
+    pl_node = 2; pl_round = 64'd14; pl_idx = 0;
     @(negedge clk);
-    pl_sof = 0;
     repeat (2) @(negedge clk);
     pl_commit = 1; open = 1; open_round = 64'd15;
     @(negedge clk);
@@ -209,7 +207,7 @@ initial begin
     $display("---- P8b last_frag_ts: when the round's latest counted peer fragment was counted");
     open_round_t(64'd16);
     query(64'd16);
-    check(qb_last == 32'd0, "no fragment of round 16 yet: 0");
+    check(q_last == 32'd0, "no fragment of round 16 yet: 0");
     ptp_tod = {16'd3, 32'd500_000};
     fragment(1, 64'd16, 0);
     ptp_tod = {16'd3, 32'd700_000};
@@ -217,10 +215,10 @@ initial begin
     ptp_tod = {16'd3, 32'd900_000};
     fragment(2, 64'd16, 5);                          // out of order: not counted, not stamped
     query(64'd16);
-    check(qb_last == {2'b10, 30'd700_000}, "the latest COUNTED fragment's time, written bit set");
+    check(q_last == {2'b10, 30'd700_000}, "the latest COUNTED fragment's time, written bit set");
     open_round_t(64'd20);                            // reuses 16's slot
     query(64'd20);
-    check(qb_last == 32'd0, "a reused slot starts unstamped");
+    check(q_last == 32'd0, "a reused slot starts unstamped");
 
     $display("---- P10 pipeline D = 2: a round counts until the boundary into R+2; the ack is R-2's");
     pipe_depth = 2'd2;
@@ -261,16 +259,16 @@ initial begin
     open_round_t(64'd43);
     check(prev_ack == ack3(8'd0, 8'd2, 8'd0), "at 43 the ack is round 40's, with its late fragment");
     query(64'd40);
-    check(qb_hit && cnt(1) == 2, "query B still holds round 40 in 43 (the verdict reads it there)");
+    check(cnt(1) == 2, "the query still holds round 40 in 43 (the verdict reads it there)");
     fragment(1, 64'd40, 2);
     query(64'd40);
     check(cnt(1) == 2 && late_count == late0 + 32'd3, "three rounds late is past D = 3");
     open_round_t(64'd44);                            // reuses 40's slot
     query(64'd40);
-    check(!qb_hit, "round 40 is gone once 44 opens");
+    check(cnt(1) == 0, "round 40 is gone once 44 opens");
     check(prev_ack == ack3(8'd0, 8'd0, 8'd0), "at 44 the ack is round 41's (nothing)");
     query(64'd42);
-    check(qb_hit && cnt(2) == 1, "round 42 is still held");
+    check(cnt(2) == 1, "round 42 is still held");
     pipe_depth = 2'd1;
 
     $display("---- P12 the control frame at offset x, D = 1: round R counts into R+1 until x - settle, then freezes");
@@ -299,11 +297,51 @@ initial begin
     check(late_count == late0 + 32'd2, "the ack-open window extends D by part of a round, not more");
     ack_open = 1'b0;
 
+    $display("---- P13 the first cycle of a round: i_ack_open already describes the new round");
+    // synsus_core raises o_ack_open on the cycle of its round-start pulse, while
+    // the tracker still names the previous round. D = 1: a fragment of round 60
+    // stored on the first cycle of 62 is past 60's ack (it left at x in 61).
+    late0 = late_count;
+    open_round_t(64'd60);
+    fragment(1, 64'd60, 0);
+    open_round_t(64'd61);                            // x in 61 has passed: ack_open low
+    @(negedge clk);
+    pl_node = 1; pl_round = 64'd60; pl_idx = 1;
+    @(negedge clk);
+    repeat (2) @(negedge clk);
+    pl_commit = 1; open = 1; open_round = 64'd62; ack_open = 1'b1;   // 62, before x
+    @(negedge clk);
+    pl_commit = 0; open = 0;
+    query(64'd60);
+    check(cnt(1) == 1, "round 60 does not count a fragment stored on the first cycle of 62");
+    check(late_count == late0 + 32'd1, "it is late");
+    fragment(2, 64'd61, 0);                          // from the next cycle on 61 counts in 62
+    query(64'd61);
+    check(cnt(2) == 1, "round 61 counts in 62 while the ack is open");
+    ack_open = 1'b0;
+
+    $display("---- P14 our ack vector: count + 1 for a member, 0 outside the set, at once");
+    // Round 70: self 1, node 1 two, node 2 one. Round 71: nobody sends.
+    open_round_t(64'd70);
+    self_sent(64'd70);
+    fragment(1, 64'd70, 0); fragment(1, 64'd70, 1);
+    fragment(2, 64'd70, 0);
+    open_round_t(64'd71);
+    check(sent_ack == ack3(8'd2, 8'd3, 8'd2), "on the wire: each member's count + 1");
+    check(prev_ack == ack3(8'd1, 8'd2, 8'd1), "the halt row: the plain counts");
+    sound_set = 8'b0000_0011; #1;                   // node 2 dropped: no clock edge
+    check(sent_ack == ack3(8'd2, 8'd3, 8'd0), "a node outside the set is 0 on the wire, with no register in between");
+    check(prev_ack == ack3(8'd1, 8'd2, 8'd0), "and 0 in the halt row");
+    sound_set = 8'b0000_0111;
+    open_round_t(64'd72);
+    check(sent_ack == ack3(8'd1, 8'd1, 8'd1), "a member that sent nothing is 1, never 0");
+    check(prev_ack == 64'd0, "and 0 in plain counts");
+
     $display("---- P9  reset forgets every round");
     @(negedge clk); rst = 1; @(negedge clk); rst = 0;
     @(negedge clk);
     query(64'd14);
-    check(!qb_hit && prev_ack == 64'd0 && late_count == 32'd0, "nothing is held after reset");
+    check(q_frag == 128'd0 && prev_ack == 64'd0 && late_count == 32'd0, "nothing is held after reset");
 
     $display("");
     $display("  tb_synsus_presence_tracker: %0d checks, %0d failures", checks, errors);

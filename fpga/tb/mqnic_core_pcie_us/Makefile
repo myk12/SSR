@@ -55,8 +55,8 @@ VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/stats_dma_if_pcie.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/stats_dma_latency.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/mqnic_tx_scheduler_block_rr.v
 VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/common/rtl/tx_scheduler_rr.v
-# Application block sources. The authoritative list is tb/synsus_dataplane/Makefile's
-# SYNSUS_DATAPLANE_SRC; keep this one identical to it.
+# Application block sources: the app block itself and tb/synsus_dataplane/Makefile's
+# SYNSUS_DATAPLANE_SRC, the authoritative list; keep the two identical.
 VERILOG_SOURCES += ../../rtl/mqnic_app_block_synsus_dataplane.v
 VERILOG_SOURCES += ../../rtl/synsus_dataplane.v
 VERILOG_SOURCES += ../../rtl/synsus_csr.v
@@ -70,7 +70,6 @@ VERILOG_SOURCES += ../../rtl/synsus_proposal_buffer.v
 VERILOG_SOURCES += ../../rtl/synsus_own_log.v
 VERILOG_SOURCES += ../../rtl/synsus_fragment_stage.v
 VERILOG_SOURCES += ../../rtl/synsus_fragment_dma_writer.v
-VERILOG_SOURCES += ../../rtl/synsus_dma_tag_pool.v
 VERILOG_SOURCES += ../../rtl/synsus_presence_tracker.v
 VERILOG_SOURCES += ../../rtl/synsus_probe.v
 VERILOG_SOURCES += ../../rtl/synsus_verdict_dma_writer.v
@@ -142,9 +141,9 @@ VERILOG_SOURCES += $(CORUNDUM_RTL_PATH)/lib/pcie/rtl/pulse_merge.v
 #
 # These are the AU200 build's: Corundum's fpga_100g top (fpga_core.v and its
 # tb/fpga_core/Makefile) with fpga/config.tcl's app block settings. The app
-# block sees exactly what it will see on the board - two interfaces, a 1024-bit
+# block sees exactly what it sees in the bitstream - two interfaces, a 1024-bit
 # DMA RAM row, 13-bit app DMA tags, a 1-bit ram_sel, 48-bit PTP timestamps,
-# BAR2 and the interface streams on. docs/au200_parameters.md derives them.
+# BAR2 and the interface streams on.
 
 # Structural configuration
 export PARAM_IF_COUNT := 2
@@ -313,8 +312,7 @@ SIM_BUILD ?= $(abspath ../../../build/fpga/tb_mqnic_core_pcie_us)
 export COCOTB_RESULTS_FILE ?= $(SIM_BUILD)/results.xml
 export PYTHONDONTWRITEBYTECODE := 1
 
-# THE PIPELINE (docs/pipeline.md) is always built (CFG_PIPE_DEPTH 1..3; until
-# rev111 make PIPE=1). run_test_synsus_pipeline and run_test_synsus_ctrl_offset use
+# The pipeline is always built (CFG_PIPE_DEPTH 1..3). run_test_synsus_pipeline and run_test_synsus_ctrl_offset use
 # it, every other test runs at D = 1.
 
 include $(shell cocotb-config --makefiles)/Makefile.sim

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Views
 /*
- * nm_gen - the frame generator (nm_packet.vh), nicprobe's np_gen with a UDP
- * template and a back-to-back mode.
+ * nm_gen - the frame generator (nm_packet.vh): a UDP template, sent on a
+ * schedule or back to back.
  *
  * Beat 0 is the host tool's 42-byte template (Ethernet, IPv4 with its total
  * length and checksum already computed for i_len, UDP with checksum 0) and the
@@ -12,8 +12,8 @@
  *
  * Two ways to send:
  *   i_period > 0  every i_period core cycles plus a random 0..i_jitter_mask,
- *                 i_burst frames back to back (nicprobe's schedule, for the
- *                 measured flow and for load below line rate); the backlog is
+ *                 i_burst frames back to back (for the measured flow and
+ *                 for load below line rate); the backlog is
  *                 kept up to 65535 frames and o_missed counts what overflowed
  *   i_period = 0  frames back to back for as long as the stream takes them:
  *                 the load at line rate. The sync tap's 512 bits at 250 MHz

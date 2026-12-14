@@ -85,7 +85,7 @@ Bring-up on a cluster, in order; each step fails on its own if the previous one 
 
 The Corundum application ID and the register block type keep the value `0x53535201` of the
 bitstream that was measured (`fpga/config.tcl`, `fpga/rtl/synsus_csr.v`, `kernel/synsus_regs.h`),
-and with it the auxiliary device `mqnic.app_53535201`, so the driver binds to the boards flashed
-for the paper. The hosts are `replica-s1` ... `replica-s6`, the servers S1-S6 of the paper's
+and with it the auxiliary device `mqnic.app_53535201`. The register block's version is `0xA00`
+(the simplified dataplane), and the driver accepts only that version. The hosts are `replica-s1` ... `replica-s6`, the servers S1-S6 of the paper's
 appendix; `fpga1`-`fpga8` and `rdma1`-`rdma4` name their NIC ports in the testbed's switch
 configuration.

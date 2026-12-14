@@ -7,20 +7,20 @@
  *
  * WHAT IT DOES, IN ONE SENTENCE
  *   Pop a descriptor off synsus_fragment_stage, compute where in host memory those
- *   bytes belong, borrow a tag, hand the descriptor to the DMA engine; when the
- *   engine reports the tag done, give the tag back and tell synsus_fragment_stage it
- *   may reuse its oldest slot (completions come in issue order).
+ *   bytes belong, give it the next tag, hand it to the DMA engine; when the
+ *   engine reports the tag done, tell synsus_fragment_stage it may reuse its
+ *   oldest slot (completions come in issue order) - and keep the fence that
+ *   holds each round's verdict record behind its pages.
  *
  * WHAT IT DOES NOT DO
- *   It does not know what a round is, beyond needing round_id for the address:
- *   synsus_presence_tracker decides completeness, synsus_core decides commitment.
- *   It does not look inside a frame. synsus_fragment_stage hands it one descriptor per
- *   slot - a whole frame, header and all, to one page - and this module moves
- *   it.
+ *   It does not judge a round: synsus_presence_tracker decides completeness,
+ *   synsus_core decides commitment. It uses a frame's round for three things
+ *   only: the address, the fence unit and landed_ts. It does not look inside a
+ *   frame. synsus_fragment_stage hands it one descriptor per slot - a whole
+ *   frame, header and all, to one page - and this module moves it.
  *
- *   It does not store anything and it never waits for a completion before
- *   issuing the next descriptor. Several are in flight at once - that is the
- *   whole point of the path, and it is why synsus_dma_tag_pool exists.
+ *   It never waits for a completion before issuing the next descriptor.
+ *   Several are in flight at once - that is the whole point of the path.
  *
  * WHERE THE BYTES GO
  *   A frame is a page, so a fragment's destination is a page number:
@@ -36,7 +36,7 @@
  *     host_addr    = ring_base + (region_index << REGION_SHIFT) + (f << 10)
  *
  *   D_HOST and REGION_SHIFT are run-time values (CFG_PAY_GEOMETRY, set by synsusd
- *   for the round length: docs/rev104.md section 2), so the ring keeps the
+ *   for the round length), so the ring keeps the
  *   same memory and the same span in time at every round length. R mod
  *   D_HOST is a mask on the round's low bits, because D_HOST is a power of
  *   two. * N is a multiply by a small integer. The region shift is one of
@@ -44,23 +44,53 @@
  *   Everything is on the head interface the cycle it is popped, so there is
  *   no state between the pop and the descriptor.
  *
- * THE TAG
- *   Every descriptor gets a unique tag from synsus_dma_tag_pool, keyed on the round
- *   slot (R mod UNIT_COUNT) so the pool can hold the ordering fence per round,
- *   and carrying the round id as its meta, for landed_ts. No table is kept here;
- *   the pool is the table. (Until rev110p the meta also carried the node and
- *   the stage slot, to route a failed write to synsus_presence_tracker and an
- *   out-of-order completion to its slot; Corundum produces neither.)
+ * THE TAGS
+ *   Corundum's write engine completes descriptors in the order it took them,
+ *   so tags are handed out round robin: descriptor n gets tag n mod TAG_COUNT,
+ *   and at most TAG_COUNT are in flight, so a tag is free again by the time it
+ *   comes round. Each tag remembers its descriptor's round, which its
+ *   completion reads back (the fence, landed_ts).
+ *
+ * THE FENCE
+ *   The verdict record for round R goes to the host on the control DMA, which
+ *   Corundum serves ahead of this data DMA, so it would overtake R's pages
+ *   unless it waits for them. synsus_verdict_dma_writer waits until
+ *   o_unit_idle[R mod UNIT_COUNT]: every frame of the rounds of that unit has
+ *   completed since it was STAGED. Counting from the stage, not from the pop,
+ *   is the point: synsus_presence_tracker counts a frame - and R may commit
+ *   it - once it is staged, and a staged frame may wait there for a tag, behind
+ *   another round's frames, or while payload delivery is off. A count from the
+ *   pop would call such a round's unit idle with one of its committed pages
+ *   not even issued.
+ *
+ *   Rounds R and R + UNIT_COUNT share a unit. That only ever delays R's record
+ *   (frames of the later round add to the count, never take from R's), and by
+ *   R's decision at R+D, D < UNIT_COUNT, no frame of R + UNIT_COUNT has been
+ *   staged. Only a DMA backlog that holds R's fence past the start of
+ *   R + UNIT_COUNT lets the later round's frames join R's count.
+ *
+ * LANDED_TS
+ *   The verdict record's landed_ts is the PHC time at which the status of R's
+ *   last page write came back: the write's last TLP had been handed to the
+ *   PCIe core, so every write issued after it, the record included, reaches
+ *   host memory after it. It is not the time the bytes reached host memory.
+ *   Each fence unit keeps the round it last took (set when that round's first
+ *   frame is popped) and the latest completion of that round; the verdict
+ *   writer reads it when R's fence opens. A round with no page here never
+ *   takes the unit and reads 0. So does a round whose fence was held, by the
+ *   backlog above, until a frame of R + UNIT_COUNT was popped: the unit has
+ *   moved on, R's later completions are not recorded, and the lookup misses.
+ *   landed_ts is a measurement only (the record's counts were taken at the
+ *   decision), and a reader takes 0 as missing.
  *
  * TWO REGISTERS, NO STATE MACHINE
- *   A pop happens when the head has something, the pool has a tag, the module
- *   is enabled and the first register (A) is free or moving on: A takes the
+ *   A pop happens when the head has something, a tag is free, the module is
+ *   enabled and the first register (A) is free or moving on: A takes the
  *   head's fields, its region index and its tag. The descriptor register takes
- *   A and computes the address from it. Since rev104 the address is a run-time
- *   shift and two 64-bit adds, and reading the head of a 256-slot stage, the
- *   multiply by N, the shift and the adds in one cycle missed 250 MHz (rev104's
- *   first build): A splits it. The sustained rate is still one descriptor per
- *   cycle; the latency one cycle more. There is nothing to sequence.
+ *   A and computes the address from it: reading the head of a 256-slot stage,
+ *   the multiply by N, the run-time shift and the adds in one cycle do not
+ *   meet 250 MHz, so A splits them. The sustained rate is still one descriptor
+ *   per cycle; the latency one cycle more. There is nothing to sequence.
  */
 
 module synsus_fragment_dma_writer #
@@ -81,12 +111,13 @@ module synsus_fragment_dma_writer #
     parameter integer P_REGION_SHIFT_MAX    = 17,
     parameter integer P_HOST_DEPTH_LOG2_MAX = 12,
 
-    // Tags: how many descriptors may be outstanding, and where they sit in the
-    // shared tag space. See synsus_dma_tag_pool.
+    // Descriptors in flight at once (THE TAGS). A power of two, at least 2.
     parameter integer TAG_COUNT        = 16,
-    parameter [15:0]  TAG_BASE         = 16'h0000,
-    // Fence units: rounds that may have descriptors in flight at once.
+    // Fence units: rounds whose frames may be on their way at once. A power of
+    // two, above the pipeline depth.
     parameter integer UNIT_COUNT       = 4,
+    // synsus_fragment_stage's slots: the most frames a unit can have staged.
+    parameter integer P_STAGE_SLOTS    = 256,
 
     // ---- derived; do not override -----------------------------------------
     parameter integer UNIT_SEL_W       = (UNIT_COUNT > 1) ? $clog2(UNIT_COUNT) : 1,
@@ -111,6 +142,11 @@ module synsus_fragment_dma_writer #
     // The PHC, {sec[15:0], ns[31:0]}, for landed_ts.
     input  wire [47:0]                      i_ptp_tod,
 
+    // ---- synsus_fragment_stage: a frame stored, and its round ----------------
+    // On the stage's commit cycle; the round is synsus_rx_engine's held tag.
+    input  wire                             i_staged,
+    input  wire [63:0]                      i_staged_round_id,
+
     // ---- head of synsus_fragment_stage -------------------------------------------
     input  wire                             i_head_valid,
     input  wire [RAM_ADDR_WIDTH-1:0]        i_head_addr,
@@ -123,10 +159,11 @@ module synsus_fragment_dma_writer #
     // ---- back to synsus_fragment_stage: its oldest slot's descriptor completed -----
     output reg                              o_desc_done,
 
-    // ---- the fence, per round slot -----------------------------------------
+    // ---- the fence: unit u has no frame staged and not yet completed --------
     output wire [UNIT_COUNT-1:0]            o_unit_idle,
     // landed_ts for the verdict record: when round i_q_round's last page
-    // completed (4-byte stamp, synsus_packet.vh), 0 if none of its pages came.
+    // completed (4-byte stamp, synsus_packet.vh), 0 if none of its pages came
+    // or the unit has moved on (LANDED_TS).
     input  wire [63:0]                      i_q_round,
     output wire [31:0]                      o_q_landed_ts,
 
@@ -145,7 +182,7 @@ module synsus_fragment_dma_writer #
     input  wire                             s_axis_dma_write_desc_status_valid,
 
     // ---- counters ---------------------------------------------------------
-    output wire [31:0]                      o_desc_count,    // descriptors issued
+    output wire [31:0]                      o_desc_count,    // frames popped into the descriptor pipeline
     output wire [31:0]                      o_cpl_count,     // completions
     output wire [31:0]                      o_starve_count,  // head ready, no tag
     output wire [TAG_CNT_W-1:0]             o_high_water     // most ever outstanding
@@ -157,9 +194,18 @@ localparam integer RIDX_W    = P_HOST_DEPTH_LOG2_MAX;
 // (R mod D_HOST) * N + k needs room for D_HOST * N, N at most 8.
 localparam integer MAX_NODES    = 8;
 localparam integer REGION_IDX_W = RIDX_W + $clog2(MAX_NODES + 1);
-localparam integer META_W    = 64;                        // the round
+localparam integer ID_W      = $clog2(TAG_COUNT);
+localparam integer UNIT_CNT_W = $clog2(P_STAGE_SLOTS + 1);
 
 initial begin
+    if (TAG_COUNT < 2 || (TAG_COUNT & (TAG_COUNT - 1)) || ID_W > DMA_TAG_WIDTH) begin
+        $error("synsus_fragment_dma_writer: TAG_COUNT = %0d must be a power of two, at least 2, within the tag width (instance %m)", TAG_COUNT);
+        $finish;
+    end
+    if (UNIT_COUNT == 0 || (UNIT_COUNT & (UNIT_COUNT - 1))) begin
+        $error("synsus_fragment_dma_writer: UNIT_COUNT = %0d is not a power of two (instance %m)", UNIT_COUNT);
+        $finish;
+    end
     if (P_REGION_SHIFT_MAX < P_PAGE_SHIFT || P_REGION_SHIFT_MAX > P_PAGE_SHIFT + 7) begin
         $error("synsus_fragment_dma_writer: P_REGION_SHIFT_MAX = %0d - a region is 1 to 128 pages (instance %m)", P_REGION_SHIFT_MAX);
         $finish;
@@ -195,12 +241,20 @@ wire [DMA_ADDR_WIDTH-1:0] page_off = {{(DMA_ADDR_WIDTH-16-P_PAGE_SHIFT){1'b0}}, 
 wire [DMA_ADDR_WIDTH-1:0] host_addr = i_ring_base + region_base + page_off;
 
 // ---------------------------------------------------------------- tags
-wire                  tag_alloc_ready;
-wire [DMA_TAG_WIDTH-1:0] tag_alloc_tag;
-wire                  cpl_hit;
-wire [UNIT_SEL_W-1:0] cpl_unit;
-wire [META_W-1:0]     cpl_meta;
-wire [31:0]           pool_alloc_count, pool_cpl_count;
+reg  [ID_W-1:0]       tag_next_reg   = {ID_W{1'b0}};          // the next descriptor's tag
+reg  [TAG_CNT_W-1:0]  inflight_reg   = {TAG_CNT_W{1'b0}};     // issued, not completed
+reg  [TAG_CNT_W-1:0]  high_water_reg = {TAG_CNT_W{1'b0}};
+reg  [63:0]           tag_round [0:TAG_COUNT-1];              // each tag's round
+integer ti;
+initial for (ti = 0; ti < TAG_COUNT; ti = ti + 1) tag_round[ti] = 64'd0;
+
+wire                  tag_free  = (inflight_reg != TAG_COUNT[TAG_CNT_W-1:0]);
+wire [DMA_TAG_WIDTH-1:0] tag_next = {{(DMA_TAG_WIDTH-ID_W){1'b0}}, tag_next_reg};
+
+// No error and no stray tag to check: dma_if_pcie_wr reports neither.
+wire                  cpl_hit   = s_axis_dma_write_desc_status_valid;
+wire [63:0]           cpl_round = tag_round[s_axis_dma_write_desc_status_tag[ID_W-1:0]];
+wire [UNIT_SEL_W-1:0] cpl_unit  = cpl_round[UNIT_SEL_W-1:0];
 
 // ---------------------------------------------------------------- the pop
 reg                       desc_valid_reg    = 1'b0;
@@ -219,14 +273,13 @@ wire a_free    = !a_valid_reg || a_advance;
 
 // Four things at once: something to send, a tag to send it under, permission,
 // and somewhere to put it. This is the only decision in the module.
-wire issue = i_head_valid && tag_alloc_ready && i_enable && a_free;
+wire issue = i_head_valid && tag_free && i_enable && a_free;
 
 assign o_head_pop = issue;
 
-// Counted separately from the pool's own starve counter because the pool
-// cannot see i_head_valid; this one says "a descriptor was READY and waited".
+// A descriptor was ready and waited for a tag.
 reg [31:0] starve_count_reg = 32'd0;
-wire starve = i_head_valid && i_enable && a_free && !tag_alloc_ready;
+wire starve = i_head_valid && i_enable && a_free && !tag_free;
 
 assign m_axis_dma_write_desc_dma_addr = desc_dma_addr_reg;
 assign m_axis_dma_write_desc_ram_sel  = P_RAM_SEL;
@@ -242,7 +295,7 @@ always @(posedge clk) begin
         a_frag_reg     <= i_head_frag_idx;
         a_ram_addr_reg <= i_head_addr;
         a_len_reg      <= i_head_len;
-        a_tag_reg      <= tag_alloc_tag;
+        a_tag_reg      <= tag_next;
     end else if (a_advance) begin
         a_valid_reg    <= 1'b0;
     end
@@ -271,40 +324,68 @@ always @(posedge clk) begin
     end
 end
 
-// ---------------------------------------------------------------- the pool
-synsus_dma_tag_pool #(
-    .TAG_COUNT  (TAG_COUNT),
-    .TAG_WIDTH  (DMA_TAG_WIDTH),
-    .TAG_BASE   (TAG_BASE),
-    .UNIT_COUNT (UNIT_COUNT),
-    .META_WIDTH (META_W)
-) pool_inst (
-    .clk(clk),
-    .rst(rst),
+// ---------------------------------------------------------------- the tag ring
+reg [31:0] desc_count_reg = 32'd0;
+reg [31:0] cpl_count_reg  = 32'd0;
 
-    .i_alloc_valid (issue),
-    .i_alloc_meta  (i_head_round_id),       // its unit: round mod UNIT_COUNT, whatever the ring depth
-    .o_alloc_ready (tag_alloc_ready),
-    .o_alloc_tag   (tag_alloc_tag),
+always @(posedge clk) begin
+    if (issue) begin
+        tag_round[tag_next_reg] <= i_head_round_id;
+        tag_next_reg            <= tag_next_reg + 1'b1;
+        desc_count_reg          <= desc_count_reg + 32'd1;
+    end
+    if (cpl_hit) cpl_count_reg <= cpl_count_reg + 32'd1;
 
-    .i_cpl_valid (s_axis_dma_write_desc_status_valid),
-    .i_cpl_tag   (s_axis_dma_write_desc_status_tag),
-    .o_cpl_hit   (cpl_hit),
-    .o_cpl_unit  (cpl_unit),
-    .o_cpl_meta  (cpl_meta),
+    case ({issue, cpl_hit})
+        2'b10: begin
+            inflight_reg <= inflight_reg + 1'b1;
+            if (inflight_reg + 1'b1 > high_water_reg) high_water_reg <= inflight_reg + 1'b1;
+        end
+        2'b01:   inflight_reg <= inflight_reg - 1'b1;
+        default: inflight_reg <= inflight_reg;
+    endcase
 
-    .o_unit_idle (o_unit_idle),
+    if (rst) begin
+        tag_next_reg   <= {ID_W{1'b0}};
+        inflight_reg   <= {TAG_CNT_W{1'b0}};
+        high_water_reg <= {TAG_CNT_W{1'b0}};
+        desc_count_reg <= 32'd0;
+        cpl_count_reg  <= 32'd0;
+    end
+end
 
-    .o_alloc_count  (pool_alloc_count),
-    .o_cpl_count    (pool_cpl_count),
-    .o_high_water   (o_high_water)
-);
+// ---------------------------------------------------------------- the fence
+// Per unit, frames staged less frames completed. A frame staged and one of the
+// same unit completed on one cycle leave the count where it is.
+reg [UNIT_CNT_W-1:0] unit_out [0:UNIT_COUNT-1];
+integer uo;
+initial for (uo = 0; uo < UNIT_COUNT; uo = uo + 1) unit_out[uo] = {UNIT_CNT_W{1'b0}};
+wire [UNIT_SEL_W-1:0] staged_unit = i_staged_round_id[UNIT_SEL_W-1:0];
+
+always @(posedge clk) begin
+    for (uo = 0; uo < UNIT_COUNT; uo = uo + 1) begin
+        case ({i_staged && staged_unit == uo[UNIT_SEL_W-1:0],
+               cpl_hit  && cpl_unit    == uo[UNIT_SEL_W-1:0]})
+            2'b10:   unit_out[uo] <= unit_out[uo] + 1'b1;
+            2'b01:   unit_out[uo] <= unit_out[uo] - 1'b1;
+            default: unit_out[uo] <= unit_out[uo];
+        endcase
+        if (rst) unit_out[uo] <= {UNIT_CNT_W{1'b0}};
+    end
+end
+
+genvar gu;
+generate
+    for (gu = 0; gu < UNIT_COUNT; gu = gu + 1) begin : g_unit_idle
+        assign o_unit_idle[gu] = (unit_out[gu] == {UNIT_CNT_W{1'b0}});
+    end
+endgenerate
 
 // ---------------------------------------------------------------- landed_ts
 // Per fence unit, the round it last took and the time of that round's latest
 // completion: a round's pages complete in no particular order, so the last
-// one is the latest stamp. Cleared when the unit takes a new round; a round
-// with no page here never takes the unit, so its lookup misses and reads 0.
+// one is the latest stamp. Cleared when the unit takes a new round; a lookup
+// of any other round misses and reads 0 (LANDED_TS).
 reg [63:0] unit_round [0:UNIT_COUNT-1];
 reg [29:0] unit_ns    [0:UNIT_COUNT-1];
 reg        unit_any   [0:UNIT_COUNT-1];
@@ -317,7 +398,7 @@ end
 wire [UNIT_SEL_W-1:0] alloc_unit = i_head_round_id[UNIT_SEL_W-1:0];
 wire [UNIT_SEL_W-1:0] q_unit     = i_q_round[UNIT_SEL_W-1:0];
 always @(posedge clk) begin
-    if (cpl_hit && cpl_meta == unit_round[cpl_unit]) begin
+    if (cpl_hit && cpl_round == unit_round[cpl_unit]) begin
         unit_ns[cpl_unit]  <= i_ptp_tod[29:0];
         unit_any[cpl_unit] <= 1'b1;
     end
@@ -329,9 +410,10 @@ always @(posedge clk) begin
 end
 assign o_q_landed_ts = (unit_round[q_unit] == i_q_round && unit_any[q_unit]) ? {2'b10, unit_ns[q_unit]} : 32'd0;
 
-assign o_desc_count   = pool_alloc_count;
-assign o_cpl_count    = pool_cpl_count;
+assign o_desc_count   = desc_count_reg;
+assign o_cpl_count    = cpl_count_reg;
 assign o_starve_count = starve_count_reg;
+assign o_high_water   = high_water_reg;
 
 endmodule
 

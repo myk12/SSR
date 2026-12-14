@@ -5,7 +5,7 @@
 //
 // A request goes into the driver's ioctls (kernel/synsus_uapi.h). A reply is the
 // driver's status at that moment, plus what synsusd keeps for the restart
-// decision (on disk, docs/recovery.md): the promise, the kept halt record, the
+// decision (on disk): the promise, the kept halt record, the
 // accepted decisions and the log's round mapping.
 
 syntax = "proto3";
@@ -18,7 +18,7 @@ package synsus;
 // number on every node and is only known once every node's clock is running
 // (see StartRequest).
 message RunConfig {
-    // The ballot (docs/run_timebase.md 5, as built in 10): the proposer's PHC in
+    // The ballot: the proposer's PHC in
     // us << 4 | who: its node id for a coordinator, 15 for synsusctl - unique,
     // ordered by time. A node refuses one not above every run id it has seen.
     // The FPGA gets the low 32 bits (it only tests run ids for equality; they
@@ -31,19 +31,19 @@ message RunConfig {
     bool live = 3;
     // A manual prepare across a change of round length: set CFG_ROUND_OFFSET to
     // round_offset (while the core is stopped), so the round count continues
-    // (+1) instead of jumping (docs/run_timebase.md 6). Never with live.
+    // (+1) instead of jumping. Never with live.
     bool set_round_offset = 4;
     uint64 round_offset = 5;
 }
 
 // Start: join at the first round boundary >= effective_round. Round ids are
-// PHC time / round length + CFG_ROUND_OFFSET (the same O on every node,
-// docs/run_timebase.md 6), so one number names one instant cluster-wide; no
+// PHC time / round length + CFG_ROUND_OFFSET (the same O on every node),
+// so one number names one instant cluster-wide; no
 // host clock is involved. 0 means the next boundary (unchecked: no quiet rounds
 // before it; neither synsusctl nor a coordinator sends it).
 //
-// It is phase 2 of the restart decision (verify/README.md, "Reconfiguration";
-// docs/recovery.md): it names the run it starts, and a node takes it only
+// It is phase 2 of the restart decision (verify/tla, SynsusControl.tla):
+// it names the run it starts, and a node takes it only
 // for the run it promised in its last Prepare. The decisions about the rounds
 // before E travel with it; the node keeps them (on disk) before it activates,
 // and its application applies them once the node commits a round of this run.
@@ -52,7 +52,7 @@ message StartRequest {
     uint64 run_id = 2;
     repeated Decision decisions = 3;  // in round order; a CUT is the last
     uint64 through = 4;               // every round <= through is decided (E - 1)
-    // synsusctl's manual start: a new log (docs/run_timebase.md 7). Forget the old
+    // synsusctl's manual start: a new log. Forget the old
     // log's round numbers (last commit, applied_through, the last record), the
     // kept halt record and the "no state" mark (the operator vouches for it),
     // and take the configured round length and offset as the log's mapping.
@@ -80,7 +80,6 @@ message Status {
     uint32 halt_reason = 12;
     uint64 halt_round = 13;
     uint32 halt_witness = 14;
-    uint32 fault = 15;
     uint64 seq = 16;          // the next verdict record's seq
 
     // ptp4l's view of this node's PHC (pmc GET TIME_STATUS_NP). The core reads
@@ -91,16 +90,16 @@ message Status {
     bool ptp_gm_present = 19;     // false on the grandmaster itself
     string ptp_gm = 20;           // gmIdentity: every node in a run must name the same one
 
-    // The latency probes (synsus_probe.v): ToDs of the PHC as sec << 32 | ns,
+    // The latency probes (synsus_probe.v): the ns field of a ToD of the PHC,
     // control frames only, 0 until one has been seen. synsusctl subtracts them
-    // across nodes into Corundum-tx / fabric / Corundum-rx per hop.
-    uint64 tx_ctrl_tod = 21;      // our last control frame left the tx engine
-    uint64 tx_mac_tod = 22;       // the MAC finished sending our last frame
-    repeated uint64 rx_mac_tod = 23;     // [k]: the MAC finished receiving peer k's last control frame
-    repeated uint64 rx_ladder_tod = 24;  // [k]: it reached the ladder
+    // across nodes, modulo the round, into Corundum-tx / fabric / Corundum-rx per hop.
+    uint32 tx_ctrl_tod = 21;      // our last control frame left the tx engine
+    uint32 tx_mac_tod = 22;       // the MAC finished sending it
+    repeated uint32 rx_mac_tod = 23;     // [k]: the MAC finished receiving peer k's last control frame
+    repeated uint32 rx_ladder_tod = 24;  // [k]: it reached the ladder
 
     // From the record stream (the verdict ring, read by synsusd): the last round
-    // this node committed and the last halt / leave / join (docs/count_ack.md 12).
+    // this node committed and the last halt / leave / join.
     uint64 last_commit_round = 25;
     uint64 last_commit_run = 26;     // the low 32 bits (records carry those)
     uint32 last_event_kind = 27;     // SYNSUS_VERDICT_KIND_*, 0 = none yet
@@ -108,7 +107,7 @@ message Status {
     uint64 last_event_round = 29;
     uint64 last_event_run = 30;      // the low 32 bits
     // The halt record's row and the sets: what the recovery rule reads
-    // (verify/README.md). halt_sound_set: [7:0] produced, [15:8] compared under.
+    // (verify/tla/README.md). halt_sound_set: [7:0] produced, [15:8] compared under.
     uint64 halt_self_ack = 31;       // node k at [8k +: 8]
     uint32 halt_sound_set = 32;
     // The control plane's own state on this node.
@@ -138,7 +137,7 @@ message Status {
     // after a halt). A node whose
     // link is down is not brought back: it would join, send into the dead
     // link (the frames wait in the NIC and burst out when the link returns)
-    // and halt, and every attempt costs the running nodes a round (F2, 2026-10-08).
+    // and halt, and every attempt costs the running nodes a round.
     bool synsus_link_up = 46;
     // The round this node may have voted on without a record of it (0: none).
     // Its control frame about round u leaves before its own evaluation of u;
@@ -153,10 +152,10 @@ message Status {
     // them committed). The coordinator drops decisions at or below the
     // smallest over all nodes from the next Start (they are in every
     // application, and no rule reaches back that far); without it the list
-    // grew by one a restart, forever, and slowed every Prepare reply, Start
-    // and state write (E11, 2026-10-18).
+    // would grow by one a restart, forever, and slow every Prepare reply,
+    // Start and state write.
     uint64 applied_through = 48;
-    // This node's PHC when the reply was filled (synsusctl's run ids, docs/run_timebase.md 5).
+    // This node's PHC when the reply was filled (synsusctl's run ids).
     uint64 phc_ns = 49;
     // CFG_ROUND_OFFSET as configured, and the log's mapping kept in the state
     // file: the round length and offset the log's round ids were counted with
@@ -168,7 +167,7 @@ message Status {
 }
 
 // The coordinator's decision about a round no reachable node committed, after
-// every node halted (the recovery rule, verify/README.md). Carried by Start;
+// every node halted (the recovery rule, verify/tla/README.md). Carried by Start;
 // applied by the application from its own pages (or pages fetched from a peer).
 message Decision {
     uint64 round = 1;
@@ -191,7 +190,7 @@ message RoundData {
                                      // not present, or when the payload ring went round (at most 4096 rounds a reply)
 }
 message Rounds {
-    repeated RoundData rounds = 1;   // in order; a round no longer in the rings is missing
+    repeated RoundData rounds = 1;   // in order; a round already gone from the rings is missing
 }
 
 message Flag {
@@ -214,7 +213,7 @@ service Node {
     // DISABLE (the node leaves at the next round boundary).
     rpc Stop(Empty) returns (Status);
     rpc GetStatus(Empty) returns (Status);
-    // Recovery (docs/count_ack.md 12, docs/recovery.md).
+    // Recovery.
     rpc FetchRounds(FetchRequest) returns (Rounds);
     rpc SetAuto(Flag) returns (Status);      // the coordinator's automatic rejoin / restart
     rpc Hold(Flag) returns (Status);         // on: stopped on purpose, keep out; off: may rejoin

@@ -4,7 +4,8 @@
 
 /*
  * tb_synsus_fragment_dma_writer - the head pops, the address, the tag round trip, the
- * fence, and the one thing that can go wrong: no tag.
+ * fence from the stage to the completion, and the one thing that can go wrong:
+ * no tag.
  *
  * THE ENGINE MODEL
  *   Takes descriptors when it feels like it (a ready pattern the test sets),
@@ -17,7 +18,9 @@
  *   region_index = ridx + node (no multiply)  W1 address
  *   ridx taken from the top of round_id       W1 address
  *   issue without out_free                    W3 a descriptor is overwritten unseen
- *   issue without tag_alloc_ready             W4 the pool rejects, tag is garbage
+ *   issue without tag_free                    W4 more than TAG_COUNT in flight
+ *   the fence counted from issue, not i_staged  W11, W12 a unit idle with a frame unissued
+ *   the fence's staged+completed case as +1   W13 the unit never goes idle again
  */
 
 module tb_synsus_fragment_dma_writer;
@@ -31,7 +34,7 @@ localparam integer RAM_ADDR_WIDTH = 17;
 localparam [0:0]   RAM_SEL        = 1'b0;
 localparam integer N              = 3;
 localparam integer PAGE_SHIFT     = 10;     // 1 KiB pages
-// The geometry is a run-time input now (CFG_PAY_GEOMETRY); W1-W8 run at a
+// The geometry is a run-time input (CFG_PAY_GEOMETRY); W1-W8 run at a
 // region of 16 pages and a ring of 256 rounds, W9 at another.
 reg [4:0]  region_shift = 5'd15;
 reg [4:0]  depth_log2   = 5'd8;
@@ -39,7 +42,6 @@ reg [47:0] ptp_tod      = 48'd0;
 reg [63:0] q_round      = 64'd0;
 wire [31:0] q_landed;
 localparam integer TAG_COUNT      = 4;      // small, so starvation is reachable
-localparam [15:0]  TAG_BASE       = 16'h0100;   // not 0, so the base compare is exercised
 localparam integer UNIT_COUNT     = 4;
 localparam integer SLOT_PTR_W     = 4;
 
@@ -89,11 +91,12 @@ synsus_fragment_dma_writer #(
     .DMA_ADDR_WIDTH(DMA_ADDR_WIDTH), .DMA_LEN_WIDTH(DMA_LEN_WIDTH), .DMA_TAG_WIDTH(DMA_TAG_WIDTH),
     .RAM_SEL_WIDTH(RAM_SEL_WIDTH), .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH), .P_RAM_SEL(RAM_SEL),
     .P_PAGE_SHIFT(PAGE_SHIFT), .P_REGION_SHIFT_MAX(17), .P_HOST_DEPTH_LOG2_MAX(12),
-    .TAG_COUNT(TAG_COUNT), .TAG_BASE(TAG_BASE), .UNIT_COUNT(UNIT_COUNT)
+    .TAG_COUNT(TAG_COUNT), .UNIT_COUNT(UNIT_COUNT), .P_STAGE_SLOTS(16)
 ) dut (
     .clk(clk), .rst(rst),
     .i_enable(enable), .i_ring_base(RING_BASE), .i_cfg_node_count(N),
     .i_cfg_region_shift(region_shift), .i_cfg_depth_log2(depth_log2), .i_ptp_tod(ptp_tod),
+    .i_staged(staged), .i_staged_round_id(staged_round),
     .i_q_round(q_round), .o_q_landed_ts(q_landed),
     .i_head_valid(head_valid), .i_head_addr(head_addr), .i_head_len(head_len),
     .i_head_round_id(head_round), .i_head_node_id(head_node), .i_head_frag_idx(head_frag),
@@ -111,16 +114,18 @@ synsus_fragment_dma_writer #(
 );
 
 // ---------------------------------------------------------------- head driver
-// A queue of frames the "stage" holds. The head is whatever is at hq_rd; a pop
-// advances it. Metadata is poisoned the cycle after a pop, like synsus_fragment_stage's
-// head changes under the writer, so anything the writer reads late is wrong.
+// A queue of frames the "stage" holds. Each is announced once on i_staged, one
+// a cycle, as synsus_fragment_stage does on its commit cycle, and only then
+// reaches the head. The head is whatever is at hq_rd; a pop advances it.
 localparam integer HQ = 64;
 reg [63:0] hq_round [0:HQ-1];
 reg [7:0]  hq_node  [0:HQ-1];
 reg [15:0] hq_frag  [0:HQ-1];
 reg [15:0] hq_len   [0:HQ-1];
 reg [SLOT_PTR_W-1:0] hq_slot [0:HQ-1];
-integer hq_wr = 0, hq_rd = 0;
+integer hq_wr = 0, hq_rd = 0, hq_ann = 0;
+reg        staged       = 1'b0;
+reg [63:0] staged_round = 64'd0;
 
 task stage_frame(input [63:0] round, input [7:0] node, input [15:0] frag, input [15:0] len);
 begin
@@ -135,9 +140,15 @@ endtask
 
 always @(posedge clk) begin
     if (head_pop) hq_rd <= hq_rd + 1;
+    staged <= 1'b0;
+    if (hq_ann != hq_wr) begin
+        staged       <= 1'b1;
+        staged_round <= hq_round[hq_ann % HQ];
+        hq_ann       <= hq_ann + 1;
+    end
 end
 always @* begin
-    head_valid = (hq_rd != hq_wr);
+    head_valid = (hq_rd != hq_ann);
     head_round = hq_round[hq_rd % HQ];
     head_node  = hq_node [hq_rd % HQ];
     head_frag  = hq_frag [hq_rd % HQ];
@@ -221,7 +232,7 @@ initial begin
     check(eq_len[2] == 16'd164,  "W1 len is the head's len, unchanged");
     check(eq_sel[0] == RAM_SEL,  "W1 ram_sel is the staging RAM's");
     check(eq_tag[0] != eq_tag[1] && eq_tag[1] != eq_tag[2] && eq_tag[0] != eq_tag[2], "W1 tags are distinct");
-    check((eq_tag[0] & 16'hFFF0) == TAG_BASE, "W1 tags sit in this pool's space");
+    check(eq_tag[0] < TAG_COUNT && eq_tag[1] < TAG_COUNT && eq_tag[2] < TAG_COUNT, "W1 tags are 0..TAG_COUNT-1");
 
     // ============================================================ W2
     banner("W2  every completion goes back to the stage");
@@ -258,7 +269,7 @@ initial begin
     check(eq_wr == base + TAG_COUNT, "W4 exactly TAG_COUNT descriptors may be out at once");
     check(hq_wr - hq_rd == 2, "W4 the two that could not get a tag are still in the stage");
     check(c_starve > 32'd0, "W4 the wait must be counted");
-    check(c_hw == TAG_COUNT[2:0], "W4 the high-water mark is the pool size");
+    check(c_hw == TAG_COUNT[2:0], "W4 the high-water mark is the tag count");
     complete(base); eq_rd = base + 1;
     settle(4);
     check(eq_wr == base + TAG_COUNT + 1, "W4 one completion frees one tag and one more goes");
@@ -329,7 +340,7 @@ initial begin
     check(q_landed == {2'b10, 30'd222_000}, "W10 round 700: the later completion's ns, written bit set");
     q_round = 64'd701; settle(1);
     check(q_landed == 32'd0, "W10 round 701 had no page: 0");
-    // round 704 takes 700's unit: 700 is no longer known
+    // round 704 takes 700's unit: 700 is unknown
     base = eq_wr;
     stage_frame(64'd704, 8'd1, 16'd0, 16'd1024);
     settle(6);
@@ -340,6 +351,65 @@ initial begin
     @(negedge clk); ptp_tod = {16'd7, 32'd333_000};
     complete_all; settle(2);
     check(q_landed == {2'b10, 30'd333_000}, "W10 round 704 once its page completed");
+
+    // ============================================================ W11
+    banner("W11 the fence counts from the stage: delivery off, nothing issued, the unit is busy");
+    enable = 1'b0;
+    base = eq_wr;
+    stage_frame(64'd802, 8'd0, 16'd0, 16'd1024);           // unit 2
+    stage_frame(64'd802, 8'd1, 16'd0, 16'd1024);
+    settle(8);
+    check(eq_wr == base, "W11 nothing is issued while disabled");
+    check(unit_idle[2] == 1'b0, "W11 unit 2 must be busy: two of its frames are staged");
+    check(unit_idle[0] && unit_idle[1] && unit_idle[3], "W11 the other units are idle");
+    enable = 1'b1;
+    settle(6);
+    complete(base);
+    settle(3);
+    check(unit_idle[2] == 1'b0, "W11 one of the two completed: still busy");
+    complete(base + 1); eq_rd = eq_wr;
+    settle(3);
+    check(unit_idle[2] == 1'b1, "W11 idle once both landed");
+
+    // ============================================================ W12
+    banner("W12 a frame waiting for a tag behind the next round's frames keeps its unit busy");
+    base = eq_wr;
+    stage_frame(64'd900, 8'd0, 16'd0, 16'd1024);           // unit 0: issued and completed
+    settle(6);
+    complete(base); eq_rd = eq_wr;
+    settle(3);
+    check(unit_idle[0] == 1'b1, "W12 round 900's first frame landed");
+    base = eq_wr;
+    for (i = 0; i < TAG_COUNT; i = i + 1) stage_frame(64'd901, 8'd1, i[15:0], 16'd1024);   // every tag
+    stage_frame(64'd900, 8'd2, 16'd0, 16'd1024);           // round 900's last, behind them
+    settle(12);
+    check(eq_wr == base + TAG_COUNT, "W12 round 901 holds every tag");
+    check(hq_wr - hq_rd == 1, "W12 round 900's last frame is still in the stage");
+    check(unit_idle[0] == 1'b0, "W12 round 900's unit must be busy: one of its frames has not even issued");
+    for (i = 0; i < TAG_COUNT; i = i + 1) complete(base + i);   // round 901's only
+    eq_rd = base + TAG_COUNT;
+    settle(6);
+    check(eq_wr == base + TAG_COUNT + 1, "W12 round 900's last frame issued once a tag came back");
+    check(unit_idle[0] == 1'b0, "W12 issued now, not landed: still busy");
+    complete_all;
+    settle(3);
+    check(unit_idle == {UNIT_COUNT{1'b1}}, "W12 every unit idle once everything landed");
+
+    // ============================================================ W13
+    banner("W13 a frame staged and one of the same unit completed on one cycle: the count holds");
+    base = eq_wr;
+    stage_frame(64'd1003, 8'd0, 16'd0, 16'd1024);          // unit 3
+    settle(6);
+    @(negedge clk);
+    stage_frame(64'd1007, 8'd0, 16'd0, 16'd1024);          // unit 3, announced on the edge ...
+    complete(base);                                        // ... that takes this completion
+    eq_rd = base + 1;
+    settle(2);
+    check(unit_idle[3] == 1'b0, "W13 one frame of unit 3 is still out");
+    settle(4);
+    complete_all;
+    settle(3);
+    check(unit_idle[3] == 1'b1, "W13 idle after the second completion");
 
     $display("");
     $display("  tb_synsus_fragment_dma_writer: %0d checks, %0d failures", checks, errors);

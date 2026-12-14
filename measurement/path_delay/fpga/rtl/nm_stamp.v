@@ -2,8 +2,7 @@
 /*
  * nm_stamp - writes when a measurement frame passed this point of the card
  * into the frame (nm_packet.vh), on one of Corundum's Ethernet taps (direct or
- * sync, transmit or receive). nicprobe's np_stamp with nicmeas's match, a
- * 48-bit slot and the slot's valid bit.
+ * sync, transmit or receive).
  *
  * A pass-through with no added latency: tvalid / tready / tlast / tkeep /
  * tuser go straight through, and tdata changes combinationally on one beat of

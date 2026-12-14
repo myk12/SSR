@@ -1,5 +1,5 @@
 /* ===============================================================
- *   fabric_qos_tc: fabric_qos + an IEEE 1588 transparent clock (Synsus, 2026-10-30)
+ *   fabric_qos_tc: fabric_qos + an IEEE 1588 transparent clock (Synsus)
  * ===============================================================
  *
  * fabric_qos (below, unchanged) plus a one-step end-to-end transparent clock
@@ -9,7 +9,7 @@
  * the correction (Sync + Follow_Up for the master-to-slave delay, the
  * Delay_Req's, copied into the Delay_Resp, for the other way). A Sync that
  * waited 100 us behind a burst then measures as if it had not waited.
- * Why (the PTP runs under incast of 2026-10-29): with PTP in a shared queue, a Sync
+ * Why: under incast, with PTP in a shared queue, a Sync
  * delayed by a burst reads up to 160 us off, and ptp4l's servo re-estimates
  * the frequency from such readings (clock errors of tens of us for ~0.4 s).
  *
@@ -24,7 +24,7 @@
  * switch. No bridged header: the frame carries the intermediate value from
  * ingress to egress (every copy of a multicast Sync gets its own tx time).
  * t_tc (ingress) and t_tc_eg (egress) select the messages, by messageType;
- * both are filled or both empty (apply_qos.py, QOS_MODE word `tc`). Empty,
+ * the control plane fills both or neither (QOS_MODE word `tc`). Empty,
  * the program is fabric_qos (not in this release; t_tc and t_tc_eg
  * are what this file adds to it).
  *
@@ -35,19 +35,18 @@
  * destination port. Empty, it changes nothing: every packet uses queue 0, as
  * in fabric_basic ("shared queue"). With an entry for a protocol's traffic
  * (e.g. ethertype 0x88B5, Synsus) to a queue the traffic manager serves at strict
- * priority (bfrt tm.queue.sched_cfg, set by apply_qos.py), that traffic never
+ * priority (bfrt tm.queue.sched_cfg, set by the control plane), that traffic never
  * waits behind other traffic in the same egress port. Built for Synsus's
  * cross-traffic experiment.
  *
  * A second table, t_xdrop in the egress pipeline, drops frames after the
- * traffic manager has scheduled them (empty: drops nothing). It was meant to let
- * cross traffic share a NIC port's egress queue without reaching the NIC, and
- * it does NOT do that (measured 2026-10-16): a frame dropped in egress takes no
- * wire time, so the traffic manager dequeues such frames as fast as they arrive
- * and the queue never builds (300 Gb/s into a 100 Gb/s port: watermark 0-2
- * cells; delivered, 40272). The experiment now delivers the cross traffic to
- * the NIC (whose Synsus app drops host frames it cannot pass on, rev108) and leaves
- * t_xdrop empty; the table stays for that record.
+ * traffic manager has scheduled them (empty: drops nothing). It does NOT let
+ * cross traffic share a NIC port's egress queue without reaching the NIC: a
+ * frame dropped in egress takes no wire time, so the traffic manager dequeues
+ * such frames as fast as they arrive and the queue never builds (300 Gb/s into
+ * a 100 Gb/s port: watermark 0-2 cells). The cross-traffic experiment therefore
+ * delivers the cross traffic to the NIC (whose Synsus app drops host frames it
+ * cannot pass on) and leaves t_xdrop empty.
  *
  * ---- fabric_basic's header ----
  *
@@ -325,8 +324,8 @@ control Egress(
     /* the transparent clock's second half: correctionField leaves the frame and the egress MAC
        re-inserts it as updated_cf + its tx time (whole ns) at frame byte 22 = 14 (Ethernet) + 8
        (correctionField's offset in the PTP header). The MAC also patches a UDP checksum, 2 bytes at
-       cksum_off, and 0 does NOT turn that off (2026-10-30: offset 0 rewrote the Syncs' destination MAC
-       01:1b:19.. -> fd:f9:19..); PTP over Ethernet has no checksum, so apply_qos.py points it at PTP header
+       cksum_off, and 0 does NOT turn that off (offset 0 rewrites the Syncs' destination MAC,
+       01:1b:19.. -> fd:f9:19..); PTP over Ethernet has no checksum, so the control plane points it at PTP header
        bytes 16..17 (frame 30), reserved (messageTypeSpecific in 1588-2019) and ignored by ptp4l */
     action tc_egress(bit<8> cksum_off) {
         eg_intr_md_for_oport.update_delay_on_tx = 1;

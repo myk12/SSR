@@ -24,9 +24,9 @@
  *                           at an 8-byte-aligned offset (SYNSUS_DLV_SIZE), as many
  *                           as fit in cap; it waits only for the first.
  *                           Our own committed pieces are in it too (LOCAL
- *                           DELIVERY, docs/local_delivery.md): copied from the
- *                           proposal ring, where the NIC read them, not from
- *                           the payload ring, which never holds them.
+ *                           DELIVERY): copied from the proposal ring, where the
+ *                           NIC read them, not from the payload ring, which
+ *                           never holds them.
  *                           An event record (HALT / LEAVE / JOIN,
  *                           record[SYNSUS_VERDICT_OFF_KIND] != 0) comes back the
  *                           same way; a halt's frag_count is its row, not
@@ -43,12 +43,14 @@
  *     the doorbell with one 32-bit store to the mapped PROP_PRODUCER register,
  *     polls the verdict ring's seq field and reads pages in place - and its
  *     own committed pieces in the proposal ring, where it wrote them; an entry
- *     is its own again only once its round is decided (docs/local_delivery.md).
+ *     is its own again only once its round is decided. The register page must
+ *     be mapped MAP_SHARED; it is unmapped when the device goes away.
  *
  * Both paths share the driver's rings. The kernel path keeps its own cursor
  * into the verdict ring; a zero-copy application keeps its own. Nothing in the
- * hardware is "consumed", records simply age out after 2^ver_depth_log2
- * records, and pages after 2^pay_depth_log2 rounds (usually first), so the two may coexist, but a process should pick one.
+ * hardware is "consumed": records age out after 2^ver_depth_log2 records, and
+ * pages after 2^pay_depth_log2 rounds (usually first). The two may coexist, but
+ * a process should pick one.
  *
  * Every multi-byte field IN THE RINGS is big-endian (the wire and record
  * formats, rtl/synsus_packet.vh and rtl/synsus_verdict.vh). Every field in the
@@ -84,9 +86,9 @@ struct synsus_info {
 	__u32 regs_bytes;           /* 4096 */
 	__u32 pipe_depth;           /* D as configured (CFG_PIPE_DEPTH): R is decided at R+D's deadline */
 	__u64 round_offset;         /* O as configured: the time of round r starts at (r - O) * round_ns */
-	/* the bitstream's constants that synsusd's derivation of the round needs
-	 * (the BUILD and LIMITS registers) */
-	__u32 settle_ns;            /* the presence tracker's settle after the last arrival */
+	/* the bitstream's constants that the control plane's derivation of the
+	 * round needs (the BUILD and LIMITS registers) */
+	__u32 ack_freeze_ns;        /* round cur - D's counts freeze this long before x */
 	__u32 eval_settle_cycles;   /* from the control deadline to the evaluation */
 	__u32 clk_mhz;
 	__u32 line_rate_gbps;
@@ -94,21 +96,22 @@ struct synsus_info {
 	__u32 region_pages;         /* the ceiling on frags_per_round (LIMITS: the largest region's pages) */
 	__u32 prop_slots;
 	/* how far CONFIGURE may cut the rings (LIMITS2, and the proposal ring as
-	 * allocated): docs/rev104.md section 2 */
+	 * allocated) */
 	__u32 region_shift_max;
 	__u32 pay_depth_log2_max;
 	__u32 prop_depth_log2_max;
 	__u32 pipe_depth_max;       /* LIMITS2: the deepest pipeline the bitstream supports (3) */
-	__u32 node_count_max;       /* LIMITS2: the most nodes the bitstream serves (RB 0xA00) */
+	__u32 node_count_max;       /* LIMITS2: the most nodes the bitstream serves */
 };
 
 /*
- * The cluster and the round, as final numbers. synsusd derives them from
- * synsus.cfg and synsus_info's build constants (the FPGA derives nothing); the
- * driver writes them into the 0x040 block with the core disabled, cuts the
- * rings it allocated at probe as the geometry says (it refuses one that does
- * not fit: -EINVAL), and re-reads the identity. Nothing is reallocated: an
- * mmap()ed ring stays valid. Before the first ACTIVATE of a run; never while
+ * The cluster and the round, as final numbers. The control plane derives them
+ * from its configuration and synsus_info's build constants (the FPGA derives
+ * nothing); the driver writes them into the 0x040 block with the core
+ * disabled, cuts the rings it allocated at probe as the geometry says (it
+ * refuses one that does not fit: -EINVAL), and re-reads the identity. Nothing
+ * is reallocated: an mmap()ed ring stays valid, but every proposal-ring entry
+ * not yet decided is dropped. Before the first ACTIVATE of a run; never while
  * one is in progress.
  */
 struct synsus_config {
@@ -120,34 +123,34 @@ struct synsus_config {
 	__u32 round_ns;
 	__u32 rounds_per_sec;       /* 1e9 / round_ns, which must divide */
 	__u32 tx_start_ns;          /* our control frame leaves here: x, any offset; round cur - D's
-				     * counts freeze at x - settle (docs/pipeline.md) */
+				     * counts freeze at x - ack_freeze */
 	__u32 ctrl_deadline_ns;     /* peers' control frames in by; R is decided here in R+D */
 	__u32 pay_cutoff_ns;        /* no fragment starts at or after */
 	__u32 pace_period;          /* cycles from one fragment's start to the next one's */
-	__u32 pay_gap;              /* cycles from our control frame to our first fragment */
+	__u32 pay_start_ns;         /* our fragments after the control frame start from: x + the skew gap */
 	__u32 frags_per_round;      /* <= region_pages */
 	__u32 probe;                /* 1: stamp the latency probe into every fragment's payload */
-	/* the rings' geometry for this round length (docs/rev104.md 2) */
+	/* the rings' geometry for this round length */
 	__u32 region_shift;         /* log2 bytes of one (round, node) region: >= frags_per_round pages */
 	__u32 pay_depth_log2;       /* payload ring: 2^n rounds; 2^n * N * region <= pay_ring_bytes */
 	__u32 prop_depth_log2;      /* proposal ring: 2^n entries <= 2^prop_depth_log2_max */
-	__u32 pipe_depth;           /* D, 1..pipe_depth_max: R decided at R+D's deadline (docs/pipeline.md) */
+	__u32 pipe_depth;           /* D, 1..pipe_depth_max: R decided at R+D's deadline */
 	__u32 pay_pre_end_ns;       /* fragments may also start before our control frame, in [16, this);
-				     * 0 = only after it (rev107: the control frame mid-round) */
+				     * 0 = only after it */
 	__u32 pad2;
-	__u64 round_offset;         /* O: round_id = PHC ns / round_ns + O (docs/run_timebase.md 6);
-				     * 0 = the absolute mapping; changes only with the round length */
+	__u64 round_offset;         /* O: round_id = PHC ns / round_ns + O; 0 = the absolute
+				     * mapping; changes only with the round length */
 };
 
 struct synsus_activate {
-	__u32 run_id;               /* the low 32 bits of the control plane's run id (PHC us << 4 | proposer, docs/run_timebase.md 10): tested for equality only, repeats every 268 s */
+	__u32 run_id;               /* the low 32 bits of the control plane's run id: tested for equality only */
 	__u32 membership;           /* bitmap of nodes */
 	__u64 effective_round;      /* join at the first boundary >= this; 0 = now + rounds_ahead
 				     * (the driver enables the core first: a disabled core's
 				     * CUR_ROUND reads 0). Refused with -ETIME unless it is at
 				     * least D+2 rounds ahead: the D rounds before it must carry
-				     * no payload (count_ack.md 12, docs/pipeline.md), so the
-				     * activation has to be pending before the first opens */
+				     * no payload, so the activation has to be pending before
+				     * the first of them opens */
 	__u32 rounds_ahead;         /* used when effective_round is 0 */
 	__u32 reserved;
 };
@@ -166,27 +169,25 @@ struct synsus_status {
 	__u32 halt_witness;
 	__u32 halt_membership;
 	__u32 halt_sound_set;       /* [7:0] produced, [15:8] before */
-	__u32 fault;
 	__u32 prop_status;
 	__u32 prop_producer;
 	__u32 prop_consumer;
 	__u32 dlv_status;
 	__u64 seq;                  /* the next verdict record's seq */
-	/* the latency probes (SYNSUS_REG_TX_CTRL_TOD_LO ..): the ns of a ToD of the
-	 * PHC (sec << 32 | ns until RB 0xA00; the upper half is 0 now), control
-	 * frames only; 0 until one has been seen */
-	__u64 tx_ctrl_tod;          /* our last control frame left the tx engine */
-	__u64 tx_mac_tod;           /* the MAC finished sending our last frame */
-	__u64 rx_mac_tod[8];        /* the MAC finished receiving peer k's last control frame */
-	__u64 rx_ladder_tod[8];     /* it reached the receive ladder */
+	/* the latency probes (SYNSUS_REG_TX_CTRL_TOD_LO ..): the ns field of a ToD
+	 * of the PHC, control frames only; 0 until one has been seen */
+	__u32 tx_ctrl_tod;          /* our last control frame left the tx engine */
+	__u32 tx_mac_tod;           /* the MAC finished sending it */
+	__u32 rx_mac_tod[8];        /* the MAC finished receiving peer k's last control frame */
+	__u32 rx_ladder_tod[8];     /* it reached the receive ladder */
 	/* our ack vector about HALT_ROUND, or the round before it for a time fault (node k at [8k +: 8]), with
 	 * halt_sound_set[15:8] the row the control plane's recovery reads */
 	__u64 halt_self_ack;
 };
 
-/* SYNSUS_REG_ROUND_COUNT_LO (0x400) .. SYNSUS_REG_VERDICT_STALE (0x534), one word each. */
+/* SYNSUS_REG_ROUND_COUNT_LO (0x400) .. SYNSUS_REG_VERDICT_OVERFLOW (0x530), one word each. */
 #define SYNSUS_COUNTERS_BASE       0x400
-#define SYNSUS_COUNTERS_WORDS      78
+#define SYNSUS_COUNTERS_WORDS      77
 struct synsus_counters {
 	__u32 w[SYNSUS_COUNTERS_WORDS];
 };
@@ -194,10 +195,10 @@ struct synsus_counters {
 
 /*
  * What read() returns: this header, then payload. node_off[k] / node_len[k]
- * locate node k's committed bytes after the header (the pages' payloads
- * concatenated, each cut at the length its frame header carried). Our own
- * node's are the committed proposal-ring entries own_first .. + frag_count[self]
- * - 1, a whole piece (960 B) each: an entry is sent whole, zero-padded.
+ * locate node k's committed bytes after the header: frag_count[k] whole pieces
+ * of SYNSUS_PROPOSAL_PIECE_BYTES (zero-padded as they were proposed), the
+ * pages' payloads concatenated. Our own node's are the committed proposal-ring
+ * entries own_first .. + frag_count[self] - 1.
  * own_sent[]: a commit, own_sent[0] = frag_count[self]; a HALT / LEAVE, the
  * entries each of rounds U .. U+3 sent (their bytes are ours in this delivery,
  * in that order); an OUTCOME, own_sent[0] = what its round sent and
@@ -230,9 +231,9 @@ struct synsus_delivery {
 #define SYNSUS_IOC_DISABLE         _IO(SYNSUS_IOC_MAGIC, 0x04)     /* enable off, then wait until the run ends at the next boundary (-ETIMEDOUT after 10 ms) */
 #define SYNSUS_IOC_GET_STATUS      _IOR(SYNSUS_IOC_MAGIC, 0x05, struct synsus_status)
 #define SYNSUS_IOC_GET_COUNTERS    _IOR(SYNSUS_IOC_MAGIC, 0x06, struct synsus_counters)
-#define SYNSUS_IOC_PROP_FLUSH      _IO(SYNSUS_IOC_MAGIC, 0x07)     /* drop every entry not yet on the wire */
+#define SYNSUS_IOC_PROP_FLUSH      _IO(SYNSUS_IOC_MAGIC, 0x07)     /* drop every entry not yet on the wire; they are the
+								    * writer's again once a later record has passed them */
 #define SYNSUS_IOC_PROP_CLEAR_ERR  _IO(SYNSUS_IOC_MAGIC, 0x08)     /* after a failed read: re-read from the failed entry */
-#define SYNSUS_IOC_SET_DELIVERY    _IOW(SYNSUS_IOC_MAGIC, 0x09, __u32)   /* SYNSUS_DLV_CTRL_* bits */
 #define SYNSUS_IOC_RESET_CURSOR    _IO(SYNSUS_IOC_MAGIC, 0x0a)     /* read() continues from the hardware's next seq */
 #define SYNSUS_IOC_ENABLE          _IO(SYNSUS_IOC_MAGIC, 0x0b)     /* timing on, no run: CUR_ROUND follows the PHC */
 #define SYNSUS_IOC_CONFIGURE       _IOW(SYNSUS_IOC_MAGIC, 0x0c, struct synsus_config)   /* the cluster and the round */
@@ -244,10 +245,10 @@ struct synsus_delivery {
 #define SYNSUS_IOC_POST_OUTCOME    _IOW(SYNSUS_IOC_MAGIC, 0x11, struct synsus_outcome)   /* the control plane: a round settled */
 
 /*
- * THE OUTCOME RING (local delivery, docs/local_delivery.md). A HALT or LEAVE
- * leaves up to four rounds this node sent in but never judged; their outcome
- * is the control plane's to find (a peer's commit record, a recovery decision,
- * or a new log). synsusd posts one entry a round (SYNSUS_IOC_POST_OUTCOME); the
+ * THE OUTCOME RING (local delivery). A HALT or LEAVE leaves up to four rounds
+ * this node sent in but never judged; their outcome is the control plane's to
+ * find (a peer's commit record, a recovery decision, or a new log). The
+ * control plane posts one entry a round (SYNSUS_IOC_POST_OUTCOME); the
  * application maps the page (SYNSUS_MMAP_OUTCOME) and polls it like the verdict
  * ring, seq for freshness (slots primed with ~0, seq from 0), or gets each one
  * from read() as an OUTCOME delivery. Our entries own_first .. + committed - 1
@@ -273,15 +274,15 @@ struct synsus_outcome {
 };
 
 /* How write() finds room in the proposal ring. Both stay, so the two kernel
- * paths can be measured side by side (the bench's --mode copy / copyfast):
- *   LAZY       (default) our own producer copy, the consumer register read
- *              only when the ring looks full: a syscall, a copy of up to 960 B
- *              and a posted doorbell per piece (one per batch of k pieces, n = k x
+ * paths can be measured side by side:
+ *   LAZY       (default) our own producer copy and the room from what read()
+ *              has handed over; PROP_STATUS is read only while the ring is
+ *              full. A syscall, a copy of up to 960 B and a posted doorbell
+ *              per piece (one per batch of k pieces, n = k x
  *              SYNSUS_PROPOSAL_PIECE_BYTES).
  *   REG_READS  PROP_PRODUCER, PROP_CONSUMER and PROP_STATUS read on every
- *              call, as write() did until 2026-10-06: three non-posted PCIe
- *              round trips, ~2.5 of its 3.2 us, a single writer capped at
- *              ~290k pieces/s. */
+ *              call: three non-posted PCIe round trips, most of the call's
+ *              cost. One piece a call. */
 #define SYNSUS_TX_MODE_LAZY        0
 #define SYNSUS_TX_MODE_REG_READS   1
 

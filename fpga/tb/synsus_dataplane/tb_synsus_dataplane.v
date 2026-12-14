@@ -20,7 +20,7 @@
  *     - an Ethernet port model that returns one completion per frame
  *     - two peer nodes putting real frames on the receive port: one control
  *       frame and then their fragments, every round. The control frame carries
- *       the peer's ack vector about the round before (docs/count_ack.md),
+ *       the peer's ack vector about the round before,
  *       computed from what the peers sent and what the port monitor saw this
  *       node send - so a peer is trusted exactly when a real one would be
  *
@@ -37,7 +37,11 @@
  *   synsus_csr.v (every register)
  *       identity, geometry, SCRATCH, reset values ... A0, A2
  *       the delivery settings ....................... A1, F1, F2
- *       FAULT stays 0 ............................... B2, C1, E3, the end of the run
+ *   the receive chain's promises (the demux passes
+ *   only Synsus frames; the engine's lengths and
+ *   sof / beats / commit to the stage) ........... D1-D2, E1-E3, and a
+ *                                                    monitor on every cycle
+ *                                                    (section 15)
  *       pages on the data DMA, records on the
  *       control DMA, each read through its path's
  *       own RAM port ................................ C1 (every capture)
@@ -61,7 +65,7 @@
  *       the ring: doorbell, address walk, wrap ...... B2 (every descriptor, continuous)
  *       reads in flight, completing out of order .... B7 (and every read)
  *       entries leave in ring order, beats 1..63 .... B2 (monitor, continuous)
- *       a backlog at the full rate: 5, then 3 ....... B7
+ *       a backlog at the full rate: 5, 5, 5, 1 ...... B7
  *       CONSUMER, in the CSR and the verdict record . B2, C1, G1
  *       a read that fails: stop, rewind, re-read .... G1, G2
  *       flush of posted-but-unread entries .......... G3
@@ -95,7 +99,7 @@
  *       a late control frame ........................ E10
  *       payload while halted ........................ H2
  *
- *   synsus_fragment_stage.v / synsus_fragment_dma_writer.v / synsus_dma_tag_pool.v
+ *   synsus_fragment_stage.v / synsus_fragment_dma_writer.v
  *       a frame becomes one page, header on top ..... C1
  *       host address = base + region + page ......... C1
  *       ... for 280 rounds, across the ring wrap .... I1
@@ -108,7 +112,7 @@
  *       a peer that sends nothing counts 0 .......... C2
  *       a peer short one fragment: its prefix ....... H1
  *       no late fragments over a long run ........... I1
- *       a round evicted before its record: stale .... I2
+ *       a round evicted before its record: counts kept I2
  *
  *   synsus_verdict_dma_writer.v
  *       one record per decision, every field ........ C1
@@ -137,7 +141,7 @@
  * ============================================================================
  * NEGATIVE CONTROLS (edit the RTL, never this file)
  * ============================================================================
- *   (re-run on the AU200 geometry, SYNSUS_TB_SOAK_ROUNDS=12; the counts are from that run)
+ *   (run on the AU200 geometry, SYNSUS_TB_SOAK_ROUNDS=12; the counts are from that run)
  *   synsus_verdict_dma_writer: fence_open = 1'b1                   12 errors: F3, and the
  *                                                           engine's own fence check
  *   synsus_presence_tracker: count a fragment whatever its index   ... C2/E11: an injected
@@ -147,9 +151,15 @@
  *   synsus_rx_engine: drop the ack rung (hdr_ack_ok = 1)       E14, H1
  *   synsus_fragment_dma_writer: drop "+ page_off" from host_addr    95 errors: every page after
  *                                                           frag 0 lands on frag 0
- *   synsus_dataplane: the verdict writer's status valid from   2 errors: I2 - a page's
- *   the data DMA, not the control DMA                       completion ends the record
- *                                                           early, the stale count is off
+ *   synsus_dataplane: the verdict writer's status valid from   14 errors: a page's
+ *   the data DMA, not the control DMA                       completion ends a record
+ *                                                           early - SEQ off by one, I2's
+ *                                                           queue, a lost HALT record,
+ *                                                           records offered with pages
+ *                                                           in flight
+ *   synsus_verdict_dma_writer: a commit's counts read when    2 errors: I2 - counts 0 0
+ *   its record is built (o_q_round_id = head_round)          once the tracker dropped
+ *                                                           the round; last_frag_ts 0
  *   synsus_dataplane: tracker fed rx_pl_commit, not o_staged   3 errors: H4 - the node
  *                                                           keeps running on frames
  *                                                           it dropped
@@ -159,15 +169,9 @@
  *                                                           missed, and the peer
  *                                                           leaves the sound set
  *   synsus_proposal_buffer: a RAM command only when the pipeline   B7: fewer than 5 in the
- *   is empty (the old one-beat-at-a-time readout)           round, gaps - the defect
- *                                                           the ring fixed
+ *   is empty (a one-beat-at-a-time readout)                 round, gaps
  *   synsus_tx_engine: no first-beat load at admission           B7: a one-cycle gap after
  *   (drop pay_accepted from payload_space)                  every header (monitor)
- *   synsus_tx_engine: pay_run_reg not cleared at the cutoff    B6: a fragment admitted at
- *                                                           the boundary carries the
- *                                                           round that just ended; the
- *                                                           peers disagree, the node
- *                                                           halts
  *   synsus_proposal_dma_reader: one read in flight                 B7: 3 then 5, not 5 then 3
  *   synsus_proposal_dma_reader: flush leaves CONSUMER              G3
  *   synsus_dataplane: .i_prop_consumer(32'd0)                  C1
@@ -184,11 +188,14 @@
  *   synsus_dataplane: Synsus lane fixed at 0 (node1 build,        9 errors: the lane monitor,
  *   SYNSUS_IF = 1)                                             and no Synsus traffic at all
  *   synsus_tx_mux: completion is Synsus's on tag bit 15           218 errors: Synsus completions
- *   (the old rule)                                          leak, host ones are eaten
- *   synsus_rx_demux: every frame is Synsus's (is_synsus_first = 1)   27 errors: D1, D2 and the
- *                                                           ladder counts, and FAULT
- *                                                           (RX_FOREIGN) at E3 and at
- *                                                           the end of the run
+ *                                                           leak, host ones are eaten
+ *   synsus_tx_mux: every Synsus completion to the probe            1 error: K1, TX_MAC_TOD takes
+ *   (cpl_is_ctrl = cpl_is_synsus)                           the fragments' completions
+ *   synsus_tx_engine: tag bit 0 never set                    583 errors: every control
+ *                                                           frame's tag (port monitor)
+ *   synsus_rx_demux: every frame is Synsus's (is_synsus_first = 1)   62 errors: D1, D2, the
+ *                                                           ladder counts and the
+ *                                                           receive-contract monitor
  *
  * BUILD KNOBS
  *   -DSYNSUS_TB_NODE_ID=k        the RTL plays node k (0, 1 or 2); every peer id
@@ -201,7 +208,7 @@
  *
  * GEOMETRY: the AU200 build's - two interfaces, a DMA RAM row of two 512-bit
  * segments (two beats a row), 13-bit app DMA tags, a 1-bit ram_sel, 48-bit
- * interface timestamps, a 96-bit ToD. docs/au200_parameters.md.
+ * interface timestamps, a 96-bit ToD.
  */
 
 module tb_synsus_dataplane;
@@ -244,7 +251,7 @@ localparam integer WINDOW_WAIT_MAX = 32;
 // AXI-Stream related configuration.
 localparam integer AXIS_DATA_WIDTH = 512;
 localparam integer AXIS_KEEP_WIDTH = AXIS_DATA_WIDTH/8;
-// Every width below is the AU200 build's (docs/au200_parameters.md).
+// Every width below is the AU200 build's.
 localparam integer TX_TAG_WIDTH    = 16;
 localparam integer AXIS_TX_USER_WIDTH = TX_TAG_WIDTH + 1;   // 17
 // The interface timestamps: 48-bit relative time on the AU200. The core's
@@ -328,7 +335,7 @@ localparam [63:0] VERDICT_BASE = 64'h0000_000A_0000_0000;   // the verdict ring
 
 localparam [15:0] SYNSUS_ETHERTYPE_TB = 16'h88B5;   // -> synsus_rx_engine
 localparam [15:0] DMA_ETHERTYPE_TB = 16'h88B6;   // -> the host
-localparam [15:0] JUNK_ETHERTYPE   = 16'h0800;   // -> the host too, now
+localparam [15:0] JUNK_ETHERTYPE   = 16'h0800;   // -> the host too
 
 localparam [47:0] BCAST_MAC = 48'hFF_FF_FF_FF_FF_FF;
 
@@ -354,13 +361,10 @@ localparam [31:0] RUN_ID_H = 32'h0000_007E;   // the healthy run H6 leaves behin
 localparam [23:0] REG_TYPE             = 24'h000;
 localparam [23:0] REG_VERSION          = 24'h004;
 localparam [23:0] REG_SCRATCH          = 24'h00C;
-localparam [23:0] REG_NODE             = 24'h010;
-localparam [23:0] REG_ROUND_NS         = 24'h014;
-localparam [23:0] REG_GEOMETRY         = 24'h018;
 localparam [23:0] REG_PAGE_BYTES       = 24'h01C;
-localparam [23:0] REG_FAULT            = 24'h020;
 localparam [23:0] REG_BUILD            = 24'h024;
 localparam [23:0] REG_LIMITS           = 24'h028;
+localparam [23:0] REG_VERDICT_DEPTH    = 24'h030;
 localparam [23:0] REG_CFG_NODE         = 24'h040;
 localparam [23:0] REG_CFG_QUORUM       = 24'h044;
 localparam [23:0] REG_CFG_SRC_MAC_LO   = 24'h048;
@@ -371,7 +375,7 @@ localparam [23:0] REG_CFG_TX_START_NS  = 24'h058;
 localparam [23:0] REG_CFG_CTRL_DEADLINE_NS = 24'h05C;
 localparam [23:0] REG_CFG_PAY_CUTOFF_NS = 24'h060;
 localparam [23:0] REG_CFG_PACE_GAP     = 24'h064;
-localparam [23:0] REG_CFG_PAY_GAP      = 24'h068;
+localparam [23:0] REG_CFG_PAY_START_NS = 24'h068;
 localparam [23:0] REG_CFG_FRAGS_PER_ROUND = 24'h06C;
 localparam [23:0] REG_CFG_PROBE           = 24'h070;
 
@@ -449,7 +453,6 @@ localparam [23:0] REG_TX_CTRL_FRAMES   = 24'h440;
 localparam [23:0] REG_TX_PAY_FRAMES    = 24'h444;
 localparam [23:0] REG_TX_EMPTY         = 24'h448;
 localparam [23:0] REG_TX_OVERRUN       = 24'h44C;
-localparam [23:0] REG_TX_MISSED        = 24'h450;
 localparam [23:0] REG_TX_HOST_FRAMES   = 24'h454;
 localparam [23:0] REG_RX_FRAMES        = 24'h480;
 localparam [23:0] REG_RX_ACCEPT        = 24'h484;
@@ -461,7 +464,6 @@ localparam [23:0] REG_RX_MEMBER_DROP   = 24'h498;
 localparam [23:0] REG_RX_SOUND_DROP    = 24'h49C;
 localparam [23:0] REG_RX_RUN_DROP      = 24'h4A0;
 localparam [23:0] REG_RX_ROUND_DROP    = 24'h4A4;
-localparam [23:0] REG_RX_STALL         = 24'h4A8;
 localparam [23:0] REG_RX_HOST_FRAMES   = 24'h4AC;
 localparam [23:0] REG_RX_ACK_DISAGREE  = 24'h4B0;
 localparam [23:0] REG_PROP_READS       = 24'h4C0;
@@ -470,15 +472,9 @@ localparam [23:0] REG_STAGE_PUSH       = 24'h500;
 localparam [23:0] REG_STAGE_FULL       = 24'h504;
 localparam [23:0] REG_PAY_DESC         = 24'h508;
 localparam [23:0] REG_PAY_CPL          = 24'h50C;
-localparam [23:0] REG_PAY_ERR          = 24'h510;
 localparam [23:0] REG_PAY_STARVE       = 24'h514;
 localparam [23:0] REG_PRES_LATE        = 24'h51C;
-localparam [23:0] REG_PRES_ERR         = 24'h520;
-localparam [23:0] REG_PRES_ERR_MISS    = 24'h524;
-localparam [23:0] REG_VERDICT_RECORDS  = 24'h528;
-localparam [23:0] REG_VERDICT_ERR      = 24'h52C;
 localparam [23:0] REG_VERDICT_OVERFLOW = 24'h530;
-localparam [23:0] REG_VERDICT_STALE    = 24'h534;
 
 localparam [31:0] PROP_CTRL_ENABLE      = 32'h0000_0001;
 localparam [31:0] PROP_CTRL_FLUSH       = 32'h0000_0002;
@@ -944,7 +940,6 @@ synsus_dataplane #(
     .RAM_ADDR_WIDTH(RAM_ADDR_WIDTH),
     .RAM_SEG_COUNT(RAM_SEG_COUNT),
     .RAM_SEG_DATA_WIDTH(RAM_SEG_DATA_WIDTH),
-    .RAM_BUFF_SLOT_BYTES(SLOT_BYTES),
     .RAM_BUFF_SLOT_COUNT(SLOT_COUNT),
     .AXIS_IF_DATA_WIDTH(AXIS_DATA_WIDTH),
     .AXIS_IF_TX_ID_WIDTH(AXIS_TX_ID_WIDTH),
@@ -955,7 +950,7 @@ synsus_dataplane #(
     .AXIS_IF_RX_USER_WIDTH(AXIS_RX_USER_WIDTH),
     .P_NODE_ID(NODE_ID),
     .P_NODE_COUNT(NODE_COUNT),
-    .P_SLOT_DURATION_NS(ROUND_LENGTH_NS),
+    .P_ROUND_NS(ROUND_LENGTH_NS),
     .P_CTRL_DEADLINE_NS(CTRL_PERIOD_NS),
     .P_FRAGS_PER_ROUND(FRAGS_PER_ROUND),
     .P_PAY_SLOT_COUNT(PAY_SLOT_COUNT),
@@ -1318,6 +1313,9 @@ integer cpl_head = 0, cpl_tail = 0;
 
 reg [PTP_TS_WIDTH-1:0] last_synsus_cpl_ts_model = {PTP_TS_WIDTH{1'b0}};
 integer synsus_cpl_model_count = 0;
+integer ctrl_cpl_model_count = 0;     // ... of which our control frames' (tag bit 0)
+integer ctrl_cpl_probe_count = 0;     // completions synsus_probe took for TX_MAC_TOD
+always @(posedge clk) if (!rst && dut.ctrl_cpl_pulse) ctrl_cpl_probe_count = ctrl_cpl_probe_count + 1;
 integer host_cpl_model_count = 0;
 
 always @(posedge clk) if (!rst && port_tx_tvalid && port_tx_tready && port_tx_tlast) begin
@@ -1334,9 +1332,10 @@ initial begin : port_cpl_driver
             port_cpl_tag   = cpl_q_tag[cpl_head % CPL_DEPTH];
             port_cpl_ts    = cpl_q_ts [cpl_head % CPL_DEPTH];
             port_cpl_valid = 1'b1;
-            if (port_cpl_tag == SYNSUS_TX_CPL_TAG) begin
+            if (port_cpl_tag[TX_TAG_WIDTH-1:1] == SYNSUS_TX_CPL_TAG[TX_TAG_WIDTH-1:1]) begin
                 last_synsus_cpl_ts_model = port_cpl_ts;
                 synsus_cpl_model_count   = synsus_cpl_model_count + 1;
+                if (port_cpl_tag[0]) ctrl_cpl_model_count = ctrl_cpl_model_count + 1;
             end else begin
                 host_cpl_model_count  = host_cpl_model_count + 1;
             end
@@ -1369,6 +1368,15 @@ end
 reg [AXIS_DATA_WIDTH-1:0] seen = {AXIS_DATA_WIDTH{1'b0}};
 integer synsus_frames = 0, synsus_payload_frames = 0, synsus_ctrl_frames = 0, synsus_payload_beats = 0;
 integer synsus_empty_ctrl = 0;
+// The count TX_EMPTY keeps: a round whose control frame we sent ended, at the
+// next boundary, with no fragment of ours sent since its own boundary.
+reg     emp_had_ctrl = 1'b0;
+integer emp_frags    = 0;
+always @(posedge clk) if (!rst && dut.round_start_pulse) begin
+    if (emp_had_ctrl && emp_frags == 0) synsus_empty_ctrl = synsus_empty_ctrl + 1;
+    emp_had_ctrl = 1'b0;
+    emp_frags    = 0;
+end
 integer host_frames_out = 0;
 integer beat_in_frame = 0;
 integer cur_entry = -1, cur_host = -1;
@@ -1385,7 +1393,7 @@ integer    synsus_tx_bubbles = 0;         // cycles a Synsus frame had no beat m
 event      ev_ctrl_frame;              // a control frame just went out (B7, B8)
 reg [63:0] ctrl_ack;
 
-// LOCAL DELIVERY (synsus_own_log, docs/local_delivery.md): which proposal-ring
+// LOCAL DELIVERY (synsus_own_log): which proposal-ring
 // entries each round of ours sent, as seen on the wire - the next entry when
 // the round's control frame went out (= own_first: no fragment of ours starts
 // between a boundary and our control frame) and how many went out after it.
@@ -1422,7 +1430,7 @@ always @(posedge clk) begin
     end
     if (!rst && port_tx_tvalid && port_tx_tready) begin
         if (beat_in_frame == 0) begin
-            frame_is_synsus = (port_tx_tuser[TX_TAG_WIDTH:1] == SYNSUS_TX_CPL_TAG);
+            frame_is_synsus = (port_tx_tuser[TX_TAG_WIDTH:2] == SYNSUS_TX_CPL_TAG[TX_TAG_WIDTH-1:1]);
             seen = port_tx_tdata;
 
             if (frame_is_synsus) begin
@@ -1430,6 +1438,8 @@ always @(posedge clk) begin
                 frame_len_reg = rd16(SYNSUS_OFF_LENGTH);
                 frame_idx_reg = rd16(SYNSUS_OFF_FRAG_IDX);
                 frame_is_ctrl = (seen[SYNSUS_OFF_KIND*8 +: 8] == SYNSUS_KIND_CTRL);
+                check(port_tx_tuser[1] == frame_is_ctrl,
+                      "the transmit tag's bit 0 must say control frame on control frames only");
 
                 check(port_tx_tkeep == {AXIS_KEEP_WIDTH{1'b1}}, "a Synsus header beat is full");
                 check(port_tx_tuser[0] === 1'b0, "Synsus frames must not be marked bad");
@@ -1443,9 +1453,8 @@ always @(posedge clk) begin
                 check(rd32(SYNSUS_OFF_RUN_ID) == dut.core_tx_run_id, "run_id must match the core");
                 check(seen[SYNSUS_OFF_RESERVED*8 +: (SYNSUS_OFF_PAYLOAD-SYNSUS_OFF_RESERVED)*8] == 0,
                       "header padding must be zero");
-                check(seen[34*8 +: 16] == 16'd0, "the retired frag_count bytes must be zero");
-                // Byte 15 is reserved since rev111 (it carried our sound set):
-                // zero on every frame (count_ack.md section 13).
+                check(seen[34*8 +: 16] == 16'd0, "reserved bytes 34..35 must be zero");
+                // Byte 15 is reserved: zero on every frame.
                 check(seen[SYNSUS_OFF_SOUND_SET*8 +: 8] == 8'd0, "byte 15 is reserved: zero on every frame");
 
                 if (frame_is_ctrl) begin
@@ -1454,18 +1463,17 @@ always @(posedge clk) begin
                     // ack[self] is what we sent in the round before. Checked
                     // only across consecutive rounds: after a halt the round
                     // before was never ours to report.
-                    // (On the wire a member's entry is 1 + the count,
-                    // count_ack.md section 13.)
+                    // (On the wire a member's entry is 1 + the count.)
                     if (synsus_ctrl_frames > 1 && rd64(SYNSUS_OFF_ROUND_ID) == last_ctrl_round + 64'd1)
                         check(ctrl_ack[NODE_ID*8 +: 8] == frags_this_round[7:0] + 8'd1,
                               $sformatf("round %0d's control frame says we sent %0d in round %0d; %0d went out",
                                         rd64(SYNSUS_OFF_ROUND_ID), ctrl_ack[NODE_ID*8 +: 8], last_ctrl_round, frags_this_round));
                     check(ctrl_ack[63:NODE_COUNT*8] == 0, "ack bytes past the cluster are zero");
-                    // The set is in the vector (count_ack.md section 13): every
+                    // The set is in the vector: every
                     // node outside our sound set in force reads 0 (bottom),
                     // whatever we counted of it, and every member 1 + its
                     // count, never 0. H5 counts fragments of a node just
-                    // dropped; the rev110p dataplane sent that count here.
+                    // dropped: they must not show here.
                     for (k_sa = 0; k_sa < NODE_COUNT; k_sa = k_sa + 1)
                         if (!dut.core_rx_sound_set[k_sa])
                             check(ctrl_ack[k_sa*8 +: 8] == 8'd0,
@@ -1475,8 +1483,7 @@ always @(posedge clk) begin
                             check(ctrl_ack[k_sa*8 +: 8] != 8'd0,
                                   $sformatf("round %0d's control frame says 0 for node %0d, a member of our sound set %02h: a member is never 0",
                                             rd64(SYNSUS_OFF_ROUND_ID), k_sa, dut.core_rx_sound_set));
-                    // The count TX_EMPTY keeps: a round that ended with nothing sent.
-                    if (synsus_ctrl_frames > 1 && frags_this_round == 0) synsus_empty_ctrl = synsus_empty_ctrl + 1;
+                    emp_had_ctrl = 1'b1;
                     last_round_frags = frags_this_round;
                     last_frags_round = last_ctrl_round;
                     frags_this_round = 0;
@@ -1492,6 +1499,7 @@ always @(posedge clk) begin
                 end else begin
                     synsus_payload_frames = synsus_payload_frames + 1;
                     frags_this_round   = frags_this_round + 1;
+                    emp_frags          = emp_frags + 1;
                     check(seen[SYNSUS_OFF_KIND*8 +: 8] == SYNSUS_KIND_PAYLOAD, "kind must be CTRL or PAYLOAD");
                     check(seen[SYNSUS_OFF_ACK*8 +: 64] == 64'd0, "a payload frame carries no ack");
                     check(frame_len_reg == FRAG_BYTES[15:0],
@@ -1692,9 +1700,9 @@ endtask
 // A peer's control frame: one beat, carrying its ack vector. A healthy peer
 // believes the sound set we believe (both drop whoever failed the same
 // evaluation); peer_sound_xor makes one that does not, and model_ack zeroes the
-// peer's vector by the set it believes. The peers still write that set into
-// byte 15, which the RTL no longer reads (count_ack.md section 13): every frame
-// of the bench checks that it is ignored.
+// peer's vector by the set it believes. The peers also write that set into the
+// reserved byte 15, which nothing may read: every frame of the bench checks
+// that it is ignored.
 task send_peer_ctrl(input integer node, input [63:0] round, input [31:0] run,
                     input [63:0] ack);
 begin
@@ -1726,7 +1734,7 @@ integer   pr_i;
 initial for (pr_i = 0; pr_i < 8; pr_i = pr_i + 1) peer_b15_xor[pr_i] = 8'd0;
 initial for (pr_i = 0; pr_i < 8; pr_i = pr_i + 1) begin peer_ack_xor[pr_i] = 64'd0; peer_sound_xor[pr_i] = 8'd0; end
 
-// ---- the peers' view of each round (docs/count_ack.md) ----
+// ---- the peers' view of each round ----
 //   peer_deliv  fragments a peer actually put on the wire: what every other
 //               node - us included - holds of it
 //   peer_claim  fragments the peer believes it sent: its own ack byte. The
@@ -1738,7 +1746,7 @@ integer   peer_claim [0:127];
 initial for (pr_i = 0; pr_i < 128; pr_i = pr_i + 1) begin peer_deliv[pr_i] = 0; peer_claim[pr_i] = 0; end
 initial for (pr_i = 0; pr_i < 16; pr_i = pr_i + 1) dut_frags[pr_i] = 0;
 
-// Peer j's ack vector about round r, as it sends it (count_ack.md section 13):
+// Peer j's ack vector about round r, as it sends it:
 // 0 for every node outside the sound set j believes (ours, XOR
 // peer_sound_xor[j]), and for a member 1 + the count - its own claim, what the
 // other peer delivered, and what the port monitor saw us send. Exactly the
@@ -1773,7 +1781,7 @@ endfunction
 
 // Whether we will find peer j's ack about round r different from ours - the
 // ack rung's verdict, predicted, for the receive counter model (SECTION 17).
-// The whole vectors, as sent, are compared (docs/count_ack.md section 13).
+// The whole vectors, as sent, are compared.
 function peer_disagrees(input integer j, input [63:0] r);
 begin
     peer_disagrees = ((model_ack(j, r) ^ peer_ack_xor[j]) != model_self_ack(r));
@@ -1889,7 +1897,7 @@ always @(posedge clk) begin : peer_driver
         // and is taken on that edge.
         if (inj_req && inj_edge) begin
             while (dut.core_inst.round_offset_ns < CTRL_PERIOD_NS - CLK_PERIOD_NS
-                   && dut.core_inst.state_reg == 2'd2)
+                   && dut.core_inst.o_running)
                 @(posedge clk);
             do_injection;
         end
@@ -1897,7 +1905,7 @@ always @(posedge clk) begin : peer_driver
         // E10: a control frame after the deadline. The peers' own frames have
         // long since gone, so this is the only thing on the wire.
         if (inj_req && inj_late) begin
-            while (dut.rx_ctrl_window_from_core && dut.core_inst.state_reg == 2'd2)
+            while (dut.rx_ctrl_window_from_core && dut.core_inst.o_running)
                 @(posedge clk);
             repeat (4 + inj_late_extra) @(posedge clk);
             do_injection;
@@ -2070,8 +2078,11 @@ integer page_descs = 0, verdict_descs = 0;      // since reset
 integer page_descs_at_mark = 0;                 // tests snapshot these
 integer verdict_descs_at_mark = 0;
 
-// Pages of each round still not completed, by R mod 256. Decoded from the
-// descriptor address, which is the only thing a real engine sees.
+// Pages of each round staged and not yet completed, by (R mod D_HOST) mod 256:
+// counted from the stage, where synsus_presence_tracker counts them and a round
+// may commit them, and handed back by the engine's completion, decoded from
+// the descriptor address. A record offered while a page of its round is
+// anywhere in between is a fence fault.
 integer out_by_ridx [0:255];
 integer snap_out    [0:255];
 integer verdict_fence_faults = 0;
@@ -2125,10 +2136,63 @@ always @(posedge clk) if (!rst && wr_desc_valid && wr_desc_ready) begin
     page_descs = page_descs + 1;
     check(wr_desc_ram_sel == RAM_SEL_PAYLOAD, "a page descriptor selects the staging RAM");
     check(wr_desc_tag >= DMA_TAG_PAY_BASE && wr_desc_tag < DMA_TAG_PAY_BASE + 16'd16,
-          "a page descriptor carries a pool tag");
+          "a page descriptor carries one of the sixteen payload tags");
     check(wr_desc_len == SLOT_BYTES[DMA_LEN_WIDTH-1:0], "a full fragment is one page");
     check(wr_desc_dma_addr[PAGE_SHIFT-1:0] == 0, "a page lands page-aligned");
-    out_by_ridx[addr_ridx(wr_desc_dma_addr) % 256] = out_by_ridx[addr_ridx(wr_desc_dma_addr) % 256] + 1;
+end
+always @(posedge clk) if (!rst && dut.stage_staged)
+    out_by_ridx[(dut.rx_pl_round_id % (64'd1 << HOST_DEPTH_LOG2)) % 256]
+        = out_by_ridx[(dut.rx_pl_round_id % (64'd1 << HOST_DEPTH_LOG2)) % 256] + 1;
+
+// ---- the receive chain's promises, checked where they are relied on ----
+// Neither synsus_rx_engine nor synsus_fragment_stage checks what it is handed
+// (their banners); this monitor does, on every cycle of every test.
+//   synsus_rx_demux -> synsus_rx_engine: every frame's first beat carries
+//   SYNSUS_ETHERTYPE.
+//   synsus_rx_engine -> synsus_fragment_stage: a sof comes with its first
+//   payload beat and a length of 1 .. FRAG_BYTES; a beat comes only inside a
+//   frame; a commit closes the frame, never on a cycle with a beat, after
+//   exactly ceil(length / 64) beats. A frame the engine refuses mid-way gets
+//   no commit, and the next sof starts over.
+// D1-D2 offer the demux other ethertypes and E1-E3 offer the engine frames
+// that break each length rule, so a check either dropped shows up here.
+integer pl_contract_faults = 0;
+reg     pl_open  = 1'b0;
+integer pl_beats = 0;
+integer pl_len   = 0;
+reg     rx_first = 1'b1;          // the next beat into synsus_rx_engine starts a frame
+task pl_fault(input string what);
+begin
+    pl_contract_faults = pl_contract_faults + 1;
+    if (pl_contract_faults <= 10)
+        $display("[%0t] ERROR: receive contract: %0s", $realtime, what);
+end
+endtask
+always @(posedge clk) if (!rst) begin : pl_contract
+    if (dut.axis_cons_rx_tvalid) begin
+        if (rx_first && dut.axis_cons_rx_tdata[12*8 +: 16] !== {SYNSUS_ETHERTYPE[7:0], SYNSUS_ETHERTYPE[15:8]})
+            pl_fault($sformatf("a frame of ethertype %04h reached synsus_rx_engine",
+                               {dut.axis_cons_rx_tdata[12*8 +: 8], dut.axis_cons_rx_tdata[13*8 +: 8]}));
+        rx_first = dut.axis_cons_rx_tlast;
+    end
+    if (dut.rx_pl_sof) begin
+        if (!dut.rx_pl_valid)       pl_fault("sof without its first payload beat");
+        if (dut.rx_pl_len == 16'd0 || dut.rx_pl_len > FRAG_BYTES)
+            pl_fault($sformatf("sof with length %0d", dut.rx_pl_len));
+        pl_open  = 1'b1;
+        pl_len   = dut.rx_pl_len;
+        pl_beats = 1;
+    end else if (dut.rx_pl_valid) begin
+        if (!pl_open)               pl_fault("a payload beat outside a frame");
+        pl_beats = pl_beats + 1;
+    end
+    if (dut.rx_pl_commit) begin
+        if (!pl_open)               pl_fault("a commit outside a frame");
+        if (dut.rx_pl_valid)        pl_fault("a commit on a cycle with a beat");
+        if (pl_beats != (pl_len + 63) / 64)
+            pl_fault($sformatf("commit after %0d beats for length %0d", pl_beats, pl_len));
+        pl_open = 1'b0;
+    end
 end
 
 always @(posedge clk) if (!rst && cwr_desc_valid && cwr_desc_ready) begin
@@ -2260,11 +2324,12 @@ initial begin : write_dma_engine
             own_check_record(e_row);
             // The fence: no page of this record's round may have been
             // outstanding when the descriptor was offered.
+            // (Keyed as out_by_ridx is: the address names R mod D_HOST only.)
             e_rec_round = cb64(e_row, SYNSUSV_OFF_ROUND_ID);
-            if (snap_out[e_rec_round[7:0]] != 0) begin
+            if (snap_out[(e_rec_round % (64'd1 << HOST_DEPTH_LOG2)) % 256] != 0) begin
                 verdict_fence_faults = verdict_fence_faults + 1;
                 check(1'b0, $sformatf("verdict for round %0d was offered with %0d of its pages still in flight",
-                                      e_rec_round, snap_out[e_rec_round[7:0]]));
+                                      e_rec_round, snap_out[(e_rec_round % (64'd1 << HOST_DEPTH_LOG2)) % 256]));
             end
             repeat (dma_latency) @(posedge clk);
             while (cpl_hold) @(posedge clk);
@@ -2382,9 +2447,12 @@ begin
                             row[(SYNSUSV_OFF_EVENT_SENT + k)*8 +: 8], want));
         end
     end else if (kind == SYNSUSV_KIND_JOIN) begin
+        // own_first(E): the next entry when E's control frame went out, or,
+        // if the record lands before it, the next entry now (nothing of E's yet)
         own_event_checks = own_event_checks + 1;
-        check(first == own_next_entry[31:0],
-              $sformatf("JOIN: own_first %0d, the next entry to go is %0d", first, own_next_entry));
+        x = (own_rnd[r % 64] == r) ? own_nx_at[r % 64] : own_next_entry;
+        check(first == x[31:0],
+              $sformatf("JOIN: own_first %0d, E's first entry is %0d", first, x));
     end
 end
 endtask
@@ -2486,8 +2554,7 @@ endtask
 integer inj_parsed   = 0;
 integer inj_accepted = 0;
 
-localparam integer RUNG_FOREIGN   = 0;
-localparam integer RUNG_MALFORMED = 1;
+localparam integer RUNG_MALFORMED = 1;   // 0 was the foreign rung, now synsus_rx_demux's alone
 localparam integer RUNG_WINDOW    = 2;
 localparam integer RUNG_MEMBER    = 3;
 localparam integer RUNG_SOUND     = 4;
@@ -2511,8 +2578,6 @@ begin
                $sformatf("%0s: RX_ACCEPT_COUNT", ctx));
     csr_expect(REG_RX_ACK_DISAGREE, exp_rung[RUNG_ACK] + peer_ctrl_disagree,
                $sformatf("%0s: RX_ACK_DISAGREE", ctx));
-    // RUNG_FOREIGN has no counter: a non-Synsus frame reaching synsus_rx_engine is a
-    // FAULT bit, checked at the end of the run.
     csr_expect(REG_RX_MALFORMED, exp_rung[RUNG_MALFORMED], $sformatf("%0s: RX_MALFORMED_COUNT", ctx));
     csr_expect(REG_RX_WINDOW_DROP,    exp_rung[RUNG_WINDOW],    $sformatf("%0s: RX_WINDOW_DROP", ctx));
     csr_expect(REG_RX_MEMBER_DROP,    exp_rung[RUNG_MEMBER],    $sformatf("%0s: RX_MEMBER_DROP", ctx));
@@ -2575,20 +2640,14 @@ begin
     csr_read(REG_TYPE, rd);
     check(rd == 32'h53535201, $sformatf("TYPE %08h, expected 53535201", rd));
     csr_read(REG_VERSION, rd);
-    check(rd == 32'h00000A00, $sformatf("VERSION %08h, expected 00000A00", rd));
+    check(rd == 32'h00000B00, $sformatf("VERSION %08h, expected 00000B00", rd));
 
     csr_write(REG_SCRATCH, 32'hA5A5_1234);
     csr_read(REG_SCRATCH, rd);
     check(rd == 32'hA5A5_1234, "SCRATCH must read back what was written");
 
-    // What the host is built without and has to read: who it is, how long a
-    // round is, how big a page is.
-    csr_read(REG_NODE, rd);
-    check(rd[7:0] == NODE_ID[7:0] && rd[15:8] == NODE_COUNT[7:0],
-          $sformatf("NODE %08h, expected id %0d count %0d", rd, NODE_ID, NODE_COUNT));
-    csr_expect(REG_ROUND_NS,   ROUND_LENGTH_NS, "ROUND_NS");
+    // What the host is built without and has to read: how big a page is.
     csr_expect(REG_PAGE_BYTES, SLOT_BYTES,      "PAGE_BYTES");
-    csr_expect(REG_FAULT,      32'd0,           "FAULT at reset");
 
     csr_read(REG_DLV_CONTROL, rd);
     check(rd == 32'd0, "delivery CONTROL must reset to 0: nothing is written to the host until told");
@@ -2652,7 +2711,7 @@ begin
     csr_write(REG_CFG_EFF_ROUND_LO, 32'h0000_0100);
     csr_write(REG_CORE_CONTROL,     CORE_CTRL_ACTIVATE);
 
-    wait (dut.core_inst.state_reg == 2'd2);
+    wait (dut.core_inst.o_running);
     wait_rounds(3);
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "the core must not be halted after activation");
@@ -2677,11 +2736,10 @@ begin
     // The driver is built with none of these numbers; it reads them. If they
     // disagree with the bench's own arithmetic then every page check in group
     // C is looking in the wrong place.
-    csr_read(REG_GEOMETRY, rd);
-    check(rd[7:0]   == NODE_COUNT[7:0],        $sformatf("GEOMETRY node_count %0d", rd[7:0]));
-    check(rd[15:8]  == REGION_SHIFT[7:0],      $sformatf("GEOMETRY region_shift %0d, expected %0d", rd[15:8], REGION_SHIFT));
-    check(rd[23:16] == HOST_DEPTH_LOG2[7:0],   $sformatf("GEOMETRY payload depth log2 %0d", rd[23:16]));
-    check(rd[31:24] == VERDICT_DEPTH_LOG2[7:0],$sformatf("GEOMETRY verdict depth log2 %0d", rd[31:24]));
+    csr_read(24'h074, rd);
+    check(rd[4:0]  == REGION_SHIFT[4:0],       $sformatf("CFG_PAY_GEOMETRY region_shift %0d, expected %0d", rd[4:0], REGION_SHIFT));
+    check(rd[12:8] == HOST_DEPTH_LOG2[4:0],    $sformatf("CFG_PAY_GEOMETRY payload depth log2 %0d", rd[12:8]));
+    csr_expect(REG_VERDICT_DEPTH, VERDICT_DEPTH_LOG2, "VERDICT_DEPTH");
     csr_expect(REG_CUR_RUN_ID, RUN_ID_A, "CURRENT_RUN_ID");
     csr_read(REG_CUR_SOUND_SET, rd);
     check(rd[NODE_COUNT-1:0] == 3'b111,
@@ -2753,7 +2811,6 @@ begin
     check(rd + rd2 == synsus_frames, $sformatf("TX_CTRL_FRAMES + TX_PAY_FRAMES = %0d, the monitor saw %0d Synsus frames",
                                             rd + rd2, synsus_frames));
     csr_expect(REG_TX_PAY_FRAMES,  4,          "TX_PAY_FRAMES");
-    csr_expect(REG_FAULT, 32'd0, "FAULT (TX_LEN_MISMATCH and friends)");
 end
 endtask
 
@@ -2764,8 +2821,7 @@ begin
     check(synsus_cpl_model_count > 0, "the port model never returned a Synsus completion");
     check(if_cpl_seen == 0,
           $sformatf("%0d completions reached the interface before any host frame was sent", if_cpl_seen));
-    // (TX_CPL_COUNT / TX_CPL_TS went with RB 0xA00; the stamp's ns reach
-    // TX_MAC_TOD, checked by K1.)
+    // (The completion stamp's ns reach TX_MAC_TOD, checked by K1.)
 end
 endtask
 
@@ -2814,7 +2870,6 @@ begin
 
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "the core must still be running");
-    csr_expect(REG_FAULT, 32'd0, "FAULT (TX_LEN_MISMATCH and friends)");
     check(if_cpl_seen == host_cpl_model_count,
           $sformatf("%0d host completions forwarded, the port returned %0d", if_cpl_seen, host_cpl_model_count));
 end
@@ -2846,7 +2901,6 @@ begin
           $sformatf("%0d host frames were sent under back pressure but never left the port",
                     host_exp_tail - host_exp_head));
     check(host_frames_out == 34, $sformatf("%0d host frames reached the port, expected 34", host_frames_out));
-    csr_expect(REG_FAULT, 32'd0, "FAULT (TX_LEN_MISMATCH and friends)");
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "the core must still be running after back pressure");
 end
@@ -2856,20 +2910,19 @@ task test_B7_proposal_backlog;
     integer per [0:7];
     integer n_rounds, total;
 begin
-    banner("B7  a backlog posted after the cutoff: nothing more that round, then five, then three");
+    banner("B7  a backlog posted after the cutoff: nothing more that round, then 5, 5, 5, 1");
 
     // Eight entries, posted just after this round's transmit cutoff. Nothing
     // may start in this round any more - a fragment started now could land
     // after a peer's boundary - so the round must end with what it had.
-    // The next round then sends FIVE, the full budget, which the old proposal
-    // path could not keep: at a quarter of line rate only three fragments
-    // fitted in a round. The rounds after send the rest, five at a time.
+    // The next round then sends FIVE, the full budget; the rounds after send
+    // the rest, five at a time.
     descs_before  = descs_seen;
     frames_before = synsus_payload_frames;
     entries_armed = SLOT_COUNT;
     @(posedge dut.round_start_pulse);
-    wait (dut.core_tx_pay_open == 1'b1);
-    wait (dut.core_tx_pay_open == 1'b0);                 // the cutoff
+    wait (dut.core_tx_pay_window == 1'b1);
+    wait (dut.core_tx_pay_window == 1'b0);                       // the cutoff
     post(entries_armed);
 
     @(ev_ctrl_frame);                                    // the round we posted in is over
@@ -2890,7 +2943,7 @@ begin
           $sformatf("%0d of %0d backlog descriptors were posted", descs_seen - descs_before, entries_armed));
     // A backlog of SLOT_COUNT entries leaves at the budget, FRAGS_PER_ROUND a
     // round, and the remainder in the last round: 16 entries at 5 a round is
-    // 5, 5, 5, 1 (it was 5 then 3 with 8 slots).
+    // 5, 5, 5, 1 (5 then 3 with 8 slots).
     begin : backlog_shape
         integer want_rounds, k, shape_ok;
         want_rounds = (entries_armed + FRAGS_PER_ROUND - 1) / FRAGS_PER_ROUND;
@@ -2908,7 +2961,6 @@ begin
     check(synsus_tx_bubbles == 0, $sformatf("%0d cycles with a gap inside a Synsus frame", synsus_tx_bubbles));
     check(rd_inflight_max > 1, $sformatf("proposal reads were never in flight together (max %0d)", rd_inflight_max));
     csr_expect(REG_TX_OVERRUN, 32'd0, "TX_OVERRUN_COUNT");
-    csr_expect(REG_TX_MISSED,  32'd0, "TX_MISSED_COUNT");
 end
 endtask
 
@@ -2917,9 +2969,9 @@ task test_B8_posted_mid_round;
 begin
     banner("B8  a proposal posted in the middle of a round goes out in that round");
 
-    // The reason there is no announcement any more (docs/count_ack.md): what
-    // the host posts after this round's control frame is not held for the
-    // next one. A microsecond in, two entries: read in 0.4..1.2 us, then two
+    // What the host posts after this round's control frame is not held for
+    // the next one: the control frame announces nothing about the round's
+    // fragments. A microsecond in, two entries: read in 0.4..1.2 us, then two
     // paced fragments, both well before the cutoff.
     frames_before = synsus_payload_frames;
     @(posedge dut.round_start_pulse);
@@ -2994,21 +3046,16 @@ begin
     // Read in the quiet middle of a round: every frame of the round has
     // arrived and every page of it has been described.
     goto_midround;
-    csr_expect(REG_FAULT,         32'd0, "FAULT: no foreign frame, stage or tag contract broken");
     csr_expect(REG_RX_MALFORMED, 32'd0, "RX_MALFORMED_COUNT");
     csr_expect(REG_RX_ROUND_DROP,     32'd0, "RX_ROUND_DROP");
     csr_expect(REG_RX_CTRL_LATE, 32'd0, "RX_CTRL_LATE");
     csr_expect(REG_RX_CTRL,      peer_ctrl_sent - peer_ctrl_disagree, "RX_CTRL_COUNT");
     csr_expect(REG_RX_ACK_DISAGREE, peer_ctrl_disagree, "RX_ACK_DISAGREE: every peer agreed");
     csr_expect(REG_STAGE_FULL,      32'd0, "STAGE_FULL");
-    csr_expect(REG_PAY_ERR,         32'd0, "PAY_ERR");
     csr_expect(REG_PRES_LATE,       32'd0, "PRES_LATE");
-    csr_expect(REG_VERDICT_STALE,       32'd0, "VERDICT_STALE");
     csr_expect(REG_VERDICT_OVERFLOW,    32'd0, "VERDICT_OVERFLOW");
     csr_read(REG_PAY_DESC, rd);
     check(rd == page_descs, $sformatf("PAY_DESC reads %0d, the engine saw %0d page descriptors", rd, page_descs));
-    csr_read(REG_VERDICT_RECORDS, rd);
-    check(rd == rec_next, $sformatf("VERDICT_RECORDS reads %0d, the engine wrote %0d", rd, rec_next));
     csr_read(REG_SEQ_LO, rd);
     check(rd == rec_next, $sformatf("SEQ reads %0d, expected %0d", rd, rec_next));
 
@@ -3112,6 +3159,7 @@ begin
     inj_len   = FRAG_BYTES + 1;
     inj_beats = FRAG_BEATS + 1;
     expect_rung(RUNG_MALFORMED, 0, "E1");
+    check(pl_contract_faults == 0, "the malformed length never reached the stage");
 end
 endtask
 
@@ -3122,6 +3170,7 @@ begin
     inj_len   = 16'd0;
     inj_beats = 2;
     expect_rung(RUNG_MALFORMED, 0, "E2");
+    check(pl_contract_faults == 0, "the malformed length never reached the stage");
 end
 endtask
 
@@ -3134,7 +3183,7 @@ begin
     inj_len   = FRAG_BYTES[15:0];
     inj_beats = 10;
     expect_rung(RUNG_MALFORMED, 1, "E3");
-    csr_expect(REG_FAULT, 32'd0, "FAULT: a dropped frame is not a length mismatch");
+    check(pl_contract_faults == 0, "the short frame reached the stage without a commit");
 end
 endtask
 
@@ -3292,8 +3341,9 @@ begin
 
     // A driver that has not posted its ring yet. Frames are still received
     // and staged - three rounds of them fit in the sixteen slots - and nothing
-    // is written until the enable comes. Then every staged frame leaves, in
-    // order, and fresh rounds are whole.
+    // is written until the enable comes; the records of their rounds wait in
+    // the verdict queue behind the fence. Then every staged frame leaves, in
+    // order, the records follow, and fresh rounds are whole.
     //
     // NOT tested here, because it is destructive: leave delivery off past the
     // stage's capacity and frames are DROPPED (STAGE_FULL). A dropped frame is
@@ -3303,6 +3353,7 @@ begin
     // (H4): a node whose host has stopped taking delivery cannot keep
     // promising to deliver.
     csr_read(REG_STAGE_FULL, snap_a);
+    csr_read(REG_VERDICT_OVERFLOW, snap_b);
     csr_write(REG_DLV_CONTROL, DLV_CTRL_VERDICT);        // payload off, verdicts on
     repeat (40) @(posedge clk);                          // a descriptor already offered is still taken
     pages_before = page_descs;
@@ -3310,7 +3361,8 @@ begin
     check(page_descs == pages_before, $sformatf("%0d page descriptors were issued with payload delivery off", page_descs - pages_before));
     csr_expect(REG_STAGE_FULL, snap_a, "STAGE_FULL: three rounds fit in the stage");
     csr_read(REG_DLV_STATUS, rd);
-    check(rd[3:0] == 4'b1111, "with nothing issued, every unit is idle");
+    check(rd[3:0] != 4'b1111, $sformatf("unit_idle %04b: staged frames keep their rounds' units busy, issued or not", rd[3:0]));
+    check(verdict_fence_faults == 0, "a record went out for a round whose pages wait in the stage");
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "the protocol keeps running while the host is late");
 
@@ -3318,6 +3370,7 @@ begin
     wait_rounds(4);
     check(page_descs >= pages_before + 3*2*peer_frags, "the staged frames and the new ones went out");
     csr_expect(REG_STAGE_FULL, snap_a, "STAGE_FULL never moved");
+    csr_expect(REG_VERDICT_OVERFLOW, snap_b, "VERDICT_OVERFLOW: the held records waited in the queue, none dropped");
     wait_verdicts(rec_next + 1, 6);
     decode_last_record;
     check(rec_pres == 8'b111, $sformatf("present_set %02h after recovery", rec_pres));
@@ -3491,7 +3544,7 @@ endtask
 
 
 // ============================================================================
-//          GROUP I - THE LONG RUN: RING WRAP, STALE, THE DEADLINE EDGE
+//          GROUP I - THE LONG RUN: RING WRAP, A LATE RECORD, THE DEADLINE EDGE
 // ============================================================================
 
 // Every record and every page of every round, for long enough that both host
@@ -3510,15 +3563,13 @@ localparam integer SOAK_WRAPS  = (SOAK_ROUNDS >= 260);   // long enough to see b
 task test_I1_soak_across_the_ring_wrap;
     reg [63:0] first_round, first_addr, prev_round, prev_seq;
     integer    r, wrapped_pages, wrapped_records;
-    reg [31:0] late_a, full_a, stale_a, over_a, err_a, commit_a, commit_b;
+    reg [31:0] late_a, full_a, over_a, commit_a, commit_b;
 begin
     banner($sformatf("I1  %0d rounds straight: every page, every record, across both ring wraps", SOAK_ROUNDS));
 
     csr_read(REG_PRES_LATE,    late_a);
     csr_read(REG_STAGE_FULL,   full_a);
-    csr_read(REG_VERDICT_STALE, stale_a);
     csr_read(REG_VERDICT_OVERFLOW, over_a);
-    csr_read(REG_PAY_ERR,      err_a);
     csr_read(REG_COMMIT_COUNT_LO, commit_a);
 
     wait_verdicts(rec_next + 1, 4);
@@ -3567,12 +3618,10 @@ begin
         $display("        (%0d rounds: too short for either ring to wrap; the wrap checks are skipped)", SOAK_ROUNDS);
     check(verdict_fence_faults == 0, "I1: a verdict overtook its pages somewhere in the soak");
 
-    // Nothing late, nothing dropped, nothing stale, all the way.
+    // Nothing late, nothing dropped, all the way.
     csr_expect(REG_PRES_LATE,        late_a,  "I1: PRES_LATE (no fragment counted after its round closed)");
     csr_expect(REG_STAGE_FULL,       full_a,  "I1: STAGE_FULL");
-    csr_expect(REG_VERDICT_STALE,    stale_a, "I1: VERDICT_STALE");
     csr_expect(REG_VERDICT_OVERFLOW, over_a,  "I1: VERDICT_OVERFLOW");
-    csr_expect(REG_PAY_ERR,          err_a,   "I1: PAY_ERR");
     csr_read(REG_COMMIT_COUNT_LO, commit_b);
     check(commit_b - commit_a >= SOAK_ROUNDS, $sformatf("I1: COMMIT_COUNT advanced by %0d", commit_b - commit_a));
     csr_read(REG_CORE_STATUS, rd);
@@ -3582,16 +3631,16 @@ endtask
 
 // One page's completion is parked for four and a half rounds while every
 // other page completes on time. The fence holds that round's record back;
-// meanwhile the tracker's slot for the round is taken by round R+4, so when
-// the record is finally built the tracker no longer holds R: the record goes
-// out STALE - commit_set as decided, present_set and the counts zero - and
-// the rounds behind it are unaffected.
-task test_I2_stale_record;
+// meanwhile the tracker's slot for the round is taken by round R+4, so by the
+// time the record is built the tracker no longer holds R. The record must
+// still carry the decision: the writer took R's counts when R was committed.
+// The rounds behind it are unaffected.
+task test_I2_late_record;
     reg [63:0] park_round;
-    reg [31:0] stale_a, over_a;
+    reg [31:0] over_a;
     integer    saved_frags;
 begin
-    banner("I2  a page held past the tracker's memory: the record is stale, not wrong");
+    banner("I2  a page held past the tracker's memory: the record still carries the decision");
 
     // Fewer pages per round, so the pages held behind the parked one (the
     // completions are in order) do not fill the stage.
@@ -3600,7 +3649,6 @@ begin
     saved_frags = peer_frags;
     peer_frags  = 1;
     wait_rounds(2);
-    csr_read(REG_VERDICT_STALE,    stale_a);
     csr_read(REG_VERDICT_OVERFLOW, over_a);
 
     @(posedge dut.round_start_pulse);
@@ -3618,7 +3666,7 @@ begin
     wait_rounds(1);
     park_release = 1'b0;
 
-    // Find R's record: it is stale.
+    // Find R's record.
     rec_scan = (rec_next > 8) ? rec_next - 8 : 0;
     rec_round = 0;
     while (rec_scan < rec_next && rec_round != park_round) begin
@@ -3628,15 +3676,15 @@ begin
     check(rec_round == park_round, $sformatf("I2: no record for the parked round %0d", park_round));
     if (rec_round == park_round) begin
         check(rec_set == ALL_MEMBERS, $sformatf("I2: commit_set %02h - the decision was taken with every page present", rec_set));
-        check(rec_pres == 8'd0,      $sformatf("I2: present_set %02h - the tracker had forgotten the round, so nothing is claimed", rec_pres));
-        check(rec_fc[PEER_A] == 0 && rec_fc[PEER_B] == 0 && rec_fc[NODE_ID] == 0, "I2: a stale record claims no pages");
-        // The round after it, decided a round later, still had its tracker slot.
+        check(rec_pres == ALL_MEMBERS, $sformatf("I2: present_set %02h", rec_pres));
+        check(rec_fc[PEER_A] == 1 && rec_fc[PEER_B] == 1,
+              $sformatf("I2: counts %0d %0d - the round's page each, as decided, though the tracker has dropped the round",
+                        rec_fc[PEER_A], rec_fc[PEER_B]));
         decode_record(rec_scan);
-        check(rec_round == park_round + 64'd1 && rec_pres == ALL_MEMBERS,
-              $sformatf("I2: the record behind the stale one is round %0d present %02h", rec_round, rec_pres));
+        check(rec_round == park_round + 64'd1 && rec_pres == ALL_MEMBERS && rec_fc[PEER_A] == 1,
+              $sformatf("I2: the record behind it is round %0d present %02h", rec_round, rec_pres));
     end
-    csr_expect(REG_VERDICT_STALE, stale_a + 32'd1, "I2: VERDICT_STALE");
-    check(verdict_fence_faults == 0, "I2: the stale record still waited for its page");
+    check(verdict_fence_faults == 0, "I2: the late record still waited for its page");
     csr_read(REG_CORE_STATUS, rd);
     check(rd[0] == 1'b0, "I2: still running - one slow page is not a protocol event");
 
@@ -3831,7 +3879,7 @@ begin
     csr_expect(REG_HALT_COUNT, 32'd1, "HALT_COUNT");
 
     // The halt reaches the host in the verdict ring, behind the last commit,
-    // with what the HALT_* registers say (docs/count_ack.md section 12).
+    // with what the HALT_* registers say.
     wait_rounds(1);
     find_event(SYNSUSV_KIND_HALT, 8);
     check(rec_found, "a halt must leave a HALT record in the verdict ring");
@@ -3874,7 +3922,7 @@ begin
     wait_rounds(2);
 
     round_guard = 0;
-    while (dut.core_inst.state_reg != 2'd2 && round_guard < 30) begin
+    while (!dut.core_inst.o_running && round_guard < 30) begin
         wait_rounds(1);
         round_guard = round_guard + 1;
     end
@@ -3918,7 +3966,7 @@ begin
     csr_write(REG_CORE_CONTROL,     CORE_CTRL_ACTIVATE);
     wait_rounds(2);
     round_guard = 0;
-    while (dut.core_inst.state_reg != 2'd2 && round_guard < 30) begin
+    while (!dut.core_inst.o_running && round_guard < 30) begin
         wait_rounds(1);
         round_guard = round_guard + 1;
     end
@@ -3934,16 +3982,14 @@ task test_H6_the_set_is_in_the_vector;
 begin
     banner("H6  the sound set travels in the ack vector: byte 15 is unread, a member's entry is never 0");
 
-    // docs/count_ack.md section 13. On the wire a member's entry is 1 + its
+    // On the wire a member's entry is 1 + its
     // count and a node outside the sender's sound set is 0, so two vectors are
     // equal exactly when the senders believe the same set and hold the same
     // counts. Node PEER_B falls silent and both survivors drop it. Then:
-    //  (a) PEER_A names PEER_B in byte 15 but believes what we believe: its
-    //      vector is ours, it is a witness, nothing halts. The rev110p
-    //      dataplane required byte 15 to equal our set and halted here.
-    //  (b) recovery_check's counterexample to a plain 0 for "outside" (V3,
-    //      count_ack.md section 13): PEER_A still believes PEER_B, which sends
-    //      nothing. With 0 for both "outside" and "sent nothing" its vector
+    //  (a) PEER_A names PEER_B in the reserved byte 15 but believes what we
+    //      believe: its vector is ours, it is a witness, nothing halts.
+    //  (b) why "outside" cannot be a plain 0: PEER_A still believes PEER_B,
+    //      which sends nothing. With 0 for both "outside" and "sent nothing" its vector
     //      would equal ours and make it a witness of a node whose set differs.
     //      With 1 + count it says 1 for PEER_B where we say 0: no witness, we
     //      are alone below the quorum of 2, and halt.
@@ -4030,15 +4076,14 @@ task test_H5_the_drop_round;
 begin
     banner("H5  the round a peer is dropped in: a fragment counted by one survivor and not the other costs no witness");
 
-    // count_ack.md section 11, the case section 10 left open. Node 2 goes
+    // Node 2 goes
     // short in round S (as in H1): no witness for S, so S's evaluation - at
     // S+1's control deadline - drops it, at both survivors. In S+1 it sends
     // one fragment more that lands at node 1 just before node 1's deadline and
     // at us just after our evaluation: node 1 counts it (node 2 is still in
     // its sound set then), we refuse it at the sound rung. Our acks about S+1
-    // differ in node 2's byte only. With the whole vector compared that cost
-    // node 1 its witness and halted us for nothing; now node 2 is outside the
-    // sound set both of us compare under (and carry), its byte is masked, S+1
+    // differ in node 2's count only. But node 2 is outside the sound set both
+    // of us compare under, so both vectors carry 0 for it: they are equal, S+1
     // commits, and its record says 0 for node 2.
     fresh_run(RUN_ID_D);
     csr_read(REG_RX_SOUND_DROP, sound_drops_before);
@@ -4109,7 +4154,7 @@ begin
     // Everything else about the run is the same as H3's.
     // Clearing the enable ends the run at the next round boundary; the 0x040
     // block takes writes only once STATUS.running has dropped - the contract
-    // the driver keeps too (docs/count_ack.md section 11).
+    // the driver keeps too.
     csr_write(REG_CORE_CONTROL, 32'd0);
     csr_write(REG_CFG_PROBE, 32'd1);
     csr_expect(REG_CFG_PROBE, 32'd0, "CFG_PROBE refused while the run lasts");
@@ -4126,7 +4171,7 @@ begin
     csr_write(REG_CORE_CONTROL,     CORE_CTRL_ACTIVATE);
     wait_rounds(2);
     round_guard = 0;
-    while (dut.core_inst.state_reg != 2'd2 && round_guard < 30) begin
+    while (!dut.core_inst.o_running && round_guard < 30) begin
         wait_rounds(1);
         round_guard = round_guard + 1;
     end
@@ -4151,7 +4196,7 @@ begin
     check(probe_rx_pages == (NODE_COUNT-1) * peer_frags,
           $sformatf("%0d peer pages were checked stamped, expected %0d", probe_rx_pages, (NODE_COUNT-1) * peer_frags));
 
-    // The record's four stamps (docs/rev104.md 4): all written; the latest
+    // The record's four stamps: all written; the latest
     // peer fragment was counted before the next boundary (prop's margin) and
     // its page landed after it was counted; the latest witness came before
     // the control deadline (ctrl_prop's margin) and before the decision.
@@ -4181,8 +4226,14 @@ begin
     // The per-peer probe registers (0x550 + 16k) read back BY PEER: a ladder
     // ToD for every peer that sent a control frame, none for ourselves. The
     // first bitstream decoded the index from addr[6:4] and this read zero.
+    // TX_MAC_TOD takes our control frames' completions and no fragment's:
+    // exactly as many as the port returned with the control frame's tag.
     csr_read(24'h548, rd);
     check(rd != 32'd0, "TX_MAC_TOD: our control frame's completion was timestamped");
+    check(ctrl_cpl_probe_count == ctrl_cpl_model_count && ctrl_cpl_model_count > 0
+          && ctrl_cpl_model_count < synsus_cpl_model_count,
+          $sformatf("TX_MAC_TOD took %0d completions; the port returned %0d of control frames among %0d of Synsus's",
+                    ctrl_cpl_probe_count, ctrl_cpl_model_count, synsus_cpl_model_count));
     for (t_node = 0; t_node < NODE_COUNT; t_node = t_node + 1) begin
         csr_read(24'h550 + 16 * t_node + 8, rd);
         if (t_node == NODE_ID)
@@ -4195,7 +4246,6 @@ begin
         check(rd == 32'd0, $sformatf("RX_LADDER_TOD(%0d) past the cluster is zero", t_node));
     end
     check(verdict_fence_faults == 0, "the fence held with the probe on");
-    csr_expect(REG_FAULT, 32'd0, "FAULT with the probe on");
 end
 endtask
 
@@ -4237,7 +4287,7 @@ endtask
 // ============================================================================
 //                  GROUP J - THE OTHER INTERFACE
 // ============================================================================
-// Last, so that adding it moved no other test's start time. The per-cycle
+// Last, so that it moves no other test's start time. The per-cycle
 // monitor (section 14b) has been watching the lane for the whole run; this
 // puts traffic on it that Synsus would claim if it were on its lane.
 
@@ -4398,7 +4448,7 @@ initial begin : main_sequence
     test_G2_recovers_after_the_error;
     test_G3_flush;
     test_I1_soak_across_the_ring_wrap;
-    test_I2_stale_record;
+    test_I2_late_record;
     test_I3_control_frame_at_the_deadline;
 
     test_H1_short_peer_leaves_the_sound_set;
@@ -4420,8 +4470,7 @@ initial begin : main_sequence
     $display("        %0d commit records (%0d with fragments of ours), %0d events (%0d rounds with ours) checked",
              own_commit_checks, own_commit_nonzero, own_event_checks, own_event_nonzero);
 
-    // FAULT is sticky: one read at the end covers every test before it.
-    csr_expect(REG_FAULT, 32'd0, "FAULT at the end of the run: an internal contract broke somewhere");
+    check(pl_contract_faults == 0, "the receive chain kept its promises for the whole run");
 
     test_name = "(done)";
     $display("");
@@ -4449,7 +4498,7 @@ initial begin
     $finish;
 end
 
-// the equivalence check's transaction trace (+trace; docs/simplify.md 3)
+// the transaction trace for equiv.sh (+trace)
 `include "tb_trace.vh"
 
 endmodule

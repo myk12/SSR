@@ -6,51 +6,41 @@
  * synsus_tx_mux - merges the Synsus transmit stream into the interface's transmit
  * stream, and keeps the Synsus frames' completions out of the NIC's books.
  *
- * Replaces consensus_tx_arbiter, which had three problems:
+ * THREE THINGS IT MUST GET RIGHT
  *
- *   1. It selected combinationally on tvalid with no frame lock, so a source
- *      asserting mid-frame switched the output and interleaved two frames on
- *      the wire.
- *   2. It drove BOTH s_axis_*_tready from m_axis_tx_tready unconditionally, so
- *      whenever the downstream accepted a beat, both sources believed their beat
- *      had been taken. One of them was silently dropped every time.
- *   3. It passed the completion stream straight through.
- *
- * WHY (3) IS NOT COSMETIC
- *   Corundum's transmit path returns one completion per frame, carrying the tag
- *   the sender put in tuser[TX_TAG_WIDTH:1]. The interface matches that tag
- *   against its transmit descriptor table to time-stamp and retire a descriptor.
- *   A Synsus frame has no descriptor - it was injected by the application, not
- *   posted by the host - so forwarding its completion makes the interface retire
- *   a descriptor that was never posted, corrupting the transmit completion queue
- *   the driver is reading.
- *
- *   The frames are told apart by their tag rather than by timing or by
- *   counting, because the completion comes back an unpredictable number of
- *   cycles later and nothing else about it identifies the sender.
+ *   1. A source keeps the output from its first beat to its tlast. Selecting
+ *      per beat would interleave two frames on the wire.
+ *   2. Only the granted source sees ready. A ready shared by both would accept
+ *      a beat from the source that was not selected, and that beat would vanish.
+ *   3. A Synsus frame's completion does not reach the interface. Corundum's
+ *      transmit path returns one completion per frame, carrying the tag the
+ *      sender put in tuser[TX_TAG_WIDTH:1]; the interface matches it against
+ *      its transmit descriptor table to time-stamp and retire a descriptor. A
+ *      Synsus frame has no descriptor - the application injected it, the host
+ *      did not post it - so its completion would retire one that was never
+ *      posted and corrupt the transmit completion queue the driver reads. The
+ *      completion comes back an unpredictable number of cycles later and
+ *      nothing else about it names the sender, so frames are told apart by
+ *      their tag.
  *
  * WHICH TAG IS OURS
  *   Corundum's tx_engine puts {1, descriptor index} in the tag: the TOP bit is
  *   set on every host frame, and a completion is only acted on if its top bit
  *   is set (tx_engine.v, "tx_cpl_tag[TX_TAG_WIDTH-1]"). So the top bit is the
- *   one bit Synsus must NOT use. Synsus frames carry P_SYNSUS_TAG = 0x4000: top bit
- *   clear (Corundum would ignore the completion even if it leaked through),
- *   next bit set (a host tag never has it: the index is 5 bits). A completion
- *   is Synsus's if its tag is exactly P_SYNSUS_TAG.
+ *   one bit Synsus must NOT use: a host completion would otherwise be taken
+ *   for Synsus's, swallowed, and the descriptor table would stop draining.
+ *   Synsus frames carry P_SYNSUS_TAG = 0x4000 with bit 0 telling the kind (1:
+ *   the control frame): top bit clear (Corundum would ignore the completion
+ *   even if it leaked through), the bit below it set (a host tag never has
+ *   it: the index is 5 bits). A completion is Synsus's if its tag matches
+ *   P_SYNSUS_TAG in every bit but bit 0.
  *
- *   The first version used the top bit as the Synsus marker. It swallowed every
- *   host completion on Synsus's interface, the descriptor table stopped draining,
- *   and host transmit stalled after a few frames - the cocotb run on the
- *   AU200's parameters is where it showed.
- *
- * THE TIMESTAMP IS WORTH KEEPING
- *   The completion also carries the PTP transmit timestamp of the frame, which
- *   is the hardware's own measurement of when this node actually transmitted.
- *   That is exactly what tells you whether our frames leave when synsus_core
- *   thinks they do, so its ns are captured here for synsus_probe (TX_MAC_TOD)
- *   rather than discarded with the rest of the completion. (Until rev110p also
- *   the whole stamp and a count of completions as TX_CPL_TS / TX_CPL_COUNT,
- *   which nothing on the host read, and an overrun count that was not wired.)
+ * THE CONTROL FRAME'S TIMESTAMP IS KEPT
+ *   The completion also carries the PTP transmit timestamp of the frame: the
+ *   hardware's own measurement of when this node actually transmitted. For our
+ *   control frame its ns go to synsus_probe (TX_MAC_TOD), which splits a
+ *   control frame's hop into the sender's NIC, the fabric and the receiver's
+ *   NIC; a fragment's would not belong to that hop.
  */
 
 module synsus_tx_mux #(
@@ -63,7 +53,8 @@ module synsus_tx_mux #(
     parameter integer PTP_TS_WIDTH    = 48,
 
     // The tag Synsus's own frames carry; a completion with exactly this tag is
-    // Synsus's. See WHICH TAG IS OURS above: top bit clear, the bit below it set.
+    // Synsus's. See WHICH TAG IS OURS above: top bit clear, the bit below it
+    // set, bit 0 clear (it carries the kind).
     parameter [15:0]  P_SYNSUS_TAG       = 16'h4000
 ) (
     input  wire                            clk,
@@ -111,11 +102,10 @@ module synsus_tx_mux #(
     output wire                            m_axis_tx_cpl_valid,
     input  wire                            m_axis_tx_cpl_ready,
 
-    // ---- the Synsus frames' own transmit timestamps -------------------------
-    output reg  [31:0]                     o_synsus_cpl_ns = 32'd0,     // the last one's ns (stamp bits 47:16)
-    output reg                             o_synsus_cpl_pulse = 1'b0,   // one cycle per Synsus completion
+    // ---- our control frame's transmit timestamp ----------------------------
+    output reg  [31:0]                     o_ctrl_cpl_ns = 32'd0,       // its ns (stamp bits 47:16)
+    output reg                             o_ctrl_cpl_pulse = 1'b0,     // one cycle per control frame completion
 
-    output wire [31:0]                     o_synsus_frame_count,
     output wire [31:0]                     o_dma_frame_count
 );
 
@@ -125,7 +115,6 @@ localparam [1:0] SEL_NONE = 2'd0,
                  SEL_DMA  = 2'd2;
 
 reg [1:0]  sel_reg = SEL_NONE;
-reg [31:0] synsus_frame_count_reg = 32'd0;
 reg [31:0] dma_frame_count_reg = 32'd0;
 
 wire out_fire = m_axis_tx_tvalid && m_axis_tx_tready;
@@ -133,22 +122,21 @@ wire out_done = out_fire && m_axis_tx_tlast;
 
 // Synsus wins an idle mux. It is the time-critical stream: its control frame has a
 // deadline at every peer and its fragments a cutoff, while a host frame has no
-// deadline. Note this is only a tie-break at the START of a frame - a host frame
-// already in flight is never interrupted, which is why a busy mux can still delay
-// a Synsus frame by up to a host frame and have synsus_tx_engine count an overrun.
+// deadline. This is only a tie-break at the START of a frame - a host frame
+// already in flight is never interrupted, so a busy mux can still delay a
+// Synsus frame by up to a host frame (synsus_tx_engine, THE CONTROL FRAME GOES
+// FIRST).
 always @(posedge clk) begin
     if (sel_reg == SEL_NONE) begin
         if (s_axis_synsus_tvalid)      sel_reg <= SEL_SYNSUS;
         else if (s_axis_dma_tvalid) sel_reg <= SEL_DMA;
     end else if (out_done) begin
         sel_reg <= SEL_NONE;
-        if (sel_reg == SEL_SYNSUS) synsus_frame_count_reg <= synsus_frame_count_reg + 32'd1;
-        else                    dma_frame_count_reg <= dma_frame_count_reg + 32'd1;
+        if (sel_reg == SEL_DMA) dma_frame_count_reg <= dma_frame_count_reg + 32'd1;
     end
 
     if (rst) begin
         sel_reg             <= SEL_NONE;
-        synsus_frame_count_reg <= 32'd0;
         dma_frame_count_reg <= 32'd0;
     end
 end
@@ -163,18 +151,16 @@ assign m_axis_tx_tdest  = (sel_reg == SEL_SYNSUS) ? s_axis_synsus_tdest  : s_axi
 assign m_axis_tx_tvalid = (sel_reg == SEL_SYNSUS) ? s_axis_synsus_tvalid
                         : (sel_reg == SEL_DMA) ? s_axis_dma_tvalid : 1'b0;
 
-// Only the granted source sees ready. This is the half the old arbiter got
-// wrong: it handed the same ready to both, so every accepted beat was counted
-// as accepted by a source that had not been selected, and that source's beat
-// vanished.
+// Only the granted source sees ready: a ready shared by both would accept a
+// beat from the source that was not selected, and that beat would vanish.
 assign s_axis_synsus_tready = (sel_reg == SEL_SYNSUS) && m_axis_tx_tready;
 assign s_axis_dma_tready = (sel_reg == SEL_DMA) && m_axis_tx_tready;
 
-assign o_synsus_frame_count = synsus_frame_count_reg;
 assign o_dma_frame_count = dma_frame_count_reg;
 
 // ---------------------------------------------------------------- completions
-wire cpl_is_synsus = (s_axis_tx_cpl_tag == P_SYNSUS_TAG[TX_TAG_WIDTH-1:0]);
+wire cpl_is_synsus = (s_axis_tx_cpl_tag[TX_TAG_WIDTH-1:1] == P_SYNSUS_TAG[TX_TAG_WIDTH-1:1]);
+wire cpl_is_ctrl   = cpl_is_synsus && s_axis_tx_cpl_tag[0];
 
 assign m_axis_tx_cpl_ts    = s_axis_tx_cpl_ts;
 assign m_axis_tx_cpl_tag   = s_axis_tx_cpl_tag;
@@ -186,13 +172,20 @@ assign m_axis_tx_cpl_valid = s_axis_tx_cpl_valid && !cpl_is_synsus;
 assign s_axis_tx_cpl_ready = cpl_is_synsus ? 1'b1 : m_axis_tx_cpl_ready;
 
 always @(posedge clk) begin
-    o_synsus_cpl_pulse <= s_axis_tx_cpl_valid && cpl_is_synsus;
-    if (s_axis_tx_cpl_valid && cpl_is_synsus)
-        o_synsus_cpl_ns <= s_axis_tx_cpl_ts[16 +: 32];
+    o_ctrl_cpl_pulse <= s_axis_tx_cpl_valid && cpl_is_ctrl;
+    if (s_axis_tx_cpl_valid && cpl_is_ctrl)
+        o_ctrl_cpl_ns <= s_axis_tx_cpl_ts[16 +: 32];
 
     if (rst) begin
-        o_synsus_cpl_ns    <= 32'd0;
-        o_synsus_cpl_pulse <= 1'b0;
+        o_ctrl_cpl_ns    <= 32'd0;
+        o_ctrl_cpl_pulse <= 1'b0;
+    end
+end
+
+initial begin
+    if (P_SYNSUS_TAG[0] || P_SYNSUS_TAG[TX_TAG_WIDTH-1]) begin
+        $error("synsus_tx_mux: P_SYNSUS_TAG (%h) must have bit 0 (the kind) and the top bit (Corundum's) clear (instance %m)", P_SYNSUS_TAG);
+        $finish;
     end
 end
 

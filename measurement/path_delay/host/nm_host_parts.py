@@ -22,14 +22,14 @@ The parts (transmit + receive):
   NIC       (CMAC tx - if_tx) + (if_rx - CMAC rx)           the card's transmit and receive pipelines
   Switch    t_hw_rx - t_hw_tx                               serialisation, RS-FEC, cables, the switch and its queue
 Only PCIe/DMA depends on the PHC -> REALTIME mapping, its transmit and receive halves in opposite directions.
---idle IDLE/host.csv moves the NIC's queueing into PCIe/DMA (the author's partition, 2026-11-14): NIC = the card's
+--idle IDLE/host.csv moves the NIC's queueing into PCIe/DMA: NIC = the card's
 processing, PCIe/DMA = getting the frame between host memory and the port, waiting for the port included. The
 card's taps split each half into segments: transmit if->sync (the interface's tx FIFO), sync->direct (the port's
 async FIFO), direct->CMAC stamp (inside the CMAC, waiting for the wire); receive direct->sync, sync->if (towards
 the DMA engine). (CMAC rx -> direct rx is the fixed C_RX the offset comes from.) A segment's queueing is what it
 takes beyond the longest it took in the idle run, where nothing shared the port (a segment longer than that
-queued); such a segment keeps its idle median in the NIC and the rest is queueing (--keep median, the default since
-2026-11-26; --keep max keeps the idle maximum: a lower bound on the queueing, the 2026-11-14 rule). The idle run's NIC is unchanged by construction.
+queued); such a segment keeps its idle median in the NIC and the rest is queueing (--keep median, the default;
+--keep max keeps the idle maximum: a lower bound on the queueing). The idle run's NIC is unchanged by construction.
 Cross-host runs (../run_x.sh, METHOD.md: the sender's card and host, the receiver's card and host) are
 recognised by RUN/tx_clk.csv: the transmit stamps are on the sender's clocks, the receive stamps on the receiver's.
 Then each card has its own relative -> PHC offset (the sender's from the transmit side, the median above, its p10
@@ -50,8 +50,8 @@ ap.add_argument("--skip-s", type=float, default=1.0, help="drop the first S seco
 ap.add_argument("--npz", default="parts.npz", help="the file written next to each csv (parts_qdma.npz with --idle)")
 ap.add_argument("--idle", help="an idle run's host.csv: move each NIC segment's time beyond its idle maximum to PCIe/DMA")
 ap.add_argument("--keep", choices=["median", "max"], default="median",
-                help="with --idle: what a segment that queued keeps in the NIC: the idle median (default, 2026-11-26) "
-                     "or the idle maximum (the 2026-11-14 rule)")
+                help="with --idle: what a segment that queued keeps in the NIC: the idle median (default) "
+                     "or the idle maximum, a lower bound on the queueing")
 a = ap.parse_args()
 
 
@@ -121,14 +121,14 @@ for path in a.csv:
     off_a, off_b = card_offsets(d, path)
     if x and a.idle:
         # The sender card's offset comes from its transmit side (direct tap -> CMAC tx = C_TX), which holds only while
-        # nothing queues inside the CMAC. With the port at line rate (2026-11-26: 16 iperf flows from the sender
-        # itself) most measured frames wait there behind host frames, the median moved by 115 ns and every NIC
-        # transmit read 115 ns short (1.3 % below the idle minimum). The offset is a fixed relation between two
+        # nothing queues inside the CMAC. With the port at line rate (e.g. 16 iperf flows from the sender
+        # itself) most measured frames wait there behind host frames: the median moves by ~115 ns and every NIC
+        # transmit reads that much short (below the idle minimum). The offset is a fixed relation between two
         # clocks on one card (the same to the ns across runs and hours), so a cross-host run takes the idle run's.
         off_a = idle_off_a
     # the receive side only: nothing queues between the CMAC's receive stamp and the direct rx tap, while on the
-    # transmit side a frame waits inside the CMAC behind the host's own frames when they share the port (the first
-    # UDP load run: off_tx 58 ns above off_rx, off_rx the idle runs' value to the ns). off_tx stays a check: equal
+    # transmit side a frame waits inside the CMAC behind the host's own frames when they share the port (under
+    # UDP load off_tx reads ~58 ns above off_rx, off_rx the idle runs' value to the ns). off_tx stays a check: equal
     # to off_rx within a few ns whenever nothing queues in front of the measured frame's transmit.
     def phc(rel, near, off):
         """a relative stamp on the PHC, using a nearby PHC time for the upper bits"""
@@ -148,8 +148,8 @@ for path in a.csv:
     if a.idle:      # the NIC's queueing, moved to PCIe/DMA (see the docstring)
         st, sr = segments(d, off_a)
         # a segment queued when it took longer than its idle maximum; it then keeps keep_* (the idle median by
-        # default: waiting does not slow the stage's own work, so it keeps its typical time; the maximum, the
-        # 2026-11-14 rule, left every queued stage at its upper end and the busy host's NIC ~20 ns high)
+        # default: waiting does not slow the stage's own work, so it keeps its typical time; the maximum
+        # leaves every queued stage at its upper end and the busy host's NIC ~20 ns high)
         q_tx = sum(np.where(s > c, s - k, 0) for s, c, k in zip(st, cap_tx, keep_tx))
         q_rx = sum(np.where(s > c, s - k, 0) for s, c, k in zip(sr, cap_rx, keep_rx))
         nic_tx, pcie_tx = nic_tx - q_tx, pcie_tx + q_tx

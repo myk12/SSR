@@ -2,18 +2,21 @@
 `timescale 1ns / 1ps
 `default_nettype none
 /*
- * tb_synsus_own_log - local delivery's bookkeeping (docs/local_delivery.md), driven by hand.
+ * tb_synsus_own_log - local delivery's bookkeeping, driven by hand.
  *
  *   O1  NEXT = consumer - committed slots + (head slot on the wire)
  *   O2  own_first(R) is NEXT at R's boundary; a commit reads its round's slot
  *   O3  an evaluation's halt about H, D = 1, 2, 3: U = H, sent(H .. H+D), 0 past it
  *   O4  a time fault in the open round O: U = O - D
  *   O5  a leave silent from B: U = B - D, the last round B - 1
- *   O6  a join: own_first = NEXT, no counts
+ *   O6  a join: own_first = own_first(E), even once E's entries have started; no counts
  *   O7  a hold keeps the latches through boundaries
  *
  * The rounds are driven with a known number of entries sent in each, so every
  * expected value is a sum the bench computes itself.
+ *
+ * NEGATIVE CONTROL (edit rtl/synsus_own_log.v, never this file)
+ *   a join's own_first = next_reg                       O6 fails
  */
 module tb_synsus_own_log;
 
@@ -136,9 +139,11 @@ initial begin
     ask_event(2'd2, 8'd2, 64'd111);
     check(ev_first == pos[110] && ev_counts == counts4(110, 110), "D = 1: one round, B - 1");
 
-    $display("---- O6  a join: own_first = NEXT, no counts");
-    ask_event(2'd3, 8'd0, 64'd200);
-    check(ev_first == next && ev_counts == 32'd0, "a join says where the run will start");
+    $display("---- O6  a join: own_first = own_first(E), even once E's entries have started");
+    run_rounds(140, 141);                     // E = 141, and two of its entries are already out
+    ask_event(2'd3, 8'd0, 64'd141);
+    check(sent[141] != 0 && next != pos[141], "(the bench: E has sent, NEXT has moved past its start)");
+    check(ev_first == pos[141] && ev_counts == 32'd0, "a join says where the run starts: E's first entry");
 
     $display("---- O7  a hold keeps the latches through boundaries");
     depth = 2;

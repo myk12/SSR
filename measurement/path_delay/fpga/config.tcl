@@ -260,9 +260,9 @@ dict for {name value} $params {
 # set_property generic $param_list [current_fileset]
 set_property generic $param_list [get_filesets sources_1]
 
-# The implementation strategy, from the environment (2026-11-16): NM_IMPL_STRATEGY=Performance_ExtraTimingOpt
-# closes builds that Vivado's default misses by tens of ps in Corundum's own queue managers (nicprobe rev101,
-# nicmeas version 3). Unset = the default strategy.
+# The implementation strategy, from the environment: NM_IMPL_STRATEGY=Performance_ExtraTimingOpt
+# closes builds that Vivado's default misses by tens of ps in Corundum's own queue managers.
+# Unset = the default strategy.
 if {[info exists ::env(NM_IMPL_STRATEGY)] && [llength [get_runs -quiet impl_1]]} {
     set_property strategy $::env(NM_IMPL_STRATEGY) [get_runs impl_1]
     puts "nicmeas: impl_1 strategy $::env(NM_IMPL_STRATEGY)"
